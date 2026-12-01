@@ -50,12 +50,24 @@ if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
   if ($LASTEXITCODE) { throw 'Could not check out the pinned runtime.' }
 }
 $patches = 'runtime-build-paths.patch', 'runtime-large-disc.patch', 'runtime-pointer.patch',
-           'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-fps-overlay.patch'
+           'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-pc-display.patch'
+if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'patches\runtime-pc-display.patch'))) {
+  throw 'The Windows display patch is missing. Extract the complete setup archive.'
+}
 foreach ($name in $patches) {
   $patch = Join-Path $PSScriptRoot "patches\$name"
   $preference = $ErrorActionPreference
   try {
     $ErrorActionPreference = 'SilentlyContinue'
+    if ($name -eq 'runtime-pc-display.patch') {
+      # The current display patch includes the overlay shipped in Beta 2.
+      $oldOverlay = Join-Path $PSScriptRoot 'patches\runtime-fps-overlay.patch'
+      git -C $runtime apply --reverse --check $oldOverlay 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        git -C $runtime apply --reverse $oldOverlay
+        if ($LASTEXITCODE) { throw 'Could not migrate the Beta 2 overlay patch.' }
+      }
+    }
     git -C $runtime apply --check $patch 2>$null
     $needsPatch = $LASTEXITCODE -eq 0
   } finally {
