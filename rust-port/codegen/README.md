@@ -121,8 +121,9 @@ address instead of `entry` to select a different range. `--dol-entry`
 follows supported control flow through all DOL text sections, starting at the
 DOL entry. It emits one dispatch function per 4 KiB guest address page to keep
 the generated functions bounded. The instruction budget carries across pages.
-The translator resolves bounded absolute switch tables backed by DOL data and
-follows text addresses loaded as constants, including callback targets.
+The translator resolves bounded absolute switch tables and null-terminated
+constructor lists backed by DOL data. It also follows text addresses loaded as
+constants, including callback targets.
 Additional hexadecimal roots allow other known indirect targets to be
 included. Execution reports an unimplemented instruction with its PC and word,
 and reports an undiscovered address separately. Whole-title translation, REL

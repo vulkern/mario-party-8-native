@@ -119,6 +119,11 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                         if let Some(targets) = jump_table::targets(dol, address) {
                             pending.extend(targets);
                         }
+                        if word & 1 != 0
+                            && let Some(targets) = jump_table::constructor_targets(dol, address)
+                        {
+                            pending.extend(targets);
+                        }
                     }
                     15 => {
                         if let Some(target) = code_pointer::target(dol, address, word) {

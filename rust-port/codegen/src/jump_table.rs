@@ -1,8 +1,67 @@
-//! Bounded absolute jump tables emitted by PowerPC compilers for switch dispatch.
+//! Absolute target tables emitted for switch dispatch and constructor lists.
 
 use mp8_disc::loader::Dol;
 
 use crate::branch_target;
+
+pub(crate) fn constructor_targets(dol: &Dol<'_>, call: u32) -> Option<Vec<u32>> {
+    let start = call.checked_sub(16)?;
+    let mut words = dol.text_range(start, 36).ok()?.chunks_exact(4).map(word);
+    let [
+        high,
+        low,
+        entry,
+        counter,
+        jump,
+        increment,
+        load,
+        compare,
+        guard,
+    ] = std::array::from_fn(|_| words.next().unwrap());
+    let cursor = rs(high);
+    let function = rs(load);
+
+    // lis/addi initialize the cursor, then branch ahead to the first load.
+    // Each non-null entry is called and the cursor advances by one word.
+    if high >> 26 != 15
+        || ra(high) != 0
+        || cursor == 0
+        || function == cursor
+        || low >> 26 != 14
+        || rs(low) != cursor
+        || ra(low) != cursor
+        || entry != 0x4800_0010
+        || counter & 0xfc1f_ffff != 0x7c09_03a6
+        || rs(counter) != function
+        || jump != 0x4e80_0421
+        || increment != (14 << 26) | (cursor << 21) | (cursor << 16) | 4
+        || load >> 26 != 32
+        || ra(load) != cursor
+        || load as u16 != 0
+        || compare != (11 << 26) | (function << 16)
+        || guard != 0x4082_ffec
+    {
+        return None;
+    }
+
+    let table = (high << 16).wrapping_add(low as i16 as i32 as u32);
+    if table & 3 != 0 {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for index in 0..1024 {
+        // Read the entire prefix so the list cannot cross a section boundary.
+        let offset = index * 4;
+        let bytes = dol.data_range(table, offset + 4).ok()?;
+        let target = word(&bytes[offset..]);
+        if target == 0 {
+            return Some(targets);
+        }
+        dol.text_range(target, 4).ok()?;
+        targets.push(target);
+    }
+    None
+}
 
 pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     let start = branch.checked_sub(7 * 4)?;
@@ -119,7 +178,7 @@ mod tests {
         0x4e80_0020, // default
     ];
 
-    fn image(words: &[u32], entries: [u32; 2]) -> Vec<u8> {
+    fn image(words: &[u32], entries: &[u32]) -> Vec<u8> {
         let mut bytes = vec![0; 0x100];
         let text_bytes = words.len() as u32 * 4;
         for (offset, value) in [
@@ -128,7 +187,7 @@ mod tests {
             (0x48, TEXT),
             (0x64, TABLE),
             (0x90, text_bytes),
-            (0xac, 8),
+            (0xac, entries.len() as u32 * 4),
             (0xe0, TEXT),
         ] {
             bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
@@ -136,7 +195,7 @@ mod tests {
         bytes.extend(
             words
                 .iter()
-                .chain(&entries)
+                .chain(entries)
                 .flat_map(|word| word.to_be_bytes()),
         );
         bytes
@@ -150,7 +209,7 @@ mod tests {
             for (slot, original) in schedule.into_iter().enumerate() {
                 words[slot + 2] = WORDS[original];
             }
-            let bytes = image(&words, entries);
+            let bytes = image(&words, &entries);
             let dol = Dol::parse(&bytes).unwrap();
             assert_eq!(targets(&dol, TEXT + 28), Some(entries.to_vec()));
             let translated = crate::translate_dol(&dol, &[]).unwrap();
@@ -163,14 +222,56 @@ mod tests {
         for (slot, opcode) in [(1, 0x4182_0024), (3, 0x5460_103a), (6, 0x7c08_03a6)] {
             let mut words = WORDS;
             words[slot] = opcode;
-            let bytes = image(&words, entries);
+            let bytes = image(&words, &entries);
             assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
         }
-        let bytes = image(&WORDS, [entries[0], TABLE]);
+        let bytes = image(&WORDS, &[entries[0], TABLE]);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
         let mut words = WORDS;
         words[0] = 0x2800_0002; // table size must fit the initialized data section
-        let bytes = image(&words, entries);
+        let bytes = image(&words, &entries);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+    }
+
+    #[test]
+    fn discovers_constructor_list_until_the_first_null() {
+        let words = [
+            0x3d60_8002, // lis r11,0x8002
+            0x396b_8040, // addi r11,r11,-32704
+            0x4800_0010, // b to the initial load
+            0x7d29_03a6, // mtctr r9
+            0x4e80_0421, // bctrl
+            0x396b_0004, // addi r11,r11,4
+            0x812b_0000, // lwz r9,0(r11)
+            0x2c09_0000, // cmpwi r9,0
+            0x4082_ffec, // bne to mtctr
+            0x4e80_0020, // runner returns
+            0x3860_0001,
+            0x4e80_0020, // first constructor
+            0x3860_0002,
+            0x4e80_0020, // second constructor
+            0x3860_0003,
+            0x4e80_0020, // not part of the list
+        ];
+        let entries = [TEXT + 40, TEXT + 48, 0, TEXT + 56];
+        let bytes = image(&words, &entries);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(
+            constructor_targets(&dol, TEXT + 16),
+            Some(entries[..2].to_vec())
+        );
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x80004028 =>"));
+        assert!(translated.contains("0x80004030 =>"));
+        assert!(!translated.contains("0x80004038 =>"));
+
+        for entries in [&entries[..2], &[TEXT + 40, TABLE, 0][..]] {
+            let bytes = image(&words, entries);
+            assert!(constructor_targets(&Dol::parse(&bytes).unwrap(), TEXT + 16).is_none());
+        }
+        let mut false_runner = words;
+        false_runner[5] = 0x396b_0008; // stride no longer matches the table
+        let bytes = image(&false_runner, &entries);
+        assert!(constructor_targets(&Dol::parse(&bytes).unwrap(), TEXT + 16).is_none());
     }
 }
