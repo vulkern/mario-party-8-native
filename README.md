@@ -63,7 +63,7 @@ The source includes a setup script for Debian/Ubuntu and compatible x86-64 distr
 
 ## Compatibility
 
-This is a beta. On Windows, the build reached the title screen and save selection with PowerPC fallback disabled. The upstream project also reports reaching the Minigame Tent and Free Play Arcade. Full board, minigame, and controller compatibility remain unverified. Wii Remote speaker audio is unavailable in the runtime. Please include your disc revision, OS, GPU, and the game log in an [issue](https://github.com/vulkern/mario-party-8-native/issues).
+This is a beta. On Windows with PAL Rev 1, the Rust hybrid created a new save and reached the Minigame Tent, character selection, and rules confirmation. The test stalled when Free Play Arcade loaded a 3D model. Board gameplay, individual minigames, and controller compatibility still need testing. Wii Remote speaker audio is unavailable in the runtime. Please include your disc revision, OS, GPU, and the game log in an [issue](https://github.com/vulkern/mario-party-8-native/issues).
 
 The optional [Rust hybrid](rust-port/README.md) replaces the disc reader, DOL loader, Wii boot-memory initialization, INI parser, and Wii video timing. Build it locally, then use the **Play** menu, **Diagnostics → Play Rust hybrid**, or `Play-Rust.bat`. The window identifies it as **Rust Hybrid (Experimental)**. Its saves and caches are separate. The expanded hybrid reached Vulkan frames, and synthetic Rust and C boot-state comparisons passed. A native-only run stopped before the title screen. The standard release uses the C host.
 
