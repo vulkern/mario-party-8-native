@@ -12,6 +12,7 @@ use crate::exi::Exi;
 use crate::ipc::Ipc;
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
+use crate::video_interface::VideoInterface;
 
 const TBL_READ: u16 = 268;
 const TBU_READ: u16 = 269;
@@ -33,6 +34,7 @@ const PI_DSP: u32 = 1 << 6;
 const PI_AUDIO: u32 = 1 << 5;
 const PI_EXI: u32 = 1 << 4;
 const PI_DI: u32 = 1 << 2;
+const PI_VIDEO: u32 = 1 << 8;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -54,6 +56,7 @@ pub struct BootMachine {
     audio: AudioInterface,
     exi: Exi,
     disc: DiscInterface,
+    video: VideoInterface,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -102,6 +105,9 @@ impl BootMachine {
     /// Route CPU reads to RAM or the implemented Wii device registers.
     pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
         let physical = address & 0x3fff_ffff;
+        if let Some(register) = VideoInterface::offset(physical) {
+            return self.video.read(register, bytes, self.host_time_base());
+        }
         if (bytes, physical) == (2, DSP_CONTROL) {
             return Some(u32::from(self.dsp.read(self.host_time_base())));
         }
@@ -145,6 +151,11 @@ impl BootMachine {
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
+        if let Some(register) = VideoInterface::offset(physical) {
+            return self
+                .video
+                .write(register, bytes, value, self.host_time_base());
+        }
         if bytes == 4
             && let Some(register) = AudioInterface::register(physical)
         {
@@ -223,6 +234,9 @@ impl BootMachine {
         }
         if self.disc.interrupt_pending() {
             sources |= PI_DI;
+        }
+        if self.video.interrupt_pending(self.host_time_base()) {
+            sources |= PI_VIDEO;
         }
         sources
     }
@@ -321,6 +335,18 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_registers_are_accessible_through_the_machine_bus() {
+        let mut machine = BootMachine::default();
+        assert!(machine.write(0xcc00_206c, 2, 1));
+        assert_eq!(machine.read(0xcd00_206c, 4), Some(0x0001_0001));
+        assert_eq!(machine.read(0xcc00_206d, 1), Some(1));
+        assert!(machine.write(0xcc00_2004, 4, 0x1234_01ad));
+        assert_eq!(machine.read(0xcc00_2006, 2), Some(429));
+        assert!(!machine.write(0xcc00_2005, 2, 0));
+        assert_eq!(machine.read(0xcc00_2004, 4), Some(0x1234_01ad));
+    }
 
     #[test]
     fn exi_uart_accepts_wii_initialization_and_serial_output() {

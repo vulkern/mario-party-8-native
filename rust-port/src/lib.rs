@@ -15,6 +15,7 @@ mod memory_interface;
 pub mod recipes;
 pub mod settings;
 pub mod video;
+mod video_interface;
 
 pub(crate) const TIME_BASE_HZ: u64 = 60_750_000;
 

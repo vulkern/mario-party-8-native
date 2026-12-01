@@ -93,6 +93,8 @@ provided fonts. Other firmware ROM reads and memory card devices are pending.
 The disc interface supports register access, inquiry, disc ID, raw DMA reads
 and completion/error interrupts. Command timing, encrypted partitions and IOS
 disc services are pending.
+The video interface uses the shared Rust timing model for its clock select,
+beam counters, display interrupts and register state. Presentation is pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`

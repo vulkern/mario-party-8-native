@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Wii video interface timing from Wii Recomp's vi.c. Host callbacks stay in C.
+//! Wii video timing shared by the Rust machine and the existing host.
 
 const TIME_BASE_HZ: f64 = crate::TIME_BASE_HZ as f64;
 const SAMPLES_PER_SECOND: f64 = 13_500_000.0;
@@ -14,7 +14,7 @@ pub struct Timing {
     half_line_width: u32,
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
 pub struct Beam {
     origin: u64,
@@ -64,6 +64,13 @@ impl Timing {
 }
 
 impl Beam {
+    pub(crate) fn from_tick(tick: u64) -> Self {
+        Self {
+            origin: tick.max(1),
+            done_through: 0,
+        }
+    }
+
     /// Bit 0 marks a retrace; bits 1–4 mark display interrupts 0–3.
     pub fn advance(&mut self, timing: Timing, now: u64, interrupts: [u32; 4]) -> u32 {
         if self.origin == 0 || now < self.origin {
