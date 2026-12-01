@@ -112,18 +112,26 @@ impl<'a> Dol<'a> {
                 "a DOL code range must contain aligned, whole instructions",
             ));
         }
-        let section = self.sections[..TEXT_SECTIONS]
-            .iter()
-            .find_map(|section| {
-                let at = address.checked_sub(section.address)? as usize;
-                (at < section.size as usize
-                    && size <= section.size as usize - at
-                    && section.file_offset as usize >= DOL_HEADER)
-                    .then_some((section, at))
-            })
-            .ok_or_else(|| invalid("the requested range is outside a DOL text section"))?;
-        let from = section.0.file_offset as usize + section.1;
-        Ok(&self.bytes[from..from + size])
+        self.section_range(&self.sections[..TEXT_SECTIONS], address, size)
+            .ok_or_else(|| invalid("the requested range is outside a DOL text section"))
+    }
+
+    /// Read initialized program data without consulting guest memory or BSS.
+    pub fn data_range(&self, address: u32, size: usize) -> io::Result<&'a [u8]> {
+        self.section_range(&self.sections[TEXT_SECTIONS..], address, size)
+            .ok_or_else(|| invalid("the requested range is outside a DOL data section"))
+    }
+
+    fn section_range(&self, sections: &[Section], address: u32, size: usize) -> Option<&'a [u8]> {
+        let (section, at) = sections.iter().find_map(|section| {
+            let at = address.checked_sub(section.address)? as usize;
+            (at < section.size as usize
+                && size <= section.size as usize - at
+                && section.file_offset as usize >= DOL_HEADER)
+                .then_some((section, at))
+        })?;
+        let from = section.file_offset as usize + at;
+        Some(&self.bytes[from..from + size])
     }
 
     /// The small data sections can overlap BSS, so zeroing precedes the copies.

@@ -1,0 +1,176 @@
+//! Bounded absolute jump tables emitted by PowerPC compilers for switch dispatch.
+
+use mp8_disc::loader::Dol;
+
+use crate::branch_target;
+
+pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+    let start = branch.checked_sub(7 * 4)?;
+    let mut words = dol.text_range(start, 8 * 4).ok()?.chunks_exact(4).map(word);
+    let [
+        compare,
+        guard,
+        mut high,
+        mut scale,
+        mut low,
+        load,
+        counter,
+        jump,
+    ] = std::array::from_fn(|_| words.next().unwrap());
+
+    // cmplwi index, max; bgt default. Only the fall-through uses the table.
+    let field = (compare >> 23) & 7;
+    if jump & !1 != 0x4e80_0420
+        || compare >> 26 != 10
+        || compare & 0x0060_0000 != 0
+        || guard >> 26 != 16
+        || rs(guard) != 12
+        || ra(guard) != 4 * field + 1
+        || guard & 3 != 0
+    {
+        return None;
+    }
+    let default = branch_target(start + 4, guard, 0xfffc, 16);
+    if (start..=branch).contains(&default) {
+        return None;
+    }
+
+    // Some schedules put the independent index scaling before the table base
+    // or after its low half. The register flow below verifies the resulting
+    // load regardless of that ordering.
+    let scale_first = high >> 26 == 21;
+    if scale_first {
+        std::mem::swap(&mut high, &mut scale);
+    } else if low >> 26 == 21 {
+        std::mem::swap(&mut low, &mut scale);
+    }
+    if high >> 26 != 15
+        || ra(high) != 0
+        || low >> 26 != 14
+        || ra(low) != rs(high)
+        || rs(low) != rs(high)
+        || scale >> 26 != 21
+        || scale & 0x7ff != 0x03a
+        || rb(scale) != 2
+        || rs(scale) != ra(compare)
+        || ra(scale) == rs(high)
+        || rs(high) == 0
+        || (ra(compare) == rs(high) && !scale_first)
+        || load >> 26 != 31
+        || load & 0x7ff != 23 << 1
+        || ra(load) == 0
+        || !((ra(load) == rs(high) && rb(load) == ra(scale))
+            || (ra(load) == ra(scale) && rb(load) == rs(high)))
+        || counter & 0xfc1f_ffff != 0x7c09_03a6
+        || rs(counter) != rs(load)
+    {
+        return None;
+    }
+
+    let table = (high << 16).wrapping_add(low as i16 as i32 as u32);
+    if table & 3 != 0 {
+        return None;
+    }
+    let entries = usize::from(compare as u16) + 1;
+    let bytes = dol.data_range(table, entries * 4).ok()?;
+    bytes
+        .chunks_exact(4)
+        .map(|bytes| {
+            let target = word(bytes);
+            dol.text_range(target, 4).ok()?;
+            Some(target)
+        })
+        .collect()
+}
+
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes.try_into().unwrap())
+}
+
+fn rs(word: u32) -> u32 {
+    (word >> 21) & 31
+}
+
+fn ra(word: u32) -> u32 {
+    (word >> 16) & 31
+}
+
+fn rb(word: u32) -> u32 {
+    (word >> 11) & 31
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: u32 = 0x8000_4000;
+    const TABLE: u32 = 0x8001_8040;
+    const WORDS: [u32; 11] = [
+        0x2800_0001, // cmplwi r0,1
+        0x4181_0024, // bgt default
+        0x3c60_8002, // lis r3,0x8002
+        0x5400_103a, // slwi r0,r0,2
+        0x3863_8040, // addi r3,r3,-32704
+        0x7c63_002e, // lwzx r3,r3,r0
+        0x7c69_03a6, // mtctr r3
+        0x4e80_0420, // bctr
+        0x4e80_0020, // first case
+        0x4e80_0020, // second case
+        0x4e80_0020, // default
+    ];
+
+    fn image(words: &[u32], entries: [u32; 2]) -> Vec<u8> {
+        let mut bytes = vec![0; 0x100];
+        let text_bytes = words.len() as u32 * 4;
+        for (offset, value) in [
+            (0x00, 0x100),
+            (0x1c, 0x100 + text_bytes),
+            (0x48, TEXT),
+            (0x64, TABLE),
+            (0x90, text_bytes),
+            (0xac, 8),
+            (0xe0, TEXT),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend(
+            words
+                .iter()
+                .chain(&entries)
+                .flat_map(|word| word.to_be_bytes()),
+        );
+        bytes
+    }
+
+    #[test]
+    fn discovers_bounded_targets_and_checks_register_flow() {
+        let entries = [TEXT + 32, TEXT + 36];
+        for schedule in [[2, 3, 4], [3, 2, 4], [2, 4, 3]] {
+            let mut words = WORDS;
+            for (slot, original) in schedule.into_iter().enumerate() {
+                words[slot + 2] = WORDS[original];
+            }
+            let bytes = image(&words, entries);
+            let dol = Dol::parse(&bytes).unwrap();
+            assert_eq!(targets(&dol, TEXT + 28), Some(entries.to_vec()));
+            let translated = crate::translate_dol(&dol, &[]).unwrap();
+            assert!(translated.contains("0x80004020 =>"));
+            assert!(translated.contains("0x80004024 =>"));
+        }
+
+        // A mismatched range guard, a stale base and a non-text target must
+        // not create executable entry points.
+        for (slot, opcode) in [(1, 0x4182_0024), (3, 0x5460_103a), (6, 0x7c08_03a6)] {
+            let mut words = WORDS;
+            words[slot] = opcode;
+            let bytes = image(&words, entries);
+            assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+        }
+        let bytes = image(&WORDS, [entries[0], TABLE]);
+        assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+        let mut words = WORDS;
+        words[0] = 0x2800_0002; // table size must fit the initialized data section
+        let bytes = image(&words, entries);
+        assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+    }
+}

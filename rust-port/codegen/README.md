@@ -93,7 +93,8 @@ address instead of `entry` to select a different range. `--dol-entry`
 follows supported control flow through all DOL text sections, starting at the
 DOL entry. It emits one dispatch function per 4 KiB guest address page to keep
 the generated functions bounded. The instruction budget carries across pages.
-Additional hexadecimal roots allow known indirect targets to be
+The translator resolves bounded absolute switch tables backed by DOL data.
+Additional hexadecimal roots allow other known indirect targets to be
 included. Execution reports an unimplemented instruction with its PC and word,
 and reports an undiscovered address separately. Whole-title translation, REL
 support, and game-runtime integration are still pending. CPU exception delivery,

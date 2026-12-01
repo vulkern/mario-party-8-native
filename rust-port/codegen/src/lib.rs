@@ -5,6 +5,8 @@ use std::fmt::{self, Write};
 
 use mp8_disc::loader::Dol;
 
+mod jump_table;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Empty,
@@ -76,7 +78,8 @@ pub fn translate(bytes: &[u8], base: u32) -> Result<String, Error> {
 
 /// Generate a Rust dispatcher for instructions reachable from the DOL entry and
 /// additional roots. Unsupported instructions terminate discovery on that path
-/// and return a diagnostic if executed. Indirect targets can be added as roots.
+/// and return a diagnostic if executed. Bounded absolute switch tables contribute
+/// their targets automatically. Other indirect targets can be added as roots.
 pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
     let mut pending: BTreeSet<u32> = roots.iter().copied().chain([dol.entry()]).collect();
     for &address in &pending {
@@ -106,6 +109,11 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                     }
                     18 => {
                         pending.insert(branch_target(address, word, 0x03ff_fffc, 26));
+                    }
+                    19 if word & !1 == 0x4e80_0420 => {
+                        if let Some(targets) = jump_table::targets(dol, address) {
+                            pending.extend(targets);
+                        }
                     }
                     _ => {}
                 }
