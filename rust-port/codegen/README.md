@@ -20,6 +20,7 @@ Run the CPU boot probe against a local DOL from any Wii title:
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
 Pass `-FontDirectory` to load local `font_japanese.bin` and `font_western.bin`
 resources for firmware font reads over EXI.
+Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive.
 The probe translates, compiles and executes a bounded number of single-step
 calls, then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.
@@ -35,7 +36,7 @@ variants, `mulli`, XER transfers,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, integer register bit operations,
 `cmp`/`cmpl` and `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with immediate and indexed
-addressing, base updates and dedicated byte-reversed forms,
+addressing, base updates, byte-reversed forms and word-multiple transfers,
 shifts, rotates, masks, sign extension, leading-zero counts, LR/CTR transfers,
 condition-register moves and bit operations,
 direct and indirect branches, scalar floating-point memory operations with
@@ -83,6 +84,9 @@ DSP program execution, audio DMA and sound output are pending.
 The EXI controller executes immediate and RAM DMA transfers for the RTC and
 in-memory SRAM and signals transfer completion. The probe can serve locally
 provided fonts. Other firmware ROM reads and memory card devices are pending.
+The disc interface supports register access, inquiry, disc ID, raw DMA reads
+and completion/error interrupts. Command timing, encrypted partitions and IOS
+disc services are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`

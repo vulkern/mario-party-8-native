@@ -47,6 +47,7 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
         x(567, 1, 0, 2),
         x(23, 1, 2, 3) | 1,
         spr(371, 3, 285),
+        d(46, 28, 31, 8),
     ] {
         assert_eq!(
             translate(&encode(&[word]), BASE),
@@ -208,6 +209,8 @@ fn generated_rust_executes_a_synthetic_region() {
                 x(26, 7, 12, 0),             // cntlzw r12,r7
                 x(954, 24, 13, 0),           // extsb r13,r24
                 x(922, 27, 14, 0),           // extsh r14,r27
+                d(47, 30, 4, 4),             // stmw r30,4(r4)
+                d(46, 30, 4, 12),            // lmw r30,12(r4)
             ]),
             BASE,
         )
@@ -519,9 +522,20 @@ fn float_checks() {
     assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
     assert_eq!(state.r[10], 0xc000_0000);
     assert!(!state.carry);
-    assert_eq!(floats::run(&mut state, &mut memory, base, 4), floats::Exit::Outside(0x800040e8));
+    assert_eq!(floats::run(&mut state, &mut memory, base, 4), floats::Exit::Budget);
     assert_eq!(&state.r[11..15], &[0xc000_0000, 32, u32::MAX, u32::MAX]);
     assert!(state.carry);
+    state.r[4] = base;
+    state.r[30] = 0x1234abcd;
+    state.r[31] = 0x2345bcde;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
+    assert_eq!(&memory[4..12], &0x1234abcd2345bcde_u64.to_be_bytes());
+    state.r[4] = base + 1;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1),
+        floats::Exit::Memory { pc: 0x800040ec, address: base + 13, bytes: 4 });
+    state.r[4] = base;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Outside(0x800040f0));
+    assert_eq!(&state.r[30..], &[0x3ff0_0000, 0x3f80_0000]);
 }
 
 fn main() {

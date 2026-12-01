@@ -531,6 +531,28 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.r[{ra}] = address;");
             }
         }
+        46 | 47 => {
+            if opcode == 46 && ra >= rs {
+                return Err(Error::Unsupported { address, word });
+            }
+            line!("let mut address = {base}.wrapping_add({signed:#010x});");
+            line!(
+                "if address & 3 != 0 {{ return Exit::Memory {{ pc: state.pc, address, bytes: 4 }}; }}"
+            );
+            line!("for register in {rs}..32 {{");
+            if opcode == 46 {
+                line!("    let Some(value) = bus.read(address, 4) else {{");
+                line!("        return Exit::Memory {{ pc: state.pc, address, bytes: 4 }};");
+                line!("    }};");
+                line!("    state.r[register] = value;");
+            } else {
+                line!("    if !bus.write(address, 4, state.r[register]) {{");
+                line!("        return Exit::Memory {{ pc: state.pc, address, bytes: 4 }};");
+                line!("    }}");
+            }
+            line!("    address = address.wrapping_add(4);");
+            line!("}}");
+        }
         48..=55 | 31 if opcode != 31 || matches!(indexed_transfer, Some(48..=55)) => {
             let transfer = indexed_transfer.unwrap_or(opcode);
             let update = transfer & 1 != 0;

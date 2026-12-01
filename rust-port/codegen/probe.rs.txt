@@ -41,7 +41,7 @@ impl Bus for System {
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let [path, limit, extra @ ..] = args.as_slice() else {
-        return Err("expected a DOL path, instruction budget and optional font directory".into());
+        return Err("expected a DOL path and instruction budget".into());
     };
     let limit: u64 = limit
         .to_str()
@@ -50,17 +50,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
-    match extra {
-        [] => {}
-        [directory] => {
-            let directory = std::path::Path::new(directory);
-            let japanese = std::fs::read(directory.join("font_japanese.bin"))?;
-            let western = std::fs::read(directory.join("font_western.bin"))?;
-            if !bus.0.install_exi_fonts(japanese, western) {
-                return Err("the EXI font data does not fit the firmware address ranges".into());
+    for option in extra.chunks(2) {
+        match option {
+            [flag, directory] if flag == "--fonts" => {
+                let directory = std::path::Path::new(directory);
+                let japanese = std::fs::read(directory.join("font_japanese.bin"))?;
+                let western = std::fs::read(directory.join("font_western.bin"))?;
+                if !bus.0.install_exi_fonts(japanese, western) {
+                    return Err("the EXI font data does not fit the firmware address ranges".into());
+                }
             }
+            [flag, path] if flag == "--disc" => bus.0.mount_disc(path)?,
+            _ => return Err("expected --fonts DIRECTORY or --disc IMAGE".into()),
         }
-        _ => return Err("expected at most one font directory".into()),
     }
     dol.load(&mut bus.0.ram);
     let mut state = State {

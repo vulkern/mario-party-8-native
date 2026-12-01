@@ -4,13 +4,15 @@ param(
     [ValidateRange(1, 2147483647)]
     [int] $InstructionLimit = 1000000,
     [string[]] $Root = @(),
-    [string] $FontDirectory
+    [string] $FontDirectory,
+    [string] $DiscPath
 )
 
 $ErrorActionPreference = 'Stop'
 $dol = (Get-Item -LiteralPath $DolPath).FullName
-$fontArgs = @()
-if ($FontDirectory) { $fontArgs += (Resolve-Path -LiteralPath $FontDirectory).Path }
+$probeArgs = @()
+if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
+if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $work = Join-Path $probeRoot ([Guid]::NewGuid().ToString('N'))
@@ -38,5 +40,5 @@ path = "probe.rs"
 mp8-disc = { path = "../../../rust-port" }
 '@ | Set-Content -LiteralPath $manifest -Encoding Ascii
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'probe.rs.txt') -Destination (Join-Path $work 'probe.rs')
-cargo run --offline --manifest-path $manifest -- $dol $InstructionLimit @fontArgs
+cargo run --offline --manifest-path $manifest -- $dol $InstructionLimit @probeArgs
 if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }

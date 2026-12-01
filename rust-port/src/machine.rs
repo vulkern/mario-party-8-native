@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::TIME_BASE_HZ;
 use crate::audio_interface::AudioInterface;
+use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
 use crate::exi::Exi;
@@ -31,6 +32,7 @@ const PI_IPC: u32 = 1 << 14;
 const PI_DSP: u32 = 1 << 6;
 const PI_AUDIO: u32 = 1 << 5;
 const PI_EXI: u32 = 1 << 4;
+const PI_DI: u32 = 1 << 2;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -51,6 +53,7 @@ pub struct BootMachine {
     dsp: DspControl,
     audio: AudioInterface,
     exi: Exi,
+    disc: DiscInterface,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -112,6 +115,11 @@ impl BootMachine {
         {
             return Some(self.exi.read(register));
         }
+        if bytes == 4
+            && let Some(register) = DiscInterface::register(physical)
+        {
+            return Some(self.disc.read(register));
+        }
         let value = match physical & !3 {
             PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
             PI_MASK => self.interrupt_mask,
@@ -149,6 +157,11 @@ impl BootMachine {
             return self
                 .exi
                 .write(register, value, self.host_time_base(), &mut self.ram);
+        }
+        if bytes == 4
+            && let Some(register) = DiscInterface::register(physical)
+        {
+            return self.disc.write(register, value, &mut self.ram);
         }
         match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
@@ -208,6 +221,9 @@ impl BootMachine {
         if self.exi.interrupt_pending() {
             sources |= PI_EXI;
         }
+        if self.disc.interrupt_pending() {
+            sources |= PI_DI;
+        }
         sources
     }
 
@@ -218,6 +234,12 @@ impl BootMachine {
     /// Install locally provided, encoded fonts for the Wii firmware's EXI address ranges.
     pub fn install_exi_fonts(&mut self, japanese: Vec<u8>, western: Vec<u8>) -> bool {
         self.exi.install_fonts(japanese, western)
+    }
+
+    /// Attach a local read-only WIIRDISC image to the disc interface.
+    pub fn mount_disc(&mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        self.disc.mount(crate::Disc::open(path)?);
+        Ok(())
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.
@@ -294,6 +316,39 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disc_interface_routes_inquiry_dma_and_reports_drive_errors() {
+        let mut machine = BootMachine::default();
+        let di = 0xcd00_6000;
+        assert_eq!(machine.read(di + 0x24, 4), Some(1));
+        assert!(!machine.write(di + 0x24, 4, 0));
+        assert_eq!(machine.read(di + 4, 4), Some(1));
+        assert!(machine.write(PI_MASK, 4, PI_DI));
+        assert!(machine.write(di, 4, 0x0a));
+        assert!(machine.write(di + 8, 4, 0x1200_0000));
+        assert!(machine.write(di + 0x14, 4, 0x1000_101f));
+        assert!(machine.write(di + 0x18, 4, 0x3f));
+        assert!(machine.write(di + 0x1c, 4, 3));
+        assert_eq!(machine.ram.read(0x9000_1000, 4), Some(2));
+        assert_eq!(machine.ram.read(0x9000_1004, 4), Some(0x2006_0526));
+        assert_eq!(machine.read(di + 0x14, 4), Some(0x1000_1020));
+        assert_eq!(machine.read(di + 0x18, 4), Some(0));
+        assert_eq!(machine.read(di + 0x1c, 4), Some(2));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(0xcc00_6000, 4, 0x1a));
+        assert!(!machine.external_interrupt_pending());
+
+        assert!(machine.write(di + 8, 4, 0xa800_0040));
+        assert!(machine.write(di + 0x18, 4, 0x20));
+        assert!(machine.write(di + 0x1c, 4, 3));
+        assert_eq!(machine.read(di, 4), Some(0x0e));
+        assert_eq!(machine.read(di + 0x18, 4), Some(0x20));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(di + 8, 4, 0xe000_0000));
+        assert!(machine.write(di + 0x1c, 4, 1));
+        assert_eq!(machine.read(di + 0x20, 4), Some(0x0102_3a00));
+    }
 
     #[test]
     fn exi_routes_rtc_transactions_and_transfer_interrupts() {
