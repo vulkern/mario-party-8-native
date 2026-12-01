@@ -10,7 +10,26 @@ pub struct State {
     pub msr: u32,
     pub fpscr: u32,
     pub carry: bool,
+    pub overflow: bool,
     pub summary_overflow: bool,
+    pub xer_string: u32,
+}
+
+#[allow(dead_code)]
+impl State {
+    fn xer(&self) -> u32 {
+        (u32::from(self.summary_overflow) << 31)
+            | (u32::from(self.overflow) << 30)
+            | (u32::from(self.carry) << 29)
+            | (self.xer_string & 0x0000_ff7f)
+    }
+
+    fn set_xer(&mut self, value: u32) {
+        self.summary_overflow = value & (1 << 31) != 0;
+        self.overflow = value & (1 << 30) != 0;
+        self.carry = value & (1 << 29) != 0;
+        self.xer_string = value & 0x0000_ff7f;
+    }
 }
 
 #[allow(dead_code)] // A generated module may only use some exit variants.

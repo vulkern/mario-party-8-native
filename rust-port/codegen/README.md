@@ -17,8 +17,8 @@ returns at a branch or fall-through outside the translated region, on an
 out-of-range RAM access, or when it uses its budget. The CPU state keeps the
 next PC when execution can resume.
 
-The subset covers `addi`, `addis`, `add` without overflow update, `mulli`,
-`addic`/`addic.` and `subfic` with carry updates,
+The subset covers integer addition and subtraction with carry and overflow
+variants, `mulli`, XER transfers,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, integer register bit operations,
 `cmp`/`cmpl` and `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with immediate and indexed
@@ -39,7 +39,8 @@ the current C runtime. Exact Gekko truncation for non-single inputs is pending.
 The bus can route accesses to guest devices and receives an instruction-boundary
 callback after a machine-state register write. Its interrupt and address
 translation behavior belongs to the caller. The bus also receives special-register
-accesses other than LR and CTR. If the machine cannot handle an access, the code
+accesses other than LR and CTR, including both halves of the time base through
+`mftb` and `mfspr`. If the machine cannot handle an access, the code
 returns `Exit::SpecialRegister` with the guest PC, register number and direction.
 
 The Rust `BootMachine` in the parent crate provides MEM1, MEM2 and locked-cache
@@ -48,8 +49,10 @@ completes immediately in the coherent RAM model. Locked-cache block zeroing
 uses the aligned Wii cache bank and requires the HID2 enable bit. Device-ordering
 and cache maintenance instructions notify the bus. The boot probe uses a
 coherent RAM model with fixed aliases; general BAT translation and hardware
-cache timing are outside that model. It is used for isolated boot probes. The
-production launcher still uses the hybrid host. Unsupported instructions
+cache timing are outside that model. The guest time base advances at 60.75 MHz
+on a monotonic host clock. Guest writes change the guest counter without
+affecting device time. The production launcher still uses the hybrid host.
+Unsupported instructions
 abort translation and report the word and guest address.
 
 DOL input accepts a byte range from one executable text section. Use a guest

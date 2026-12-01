@@ -10,6 +10,8 @@ pub mod recipes;
 pub mod settings;
 pub mod video;
 
+pub(crate) const TIME_BASE_HZ: u64 = 60_750_000;
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

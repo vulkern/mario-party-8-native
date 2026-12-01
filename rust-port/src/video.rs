@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Wii video interface timing from Wii Recomp's vi.c. Host callbacks stay in C.
 
-const TIME_BASE_HZ: f64 = 60_750_000.0;
+const TIME_BASE_HZ: f64 = crate::TIME_BASE_HZ as f64;
 const SAMPLES_PER_SECOND: f64 = 13_500_000.0;
 const INTERRUPT_ENABLE: u32 = 0x1000_0000;
 

@@ -46,6 +46,7 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
         x(183, 1, 0, 2),
         x(567, 1, 0, 2),
         x(23, 1, 2, 3) | 1,
+        spr(371, 3, 285),
     ] {
         assert_eq!(
             translate(&encode(&[word]), BASE),
@@ -128,6 +129,11 @@ fn generated_rust_executes_a_synthetic_region() {
                 0x4c00_012c,                                     // isync
                 0x7c00_06ac,                                     // eieio
                 (4 << 26) | (6 << 16) | (1 << 11) | (1014 << 1), // dcbz_l r6,r1
+                spr(467, 10, 285),                               // mttbu r10
+                spr(467, 11, 284),                               // mttbl r11
+                spr(371, 12, 269),                               // mftbu r12
+                spr(371, 13, 268),                               // mftb r13
+                spr(339, 14, 268),                               // mfspr r14,TBL
             ]),
             BASE,
         )
@@ -180,6 +186,15 @@ fn generated_rust_executes_a_synthetic_region() {
                 d(8, 22, 8, 0),              // subfic r22,r8,0
                 d(8, 23, 8, -1),             // subfic r23,r8,-1
                 d(7, 24, 0, -2),             // mulli r24,r0,-2
+                spr(467, 20, 1),             // mtxer r20
+                x(10, 21, 25, 26),           // addc r21,r25,r26
+                x(138, 22, 21, 26),          // adde r22,r21,r26
+                x(266 | 512, 23, 27, 26) | 1, // addo. r23,r27,r26
+                spr(339, 28, 1),             // mfxer r28
+                x(8 | 512, 24, 26, 21) | 1,  // subfco. r24,r26,r21
+                spr(339, 29, 1),             // mfxer r29
+                x(512, 8, 0, 0),             // mcrxr cr2
+                spr(339, 30, 1),             // mfxer r30
             ]),
             BASE,
         )
@@ -294,6 +309,7 @@ struct DeviceBus {
     writes: Vec<(u32, u8, u32)>,
     interrupt_checks: u32,
     hid2: u32,
+    time_base: [u32; 2],
     maintenance: Vec<devices::Maintenance>,
     zeroed: Vec<(u32, bool)>,
 }
@@ -310,12 +326,19 @@ impl devices::Bus for DeviceBus {
     }
 
     fn read_spr(&mut self, number: u16) -> Option<u32> {
-        (number == 920).then_some(self.hid2)
+        match number {
+            268 | 269 => Some(self.time_base[usize::from(number - 268)]),
+            920 => Some(self.hid2),
+            _ => None,
+        }
     }
 
     fn write_spr(&mut self, number: u16, value: u32) -> bool {
-        assert_eq!(number, 920);
-        self.hid2 = value;
+        match number {
+            284 | 285 => self.time_base[usize::from(number - 284)] = value,
+            920 => self.hid2 = value,
+            _ => return false,
+        }
         true
     }
 
@@ -456,10 +479,22 @@ fn float_checks() {
     assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
     assert_eq!(state.r[22], 0xedcb_a988);
     assert!(!state.carry);
-    assert_eq!(floats::run(&mut state, &mut memory, base, 2), floats::Exit::Outside(0x800040a4));
+    assert_eq!(floats::run(&mut state, &mut memory, base, 2), floats::Exit::Budget);
     assert_eq!(state.r[23], 0xedcb_a987);
     assert_eq!(state.r[24], u32::MAX - 1);
     assert!(state.carry);
+
+    state.r[20] = 0x2000_aaff;
+    state.r[25] = u32::MAX;
+    state.r[26] = 1;
+    state.r[27] = i32::MAX as u32;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 9), floats::Exit::Outside(0x800040c8));
+    assert_eq!(&state.r[21..25], &[0, 2, 0x8000_0000, u32::MAX]);
+    assert_eq!(state.r[28], 0xc000_aa7f);
+    assert_eq!(state.r[29], 0x8000_aa7f);
+    assert_eq!(state.r[30], 0x0000_aa7f);
+    assert_eq!(state.cr, 0x9185_5670);
+    assert!(!state.carry && !state.overflow && !state.summary_overflow);
 }
 
 fn main() {
@@ -557,7 +592,7 @@ fn main() {
     state.r[6] = 0xe0000000;
     state.r[5] = 35;
     state.r[1] = 47;
-    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 6), devices::Exit::Outside(0x80004038));
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 6), devices::Exit::Budget);
     assert_eq!(bus.maintenance, [
         devices::Maintenance::Prefetch(0xe0000023),
         devices::Maintenance::StoreDataBlock(0xe0000000),
@@ -566,6 +601,10 @@ fn main() {
         devices::Maintenance::OrderDeviceAccess,
     ]);
     assert_eq!(bus.zeroed, [(0xe0000020, true)]);
+    state.r[10] = 0x1234_5678;
+    state.r[11] = 0x89ab_cdef;
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 5), devices::Exit::Outside(0x8000404c));
+    assert_eq!(&state.r[12..15], &[0x1234_5678, 0x89ab_cdef, 0x89ab_cdef]);
 
 
 

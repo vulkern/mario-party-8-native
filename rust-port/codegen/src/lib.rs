@@ -164,6 +164,7 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
     let ra = (word >> 16) & 31;
     let rb = (word >> 11) & 31;
     let extended = (word >> 1) & 1023;
+    let arithmetic = extended & 511;
     let immediate = word as u16;
     let signed = (immediate as i16 as i32) as u32;
     let base = if ra == 0 {
@@ -266,10 +267,41 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             &format!("state.r[{ra}] as i32"),
             &format!("{}i32", immediate as i16),
         ),
-        31 if extended == 266 => {
-            line!("state.r[{rs}] = state.r[{ra}].wrapping_add(state.r[{rb}]);");
+        31 if matches!(
+            arithmetic,
+            8 | 10 | 40 | 104 | 136 | 138 | 200 | 202 | 232 | 234 | 266
+        ) =>
+        {
+            let unary = matches!(arithmetic, 104 | 200 | 202 | 232 | 234);
+            if unary && rb != 0 {
+                return Err(Error::Unsupported { address, word });
+            }
+            let subtract = matches!(arithmetic, 8 | 40 | 104 | 136 | 200 | 232);
+            let right = match arithmetic {
+                104 | 200 | 202 => "0u32".to_string(),
+                232 | 234 => "u32::MAX".to_string(),
+                _ => format!("state.r[{rb}]"),
+            };
+            let input_carry = match arithmetic {
+                8 | 40 | 104 => "1",
+                10 | 266 => "0",
+                _ => "u64::from(state.carry)",
+            };
+            let invert = if subtract { "!" } else { "" };
+            line!("let left = {invert}state.r[{ra}];");
+            line!("let right = {right};");
+            line!("let sum = u64::from(left) + u64::from(right) + {input_carry};");
+            line!("let result = sum as u32;");
+            line!("state.r[{rs}] = result;");
+            if !matches!(arithmetic, 40 | 104 | 266) {
+                line!("state.carry = sum >> 32 != 0;");
+            }
+            if extended & 512 != 0 {
+                line!("state.overflow = ((left ^ result) & (right ^ result)) >> 31 != 0;");
+                line!("state.summary_overflow |= state.overflow;");
+            }
             if word & 1 != 0 {
-                emit_compare(source, 0, &format!("state.r[{rs}] as i32"), "0");
+                emit_compare(source, 0, "result as i32", "0");
             }
         }
         19 | 31 if matches!(word, 0x4c00_012c | 0x7c00_04ac | 0x7c00_06ac) => {
@@ -306,14 +338,19 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             line!("bus.machine_state_changed(state);");
             line!("if state.pc != {next:#010x} {{ continue; }}");
         }
-        31 if matches!(extended, 339 | 467) && word & 1 == 0 => {
+        31 if matches!(extended, 339 | 371 | 467) && word & 1 == 0 => {
             let number = (rb << 5) | ra;
+            if extended == 371 && !matches!(number, 268 | 269) {
+                return Err(Error::Unsupported { address, word });
+            }
             match (extended, number) {
+                (339, 1) => line!("state.r[{rs}] = state.xer();"),
                 (339, 8) => line!("state.r[{rs}] = state.lr;"),
                 (339, 9) => line!("state.r[{rs}] = state.ctr;"),
+                (467, 1) => line!("state.set_xer(state.r[{rs}]);"),
                 (467, 8) => line!("state.lr = state.r[{rs}];"),
                 (467, 9) => line!("state.ctr = state.r[{rs}];"),
-                (339, _) => {
+                (339 | 371, _) => {
                     line!("let Some(value) = bus.read_spr({number}) else {{");
                     line!(
                         "    return Exit::SpecialRegister {{ pc: state.pc, number: {number}, write: false }};"
@@ -329,6 +366,15 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                     line!("}}");
                 }
             }
+        }
+        31 if extended == 512 && rs & 3 == 0 && word & 0x001f_f801 == 0 => {
+            let shift = 28 - (rs >> 2) * 4;
+            line!("let field = state.xer() >> 28;");
+            line!(
+                "state.cr = (state.cr & !{:#010x}) | (field << {shift});",
+                15u32 << shift
+            );
+            line!("state.set_xer(state.xer() & 0x0000_ff7f);");
         }
         31 if extended == 19 && word & 0x001f_f801 == 0 => {
             line!("state.r[{rs}] = state.cr;");
