@@ -377,7 +377,40 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.r[{ra}] = address;");
             }
         }
-        63 if word & 1 == 0 && ra == 0 && matches!(extended, 40 | 72 | 136 | 264) => {
+        63 if extended == 64 && word & 0x0063_f801 == 0 => {
+            let cr_shift = 28 - (rs >> 2) * 4;
+            let fpscr_shift = 28 - (ra >> 2) * 4;
+            line!("state.take_fpscr_field({cr_shift}, {fpscr_shift});");
+        }
+        63 if (matches!(extended, 38 | 70 | 583) && word & 0x001f_f800 == 0)
+            || (extended == 134 && word & 0x007f_0800 == 0)
+            || (extended == 711 && word & 0x0201_0000 == 0) =>
+        {
+            match extended {
+                38 => line!("state.set_fpscr_bit({rs});"),
+                70 => line!("state.write_fpscr({:#010x}, 0);", 0x8000_0000u32 >> rs),
+                134 => {
+                    let shift = 28 - (rs >> 2) * 4;
+                    let data = ((word >> 12) & 15) << shift;
+                    line!("state.write_fpscr({:#010x}, {data:#010x});", 15u32 << shift);
+                }
+                583 => {
+                    line!("state.fpr[{rs}][0] = 0xfff8_0000_0000_0000 | u64::from(state.fpscr);")
+                }
+                711 => {
+                    let fields = (word >> 17) & 255;
+                    let mask = (0..8)
+                        .filter(|i| fields & (1 << i) != 0)
+                        .fold(0u32, |mask, i| mask | (15 << (i * 4)));
+                    line!("state.write_fpscr({mask:#010x}, state.fpr[{rb}][0] as u32);");
+                }
+                _ => unreachable!(),
+            }
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
+        }
+        63 if ra == 0 && matches!(extended, 40 | 72 | 136 | 264) => {
             let bits = format!("state.fpr[{rb}][0]");
             let value = match extended {
                 40 => format!("{bits} ^ (1_u64 << 63)"),
@@ -386,10 +419,12 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 _ => format!("{bits} & !(1_u64 << 63)"),
             };
             line!("state.fpr[{rs}][0] = {value};");
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
         }
-        4 if word & 1 == 0
-            && (matches!(extended, 40 | 72 | 136 | 264) && ra == 0
-                || matches!(extended, 528 | 560 | 592 | 624)) =>
+        4 if (matches!(extended, 40 | 72 | 136 | 264) && ra == 0)
+            || matches!(extended, 528 | 560 | 592 | 624) =>
         {
             let pair = match extended {
                 40 => format!("state.fpr[{rb}].map(|bits| bits ^ (1_u64 << 63))"),
@@ -406,6 +441,9 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 }
             };
             line!("state.fpr[{rs}] = {pair};");
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
         }
         4 | 56 | 57 | 60 | 61
             if opcode != 4 || matches!(extended & 63, 6 | 7 | 38 | 39) && word & 1 == 0 =>
@@ -460,6 +498,36 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             line!("state.pc = {destination:#010x};");
             line!("continue;");
             return Ok(false);
+        }
+        19 if extended == 0 && word & 0x0063_f801 == 0 => {
+            let destination = 28 - (rs >> 2) * 4;
+            let source = 28 - (ra >> 2) * 4;
+            line!("let field = (state.cr >> {source}) & 15;");
+            line!(
+                "state.cr = (state.cr & !{:#010x}) | (field << {destination});",
+                15u32 << destination
+            );
+        }
+        19 if word & 1 == 0 && matches!(extended, 33 | 129 | 193 | 225 | 257 | 289 | 417 | 449) => {
+            let expression = match extended {
+                33 => "!(left | right)",
+                129 => "left & !right",
+                193 => "left ^ right",
+                225 => "!(left & right)",
+                257 => "left & right",
+                289 => "!(left ^ right)",
+                417 => "left | !right",
+                449 => "left | right",
+                _ => unreachable!(),
+            };
+            let destination = 31 - rs;
+            line!("let left = state.cr >> {};", 31 - ra);
+            line!("let right = state.cr >> {};", 31 - rb);
+            line!("let bit = ({expression}) & 1;");
+            line!(
+                "state.cr = (state.cr & !{:#010x}) | (bit << {destination});",
+                1u32 << destination
+            );
         }
         19 if matches!(extended, 16 | 528) && word & 0xe000 == 0 => {
             // A CTR-target branch cannot test or decrement CTR. With LK the

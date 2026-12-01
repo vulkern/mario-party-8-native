@@ -139,6 +139,18 @@ fn generated_rust_executes_a_synthetic_region() {
                 4 << 26 | 3 << 21 | 3 << 16 | 1 << 11 | 592 << 1, // ps_merge10 f3, f3, f1
                 4 << 26 | 3 << 21 | 3 << 11 | 40 << 1, // ps_neg f3, f3
                 63 << 26 | 2 << 21 | 3 << 11 | 72 << 1, // fmr f2, f3
+                63 << 26 | 0xc7 << 17 | 4 << 11 | 711 << 1 | 1, // mtfsf. 0xc7, f4
+                63 << 26 | 3 << 21 | 38 << 1, // mtfsb1 OX
+                63 << 26 | 70 << 1,          // mtfsb0 FX
+                63 << 26 | 3 << 21 | 38 << 1, // mtfsb1 on the already-set OX
+                63 << 26 | 5 << 21 | 583 << 1 | 1, // mffs. f5
+                63 << 26 | 3 << 23 | 1 << 18 | 64 << 1, // mcrfs cr3, field 1
+                63 << 26 | 7 << 23 | 5 << 12 | 134 << 1, // mtfsfi field 7, 5
+                63 << 26 | 6 << 21 | 5 << 11 | 72 << 1 | 1, // fmr. f6, f5
+                19 << 26 | 7 << 23,          // mcrf cr7, cr0
+                19 << 26 | 3 << 21 | 3 << 16 | 3 << 11 | 193 << 1, // crxor 3, 3, 3
+                19 << 26 | 31 << 16 | 31 << 11 | 289 << 1, // creqv 0, 31, 31
+                19 << 26 | 31 << 21 | 31 << 16 | 129 << 1, // crandc 31, 31, 0
             ]),
             BASE,
         )
@@ -351,9 +363,29 @@ fn float_checks() {
     assert_eq!(&ram.0[32..40], &(-2.0_f64).to_be_bytes());
     assert_eq!(state.r[4], 0x90001020);
     state.pc += 4;
-    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Outside(0x8000402c));
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Budget);
     assert_eq!(state.fpr[3], [0xfff4_0040_0000_0000, 32.0_f64.to_bits()]);
     assert_eq!(state.fpr[2], [0xfff4_0040_0000_0000, 42.0_f64.to_bits()]);
+
+    state.cr = 0x1234_5678;
+    state.fpscr = 0x0000_3001;
+    state.fpr[4][0] = 0x0100_0880;
+    state.fpr[5][1] = 123;
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 1), floats::Exit::Budget);
+    assert_eq!(state.fpscr, 0x6100_3080);
+    assert_eq!(state.cr, 0x1634_5678);
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 1), floats::Exit::Budget);
+    assert_eq!(state.fpscr, 0xf100_3080);
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 3), floats::Exit::Budget);
+    assert_eq!(state.fpscr, 0x7100_3080);
+    assert_eq!(state.cr, 0x1734_5678);
+    assert_eq!(state.fpr[5], [0xfff8_0000_7100_3080, 123]);
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 3), floats::Exit::Budget);
+    assert_eq!(state.fpscr, 0x1000_3085);
+    assert_eq!(state.cr, 0x1131_5678);
+    assert_eq!(state.fpr[6][0], 0xfff8_0000_7100_3080);
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Outside(0x8000405c));
+    assert_eq!(state.cr, 0x8131_5670);
 }
 
 fn main() {

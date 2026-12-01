@@ -107,6 +107,11 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     assert_eq!(machine.read_spr(921), None);
     assert!(machine.write_spr(1008, 0x8800));
     assert_eq!(machine.read_spr(1008), Some(0x8800));
+    assert_eq!(machine.read_spr(1017), Some(0));
+    assert!(machine.write_spr(1017, 0x0020_0001));
+    assert_eq!(machine.read_spr(1017), Some(0x0020_0000));
+    assert!(machine.write_spr(1017, 0x8000_0000));
+    assert_eq!(machine.read_spr(1017), Some(0x8000_0000));
     assert!(machine.write_spr(542, 0xe00001fe));
     assert!(machine.write_spr(543, 0xe0000002));
     assert_eq!(machine.read_spr(542), Some(0xe00001fe));

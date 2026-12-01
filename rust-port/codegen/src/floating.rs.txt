@@ -1,5 +1,45 @@
 // Floating-point memory operations keep register payloads as raw bits.
 #[allow(dead_code)]
+impl State {
+    const FP_EXCEPTION_SUMMARY: u32 = 0x8000_0000;
+    const FP_ENABLED_EXCEPTION: u32 = 0x4000_0000;
+    const FP_INVALID_SUMMARY: u32 = 0x2000_0000;
+    const FP_INVALID_CAUSES: u32 = 0x01f8_0700;
+    const FP_EXCEPTION_CAUSES: u32 = 0x1e00_0000 | Self::FP_INVALID_CAUSES;
+
+    fn write_fpscr(&mut self, mask: u32, value: u32) {
+        let mut bits = (self.fpscr & !mask) | (value & mask);
+        bits &= !(Self::FP_INVALID_SUMMARY | Self::FP_ENABLED_EXCEPTION | 0x800);
+        if bits & Self::FP_INVALID_CAUSES != 0 {
+            bits |= Self::FP_INVALID_SUMMARY;
+        }
+        if (bits >> 22) & bits & 0xf8 != 0 {
+            bits |= Self::FP_ENABLED_EXCEPTION;
+        }
+        self.fpscr = bits;
+    }
+
+    fn set_fpscr_bit(&mut self, bit: u32) {
+        let mut mask = 0x8000_0000 >> bit;
+        if mask & Self::FP_EXCEPTION_CAUSES & !self.fpscr != 0 {
+            mask |= Self::FP_EXCEPTION_SUMMARY;
+        }
+        self.write_fpscr(mask, mask);
+    }
+
+    fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {
+        let value = (self.fpscr >> fpscr_shift) & 15;
+        self.cr = (self.cr & !(15 << cr_shift)) | (value << cr_shift);
+        let clear = (15 << fpscr_shift) & (Self::FP_EXCEPTION_SUMMARY | Self::FP_EXCEPTION_CAUSES);
+        self.write_fpscr(clear, 0);
+    }
+
+    fn record_fpscr(&mut self) {
+        self.cr = (self.cr & !0x0f00_0000) | ((self.fpscr >> 4) & 0x0f00_0000);
+    }
+}
+
+#[allow(dead_code)]
 fn widen_single(bits: u32) -> u64 {
     if bits & 0x7f80_0000 == 0x7f80_0000 {
         (u64::from(bits & 0x8000_0000) << 32)

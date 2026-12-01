@@ -20,11 +20,13 @@ next PC when execution can resume.
 The subset covers `addi`, `addis`, `add` without overflow update,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with base-update forms,
-rotates and masks, LR/CTR and condition-register transfers, direct and indirect
-branches, scalar floating-point memory operations, quantized paired-single
-loads and stores, paired-single merges, and scalar and paired-single moves and
-sign operations without condition recording. The floating-point register file
-keeps both lanes as raw bits.
+rotates and masks, LR/CTR transfers, condition-register moves and bit operations,
+direct and indirect branches, scalar floating-point memory operations, quantized paired-single
+loads and stores, paired-single merges, scalar and paired-single moves and
+sign operations, and FPSCR transfers with condition recording. The floating-point
+register file keeps both lanes as raw bits. FPSCR writes maintain the exception
+summary bits and guest rounding flags. Arithmetic rounding and throwing
+floating-point exceptions will need a separate execution implementation.
 Loads and stores use big-endian guest data and a bounded RAM slice with `run`, or
 a caller-provided `Bus` with `run_with_bus`. A custom bus must implement wide
 reads and writes to support eight-byte transfers.
@@ -37,7 +39,8 @@ accesses other than LR and CTR. If the machine cannot handle an access, the code
 returns `Exit::SpecialRegister` with the guest PC, register number and direction.
 
 The Rust `BootMachine` in the parent crate provides MEM1, MEM2 and locked-cache
-addressing plus HID0, HID2, DBAT7 and GQR register state. Locked-cache block zeroing
+addressing plus HID0, HID2, L2CR, DBAT7 and GQR register state. L2 invalidation
+completes immediately in the coherent RAM model. Locked-cache block zeroing
 uses the aligned Wii cache bank and requires the HID2 enable bit. Device-ordering
 and cache maintenance instructions notify the bus. The boot probe uses a
 coherent RAM model with fixed aliases; general BAT translation and hardware
