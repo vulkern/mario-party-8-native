@@ -27,6 +27,15 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
         Err(Error::AddressOverflow)
     );
 
+    for word in [d(37, 1, 0, -4), d(33, 1, 1, 4)] {
+        assert_eq!(
+            translate(&encode(&[word]), BASE),
+            Err(Error::Unsupported {
+                address: BASE,
+                word
+            })
+        );
+    }
     let system_call = 0x4400_0002;
     let instructions = encode(&[d(14, 3, 0, 1), system_call]);
     assert_eq!(
@@ -51,10 +60,13 @@ fn generated_rust_executes_a_synthetic_region() {
         d(16, 16, 0, -12) & !3, // bdnz -12
         (18 << 26) | 16 | 1,    // bl +16
         d(14, 6, 3, 2),         // addi r6,r3,2
-        (18 << 26) | 16,        // b +16, outside the region
+        (18 << 26) | 128,       // b +128, outside the region
         d(24, 0, 0, 0),         // nop
         d(28, 3, 3, 1),         // andi. r3,r3,1
         0x4e80_0020,            // blr
+        d(37, 1, 1, -4),        // stwu r1,-4(r1), save the old SP
+        d(43, 7, 4, 2),         // lhau r7,2(r4)
+        d(45, 7, 4, 2),         // sthu r7,2(r4)
     ];
     let path = std::env::temp_dir().join(format!(
         "wii-ppc-generated-{}-{}",
@@ -141,13 +153,29 @@ fn main() {
     assert_eq!(state.r[3], 1);
     assert_eq!(ram, [0; 8]);
 
-    assert_eq!(run(&mut state, &mut ram, 0x90001000, 40), Exit::Outside(0x80004038));
+    assert_eq!(run(&mut state, &mut ram, 0x90001000, 40), Exit::Outside(0x800040a8));
     assert_eq!(&ram[4..], &[0, 0, 0, 3]);
     assert_eq!(state.r[5], 3);
     assert_eq!(state.r[6], 3);
     assert_eq!(state.ctr, 0);
     assert_eq!(state.lr, 0x80004024);
     assert_eq!(state.cr >> 28, 5);
+
+    let mut state = State { pc: 0x80004038, ..State::default() };
+    state.r[1] = 0x90001004;
+    state.r[4] = 0x90001004;
+    let mut ram = [0, 0, 0, 0, 0, 0, 0x80, 1, 0, 0];
+    assert_eq!(
+        run(&mut state, &mut ram[..2], 0x90001000, 1),
+        Exit::Memory { pc: 0x80004038, address: 0x90001000, bytes: 4 },
+    );
+    assert_eq!(state.r[1], 0x90001004);
+    assert_eq!(run(&mut state, &mut ram, 0x90001000, 3), Exit::Outside(0x80004044));
+    assert_eq!(&ram[..4], &0x90001004u32.to_be_bytes());
+    assert_eq!(state.r[1], 0x90001000);
+    assert_eq!(state.r[4], 0x90001008);
+    assert_eq!(state.r[7], 0xffff8001);
+    assert_eq!(&ram[8..], &[0x80, 1]);
 }
 "#,
     )

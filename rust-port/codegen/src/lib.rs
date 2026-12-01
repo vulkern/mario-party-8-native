@@ -141,15 +141,25 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 emit_compare(source, 0, &format!("state.r[{rs}] as i32"), "0");
             }
         }
-        32 | 34 | 36 | 38 => {
-            let bytes = if opcode & 2 == 0 { 4 } else { 1 };
+        32..=45 => {
+            let operation = opcode & !1;
+            let update = opcode & 1 != 0;
+            let load = matches!(operation, 32 | 34 | 40 | 42);
+            if update && (ra == 0 || (load && ra == rs)) {
+                return Err(Error::Unsupported { address, word });
+            }
+            let bytes = match operation {
+                32 | 36 => 4,
+                34 | 38 => 1,
+                _ => 2,
+            };
             line!("let address = {base}.wrapping_add({signed:#010x});");
             line!(
                 "let Some(index) = memory_index(address, memory_base, {bytes}, memory.len()) else {{"
             );
             line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
             line!("}};");
-            match opcode {
+            match operation {
                 32 => line!(
                     "state.r[{rs}] = u32::from_be_bytes(memory[index..index + 4].try_into().unwrap());"
                 ),
@@ -158,7 +168,19 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                     line!("memory[index..index + 4].copy_from_slice(&state.r[{rs}].to_be_bytes());")
                 }
                 38 => line!("memory[index] = state.r[{rs}] as u8;"),
+                40 => line!(
+                    "state.r[{rs}] = u16::from_be_bytes(memory[index..index + 2].try_into().unwrap()) as u32;"
+                ),
+                42 => line!(
+                    "state.r[{rs}] = i16::from_be_bytes(memory[index..index + 2].try_into().unwrap()) as u32;"
+                ),
+                44 => line!(
+                    "memory[index..index + 2].copy_from_slice(&(state.r[{rs}] as u16).to_be_bytes());"
+                ),
                 _ => unreachable!(),
+            }
+            if update {
+                line!("state.r[{ra}] = address;");
             }
         }
         16 => {
