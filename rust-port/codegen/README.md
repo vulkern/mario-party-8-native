@@ -19,8 +19,8 @@ next PC when execution can resume.
 The subset covers `addi`, `addis`, `add` without overflow update,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with base-update forms,
-and direct conditional and unconditional
-branches, and `blr`. Loads and stores use big-endian guest data and a bounded
+rotates and masks, LR/CTR and condition-register transfers, and both direct
+and indirect branches. Loads and stores use big-endian guest data and a bounded
 RAM slice. The caller owns all guest memory mappings. Unsupported instructions
 abort translation and report the word and guest address.
 

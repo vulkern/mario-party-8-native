@@ -14,6 +14,14 @@ fn d(opcode: u32, rt: u32, ra: u32, immediate: i16) -> u32 {
     opcode << 26 | rt << 21 | ra << 16 | u32::from(immediate as u16)
 }
 
+fn spr(extended: u32, reg: u32, number: u32) -> u32 {
+    (31 << 26) | (reg << 21) | ((number & 31) << 16) | ((number >> 5) << 11) | (extended << 1)
+}
+
+fn rotate(opcode: u32, source: u32, dest: u32, shift: u32, begin: u32, end: u32) -> u32 {
+    opcode << 26 | source << 21 | dest << 16 | shift << 11 | begin << 6 | end << 1
+}
+
 #[test]
 fn rejects_partial_inputs_and_unsupported_instructions() {
     assert_eq!(translate(&[], BASE), Err(Error::Empty));
@@ -50,23 +58,34 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
 #[test]
 fn generated_rust_executes_a_synthetic_region() {
     let words = [
-        d(14, 3, 0, -1),        // li r3,-1
-        d(11, 8, 3, 1),         // cmpwi cr2,r3,1
-        d(16, 12, 8, 8),        // blt cr2,+8
-        d(14, 3, 0, 99),        // skipped
-        d(14, 3, 3, 2),         // addi r3,r3,2
-        d(36, 3, 4, 4),         // stw r3,4(r4)
-        d(34, 5, 4, 7),         // lbz r5,7(r4)
-        d(16, 16, 0, -12) & !3, // bdnz -12
-        (18 << 26) | 16 | 1,    // bl +16
-        d(14, 6, 3, 2),         // addi r6,r3,2
-        (18 << 26) | 128,       // b +128, outside the region
-        d(24, 0, 0, 0),         // nop
-        d(28, 3, 3, 1),         // andi. r3,r3,1
-        0x4e80_0020,            // blr
-        d(37, 1, 1, -4),        // stwu r1,-4(r1), save the old SP
-        d(43, 7, 4, 2),         // lhau r7,2(r4)
-        d(45, 7, 4, 2),         // sthu r7,2(r4)
+        d(14, 3, 0, -1),                                    // li r3,-1
+        d(11, 8, 3, 1),                                     // cmpwi cr2,r3,1
+        d(16, 12, 8, 8),                                    // blt cr2,+8
+        d(14, 3, 0, 99),                                    // skipped
+        d(14, 3, 3, 2),                                     // addi r3,r3,2
+        d(36, 3, 4, 4),                                     // stw r3,4(r4)
+        d(34, 5, 4, 7),                                     // lbz r5,7(r4)
+        d(16, 16, 0, -12) & !3,                             // bdnz -12
+        (18 << 26) | 16 | 1,                                // bl +16
+        d(14, 6, 3, 2),                                     // addi r6,r3,2
+        (18 << 26) | 128,                                   // b +128, outside the region
+        d(24, 0, 0, 0),                                     // nop
+        d(28, 3, 3, 1),                                     // andi. r3,r3,1
+        0x4e80_0020,                                        // blr
+        d(37, 1, 1, -4),                                    // stwu r1,-4(r1), save the old SP
+        d(43, 7, 4, 2),                                     // lhau r7,2(r4)
+        d(45, 7, 4, 2),                                     // sthu r7,2(r4)
+        (18 << 26) | 0x64, // leave the memory test at its original boundary
+        spr(467, 8, 9),    // mtctr r8
+        0x4e80_0421,       // bctrl
+        (31 << 26) | (7 << 21) | (0x81 << 12) | (144 << 1), // mtcrf
+        (31 << 26) | (10 << 21) | (19 << 1), // mfcr r10
+        (18 << 26) | 0x50, // b outside
+        spr(339, 9, 8),    // mflr r9
+        0x4e80_0020,       // blr
+        rotate(20, 11, 12, 8, 24, 7), // rlwimi with a wrapped mask
+        rotate(23, 11, 13, 14, 0, 31) | 1, // rlwnm.
+        (19 << 26) | (12 << 21) | (16 << 1) | 1, // bclrl, condition false
     ];
     let path = std::env::temp_dir().join(format!(
         "wii-ppc-generated-{}-{}",
@@ -170,12 +189,32 @@ fn main() {
         Exit::Memory { pc: 0x80004038, address: 0x90001000, bytes: 4 },
     );
     assert_eq!(state.r[1], 0x90001004);
-    assert_eq!(run(&mut state, &mut ram, 0x90001000, 3), Exit::Outside(0x80004044));
+    assert_eq!(run(&mut state, &mut ram, 0x90001000, 3), Exit::Budget);
+    assert_eq!(state.pc, 0x80004044);
     assert_eq!(&ram[..4], &0x90001004u32.to_be_bytes());
     assert_eq!(state.r[1], 0x90001000);
     assert_eq!(state.r[4], 0x90001008);
     assert_eq!(state.r[7], 0xffff8001);
     assert_eq!(&ram[8..], &[0x80, 1]);
+
+    let mut state = State { pc: 0x80004048, cr: 0xa123456f, ..State::default() };
+    state.r[7] = 0x1abcdef2;
+    state.r[8] = 0x8000405c;
+    assert_eq!(run(&mut state, &mut [], 0, 10), Exit::Outside(0x800040a8));
+    assert_eq!(state.ctr, 0x8000405c);
+    assert_eq!(state.lr, 0x80004050);
+    assert_eq!(state.r[9], state.lr);
+    assert_eq!(state.r[10], 0x11234562);
+
+    state.pc = 0x80004064;
+    state.r[11] = 0x12345678;
+    state.r[12] = 0xfedcba98;
+    state.r[14] = 40;
+    assert_eq!(run(&mut state, &mut [], 0, 3), Exit::Outside(0x80004070));
+    assert_eq!(state.r[12], 0x34dcba12);
+    assert_eq!(state.r[13], 0x34567812);
+    assert_eq!(state.cr >> 28, 4);
+    assert_eq!(state.lr, 0x80004070);
 }
 "#,
     )

@@ -86,6 +86,7 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
     let rs = (word >> 21) & 31;
     let ra = (word >> 16) & 31;
     let rb = (word >> 11) & 31;
+    let extended = (word >> 1) & 1023;
     let immediate = word as u16;
     let signed = (immediate as i16 as i32) as u32;
     let base = if ra == 0 {
@@ -108,6 +109,29 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             "state.r[{rs}] = {base}.wrapping_add({:#010x});",
             signed << 16
         ),
+        20 | 21 | 23 => {
+            let mb = (word >> 6) & 31;
+            let me = (word >> 1) & 31;
+            let left = u32::MAX >> mb;
+            let right = u32::MAX << (31 - me);
+            let mask = if mb <= me { left & right } else { left | right };
+            let shift = if opcode == 23 {
+                format!("state.r[{rb}]")
+            } else {
+                rb.to_string()
+            };
+            line!("let rotated = state.r[{rs}].rotate_left({shift});");
+            if opcode == 20 {
+                line!(
+                    "state.r[{ra}] = (state.r[{ra}] & !{mask:#010x}) | (rotated & {mask:#010x});"
+                );
+            } else {
+                line!("state.r[{ra}] = rotated & {mask:#010x};");
+            }
+            if word & 1 != 0 {
+                emit_compare(source, 0, &format!("state.r[{ra}] as i32"), "0");
+            }
+        }
         24..=29 => {
             let value = u32::from(immediate) << (16 * (opcode & 1));
             let op = if opcode < 26 {
@@ -135,10 +159,45 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             &format!("state.r[{ra}] as i32"),
             &format!("{}i32", immediate as i16),
         ),
-        31 if (word >> 1) & 1023 == 266 => {
+        31 if extended == 266 => {
             line!("state.r[{rs}] = state.r[{ra}].wrapping_add(state.r[{rb}]);");
             if word & 1 != 0 {
                 emit_compare(source, 0, &format!("state.r[{rs}] as i32"), "0");
+            }
+        }
+        31 if matches!(extended, 339 | 467) && word & 1 == 0 => {
+            let register = match (rb << 5) | ra {
+                8 => "lr",
+                9 => "ctr",
+                _ => return Err(Error::Unsupported { address, word }),
+            };
+            if extended == 339 {
+                line!("state.r[{rs}] = state.{register};");
+            } else {
+                line!("state.{register} = state.r[{rs}];");
+            }
+        }
+        31 if extended == 19 && word & 0x001f_f801 == 0 => {
+            line!("state.r[{rs}] = state.cr;");
+        }
+        31 if extended == 144 && word & 0x0010_0801 == 0 => {
+            let fields = (word >> 12) & 0xff;
+            let mask = (0..8)
+                .filter(|&i| fields & (1 << i) != 0)
+                .fold(0u32, |mask, i| mask | (0xf << (i * 4)));
+            if mask != 0 {
+                line!("state.cr = (state.cr & !{mask:#010x}) | (state.r[{rs}] & {mask:#010x});");
+            }
+        }
+        31 if matches!(extended, 28 | 316 | 444) => {
+            let op = match extended {
+                28 => "&",
+                316 => "^",
+                _ => "|",
+            };
+            line!("state.r[{ra}] = state.r[{rs}] {op} state.r[{rb}];");
+            if word & 1 != 0 {
+                emit_compare(source, 0, &format!("state.r[{ra}] as i32"), "0");
             }
         }
         32..=45 => {
@@ -204,10 +263,26 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             line!("continue;");
             return Ok(false);
         }
-        19 if word == 0x4e80_0020 => {
-            line!("state.pc = state.lr & !3;");
-            line!("continue;");
-            return Ok(false);
+        19 if matches!(extended, 16 | 528) && word & 0xe000 == 0 => {
+            // A CTR-target branch cannot test or decrement CTR. With LK the
+            // destination comes from the old register, before LR is replaced.
+            if extended == 528 && rs & 4 == 0 {
+                return Err(Error::Unsupported { address, word });
+            }
+            let target = if extended == 16 { "lr" } else { "ctr" };
+            line!("let destination = state.{target} & !3;");
+            if word & 1 != 0 {
+                line!("state.lr = {next:#010x};");
+            }
+            if rs & 20 == 20 {
+                line!("state.pc = destination;");
+                line!("continue;");
+                return Ok(false);
+            }
+            line!("if branch_taken(state, {rs}, {ra}) {{");
+            line!("    state.pc = destination;");
+            line!("    continue;");
+            line!("}}");
         }
         _ => return Err(Error::Unsupported { address, word }),
     }
