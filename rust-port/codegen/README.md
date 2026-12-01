@@ -57,6 +57,9 @@ on a monotonic host clock. Guest writes change the guest counter without
 affecting device time. The production launcher still uses the hybrid host.
 Unsupported instructions
 abort translation and report the word and guest address.
+The boot machine routes RAM and the Processor Interface's interrupt cause and
+mask through its bus methods. The controller exposes a pending interrupt line.
+CPU exception entry and device scheduling are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`

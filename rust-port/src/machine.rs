@@ -18,6 +18,9 @@ const GQR0: u16 = 912;
 const GQR7: u16 = 919;
 const HID2: u16 = 920;
 const HID2_LOCKED_CACHE_ENABLE: u32 = 1 << 28;
+const PI_CAUSE: u32 = 0x0c00_3000;
+const PI_MASK: u32 = 0x0c00_3004;
+const PI_RESET_BUTTON_UP: u32 = 1 << 16;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -31,6 +34,8 @@ pub struct BootMachine {
     // MMCR0, PMC1, PMC2, SIA, MMCR1, PMC3, PMC4.
     performance: [u32; 7],
     clock: TimeBase,
+    interrupt_sources: u32,
+    interrupt_mask: u32,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -76,6 +81,60 @@ impl TimeBase {
 }
 
 impl BootMachine {
+    /// Route CPU reads to RAM or the implemented Wii device registers.
+    pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
+        let physical = address & 0x3fff_ffff;
+        let value = match physical & !3 {
+            PI_CAUSE => self.interrupt_sources | PI_RESET_BUTTON_UP,
+            PI_MASK => self.interrupt_mask,
+            _ => return self.ram.read(address, bytes),
+        };
+        match (bytes, physical & 3) {
+            (4, 0) => Some(value),
+            (2, 0) => Some(value >> 16),
+            (2, 2) => Some(value & 0xffff),
+            _ => None,
+        }
+    }
+
+    pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        match (bytes, address & 0x3fff_ffff) {
+            (4, PI_CAUSE) => self.interrupt_sources &= !value,
+            (4, PI_MASK) => self.interrupt_mask = value,
+            _ => return self.ram.write(address, bytes, value),
+        }
+        true
+    }
+
+    pub fn read_wide(&self, address: u32, bytes: u8) -> Option<u64> {
+        if bytes <= 4 {
+            self.read(address, bytes).map(u64::from)
+        } else {
+            self.ram.read_wide(address, bytes)
+        }
+    }
+
+    pub fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
+        if bytes <= 4 {
+            self.write(address, bytes, value as u32)
+        } else {
+            self.ram.write_wide(address, bytes, value)
+        }
+    }
+
+    pub fn set_interrupt_sources(&mut self, sources: u32, active: bool) {
+        let sources = sources & !PI_RESET_BUTTON_UP;
+        if active {
+            self.interrupt_sources |= sources;
+        } else {
+            self.interrupt_sources &= !sources;
+        }
+    }
+
+    pub fn external_interrupt_pending(&self) -> bool {
+        self.interrupt_sources & self.interrupt_mask != 0
+    }
+
     /// Monotonic Wii ticks for device timing, independent of guest writes.
     pub fn host_time_base(&self) -> u64 {
         TimeBase::ticks(self.clock.started.elapsed())
@@ -140,6 +199,31 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn processor_interface_masks_and_acknowledges_interrupt_sources() {
+        let mut machine = BootMachine::default();
+        let cause = 0xcc00_3000;
+        let mask = 0xcc00_3004;
+        assert_eq!(machine.read(cause, 4), Some(PI_RESET_BUTTON_UP));
+        machine.set_interrupt_sources(0x1080, true);
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(PI_MASK, 4, 0x1080));
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(machine.read_wide(mask, 4), Some(0x1080));
+        assert_eq!(machine.read(cause, 2), Some(1));
+        assert_eq!(machine.read(cause + 2, 2), Some(0x1080));
+        assert!(!machine.write(mask + 2, 2, 0));
+        assert!(!machine.write_wide(cause, 8, u64::MAX));
+        assert!(machine.write(cause, 4, PI_RESET_BUTTON_UP | 0x1000));
+        assert_eq!(machine.read(cause, 4), Some(PI_RESET_BUTTON_UP | 0x80));
+        assert!(machine.external_interrupt_pending());
+        machine.set_interrupt_sources(0x80, false);
+        assert!(!machine.external_interrupt_pending());
+        assert_eq!(machine.read(mask, 4), Some(0x1080));
+        assert_eq!(machine.read(mask + 1, 2), None);
+        assert_eq!(machine.read(0xcc00_3008, 4), None);
+    }
 
     #[test]
     fn guest_time_base_preserves_the_other_half_and_wraps() {
