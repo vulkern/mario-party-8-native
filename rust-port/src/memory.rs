@@ -51,6 +51,23 @@ impl WiiRam {
         Some(&mut self.banks[bank][range])
     }
 
+    pub(crate) fn copy_dma(&mut self, from: u32, to: u32, bytes: usize) -> Option<()> {
+        let (source, source_range) = locate(from, bytes)?;
+        let (destination, destination_range) = locate(to, bytes)?;
+        if source == destination {
+            self.banks[source].copy_within(source_range, destination_range.start);
+            return Some(());
+        }
+        let (lower, upper) = self.banks.split_at_mut(source.max(destination));
+        let (source, destination) = if source < destination {
+            (&lower[source], &mut upper[0])
+        } else {
+            (&upper[0], &mut lower[destination])
+        };
+        destination[destination_range].copy_from_slice(&source[source_range]);
+        Some(())
+    }
+
     pub(crate) fn zero_cache_block(&mut self, address: u32) -> bool {
         let Some((bank, range)) = locate(address & !31, 32) else {
             return false;

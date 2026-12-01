@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crate::TIME_BASE_HZ;
+use crate::aram::Aram;
 use crate::audio_interface::AudioInterface;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
@@ -56,6 +57,7 @@ pub struct BootMachine {
     ipc: Ipc,
     memory_interface: MemoryInterface,
     dsp: DspControl,
+    aram: Aram,
     audio: AudioInterface,
     exi: Exi,
     disc: DiscInterface,
@@ -115,6 +117,9 @@ impl BootMachine {
         if (bytes, physical) == (2, DSP_CONTROL) {
             return Some(u32::from(self.dsp.read(self.host_time_base())));
         }
+        if let Some(register) = Aram::offset(physical) {
+            return self.aram.read(register, bytes);
+        }
         if bytes == 4
             && let Some(register) = AudioInterface::register(physical)
         {
@@ -160,6 +165,15 @@ impl BootMachine {
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
+        if let Some(register) = Aram::offset(physical) {
+            let Some(completed) = self.aram.write(register, bytes, value, &mut self.ram) else {
+                return false;
+            };
+            if completed {
+                self.dsp.signal(DspInterrupt::AcceleratorDma);
+            }
+            return true;
+        }
         if let Some(register) = VideoInterface::offset(physical) {
             return self
                 .video
@@ -398,6 +412,42 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aram_dma_copies_between_memory_banks_and_signals_completion() {
+        let mut machine = BootMachine::default();
+        let dsp = 0xcc00_5000;
+        assert_eq!(machine.read(dsp + 0x16, 2), Some(1));
+        assert!(machine.write(dsp + 0x12, 2, 0x9999));
+        assert_eq!(machine.read(dsp + 0x12, 2), Some(0x19));
+        assert!(machine.write(PI_MASK, 4, PI_DSP));
+        assert!(machine.write(dsp + 0x0a, 2, 0x0844));
+        assert!(machine.ram.write(0x8000_1000, 4, 0x1234_5678));
+        assert!(machine.write(dsp + 0x20, 4, 0x101f));
+        assert!(machine.write(dsp + 0x24, 4, 0x201f));
+        assert!(machine.write(dsp + 0x28, 2, 0));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(dsp + 0x2a, 2, 0x3f));
+        assert_eq!(machine.ram.read(0x9000_2000, 4), Some(0x1234_5678));
+        assert_eq!(machine.read(dsp + 0x20, 4), Some(0x1020));
+        assert_eq!(machine.read(dsp + 0x28, 4), Some(0));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(dsp + 0x0a, 2, 0x0864));
+        assert!(!machine.external_interrupt_pending());
+
+        assert!(machine.write(dsp + 0x20, 4, 0x3000));
+        assert!(machine.write(dsp + 0x24, 4, 0x2000));
+        assert!(machine.write(dsp + 0x28, 4, 0x8000_0020));
+        assert_eq!(machine.ram.read(0x8000_3000, 4), Some(0x1234_5678));
+        assert_eq!(machine.read(dsp + 0x28, 4), Some(0x8000_0000));
+        assert!(machine.write(dsp + 0x0a, 2, 0x0864));
+        assert!(machine.write(dsp + 0x20, 4, 0x017f_ffe0));
+        assert!(machine.write(dsp + 0x24, 4, 0x2000));
+        assert!(!machine.write(dsp + 0x28, 4, 0x8000_0040));
+        assert_eq!(machine.read(dsp + 0x20, 4), Some(0x017f_ffe0));
+        assert_eq!(machine.ram.read(0x817f_ffe0, 4), Some(0));
+        assert!(!machine.external_interrupt_pending());
+    }
 
     #[test]
     fn hollywood_startup_registers_accept_initialization_through_both_mirrors() {
