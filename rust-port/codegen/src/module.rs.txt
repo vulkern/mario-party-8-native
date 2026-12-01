@@ -37,6 +37,16 @@ fn branch_taken(state: &mut State, options: u32, bit: u32) -> bool {
     count_matches && condition_matches
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Maintenance {
+    Synchronize,
+    SynchronizeInstructions,
+    OrderDeviceAccess,
+    Prefetch(u32),
+    StoreDataBlock(u32),
+}
+
 /// The generated CPU accesses guest RAM and devices through this interface.
 /// Multi-byte values are presented in guest byte order as integers.
 #[allow(dead_code)] // A generated module may use only some bus operations.
@@ -44,8 +54,20 @@ pub trait Bus {
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
 
-    fn read_spr(&mut self, _number: u16) -> Option<u32> { None }
-    fn write_spr(&mut self, _number: u16, _value: u32) -> bool { false }
+    fn read_spr(&mut self, _number: u16) -> Option<u32> {
+        None
+    }
+    fn write_spr(&mut self, _number: u16, _value: u32) -> bool {
+        false
+    }
+
+    /// Coherent RAM needs no action. A device-backed machine can flush or
+    /// order pending accesses before the following instruction runs.
+    fn maintain_memory(&mut self, _operation: Maintenance) {}
+    /// Zero the whole aligned block, or return false without changing memory.
+    fn zero_cache_block(&mut self, _address: u32, _locked: bool) -> bool {
+        false
+    }
 
     /// Called after `mtmsr`. PC points to the next instruction. A system
     /// implementing interrupts can update registers and redirect execution.
@@ -54,7 +76,14 @@ pub trait Bus {
 
 #[allow(dead_code)]
 pub fn run(state: &mut State, memory: &mut [u8], memory_base: u32, budget: usize) -> Exit {
-    run_with_bus(state, &mut FlatRam { memory, base: memory_base }, budget)
+    run_with_bus(
+        state,
+        &mut FlatRam {
+            memory,
+            base: memory_base,
+        },
+        budget,
+    )
 }
 
 #[allow(dead_code)]
@@ -71,8 +100,27 @@ impl Bus for FlatRam<'_> {
         Some(u32::from_be_bytes(word))
     }
 
+    fn zero_cache_block(&mut self, address: u32, locked: bool) -> bool {
+        if locked {
+            return false;
+        }
+        let Some(start) = (address & !31).checked_sub(self.base) else {
+            return false;
+        };
+        let start = start as usize;
+        let Some(end) = start.checked_add(32) else {
+            return false;
+        };
+        let Some(block) = self.memory.get_mut(start..end) else {
+            return false;
+        };
+        block.fill(0);
+        true
+    }
+
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
-        let Some((start, width)) = memory_range(address, self.base, bytes, self.memory.len()) else {
+        let Some((start, width)) = memory_range(address, self.base, bytes, self.memory.len())
+        else {
             return false;
         };
         self.memory[start..start + width].copy_from_slice(&value.to_be_bytes()[4 - width..]);

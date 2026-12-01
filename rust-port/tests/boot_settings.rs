@@ -97,6 +97,26 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     assert_eq!(machine.read_spr(920), Some(0x80000000));
     assert!(!machine.write_spr(921, 0));
     assert_eq!(machine.read_spr(921), None);
+    assert!(machine.write_spr(1008, 0x8800));
+    assert_eq!(machine.read_spr(1008), Some(0x8800));
+    assert!(machine.write_spr(542, 0xe00001fe));
+    assert!(machine.write_spr(543, 0xe0000002));
+    assert_eq!(machine.read_spr(542), Some(0xe00001fe));
+    assert_eq!(machine.read_spr(543), Some(0xe0000002));
+    assert!(machine.write_spr(912, 7));
+    assert!(machine.write_spr(919, 5));
+    assert_eq!(machine.read_spr(912), Some(7));
+    assert_eq!(machine.read_spr(913), Some(0));
+    assert_eq!(machine.read_spr(919), Some(5));
+
+    assert!(!machine.zero_cache_block(0xe0000001, true));
+    assert_eq!(machine.ram.read(0xe0000000, 1), Some(0xfe));
+    assert!(machine.write_spr(920, 0x10000000));
+    assert!(!machine.zero_cache_block(0x80000001, true));
+    assert!(machine.ram.write(0xe0000020, 1, 0x12));
+    assert!(machine.zero_cache_block(0xe000001f, true));
+    assert_eq!(machine.ram.read(0xe0000000, 4), Some(0));
+    assert_eq!(machine.ram.read(0xe0000020, 1), Some(0x12));
 
     let mut memory = Memory::default();
     dol.load(&mut memory);

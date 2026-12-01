@@ -241,6 +241,31 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 emit_compare(source, 0, &format!("state.r[{rs}] as i32"), "0");
             }
         }
+        19 | 31 if matches!(word, 0x4c00_012c | 0x7c00_04ac | 0x7c00_06ac) => {
+            let operation = match word {
+                0x4c00_012c => "SynchronizeInstructions",
+                0x7c00_04ac => "Synchronize",
+                _ => "OrderDeviceAccess",
+            };
+            line!("bus.maintain_memory(Maintenance::{operation});");
+        }
+        31 if matches!(extended, 54 | 278) && word & 1 == 0 && rs == 0 => {
+            let operation = if extended == 54 {
+                "StoreDataBlock"
+            } else {
+                "Prefetch"
+            };
+            line!(
+                "bus.maintain_memory(Maintenance::{operation}({base}.wrapping_add(state.r[{rb}])));"
+            );
+        }
+        4 | 31 if extended == 1014 && word & 1 == 0 && rs == 0 => {
+            let locked = opcode == 4;
+            line!("let address = {base}.wrapping_add(state.r[{rb}]) & !31;");
+            line!("if !bus.zero_cache_block(address, {locked}) {{");
+            line!("    return Exit::Memory {{ pc: state.pc, address, bytes: 32 }};");
+            line!("}}");
+        }
         31 if extended == 83 && word & 0x001f_f801 == 0 => {
             line!("state.r[{rs}] = state.msr;");
         }

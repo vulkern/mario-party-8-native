@@ -30,7 +30,11 @@ accesses other than LR and CTR. If the machine cannot handle an access, the code
 returns `Exit::SpecialRegister` with the guest PC, register number and direction.
 
 The Rust `BootMachine` in the parent crate provides MEM1, MEM2 and locked-cache
-addressing plus HID2 register state. It is used for isolated boot probes. The
+addressing plus HID0, HID2, DBAT7 and GQR register state. Locked-cache block zeroing
+uses the aligned Wii cache bank and requires the HID2 enable bit. Device-ordering
+and cache maintenance instructions notify the bus. The boot probe uses a
+coherent RAM model with fixed aliases; general BAT translation and hardware
+cache timing are outside that model. It is used for isolated boot probes. The
 production launcher still uses the hybrid host. Unsupported instructions
 abort translation and report the word and guest address.
 

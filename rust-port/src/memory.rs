@@ -7,10 +7,12 @@ use crate::loader::ProgramMemory;
 
 pub(crate) const MEM1_SIZE: u32 = 24 << 20;
 pub(crate) const MEM2_SIZE: u32 = 64 << 20;
+pub(crate) const LOCKED_CACHE: u32 = 0x20000000;
+pub(crate) const LOCKED_CACHE_SIZE: u32 = 0x4000;
 const BANKS: [(u32, u32); 3] = [
     (0, MEM1_SIZE),
     (0x10000000, MEM2_SIZE),
-    (0x20000000, 0x4000),
+    (LOCKED_CACHE, LOCKED_CACHE_SIZE),
 ];
 
 /// Map the Wii runtime's physical, cached and uncached aliases into their
@@ -44,6 +46,14 @@ impl Default for WiiRam {
 }
 
 impl WiiRam {
+    pub(crate) fn zero_cache_block(&mut self, address: u32) -> bool {
+        let Some((bank, range)) = locate(address & !31, 32) else {
+            return false;
+        };
+        self.banks[bank][range].fill(0);
+        true
+    }
+
     pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
         let width = width(bytes)?;
         let (bank, range) = locate(address, width)?;

@@ -103,14 +103,20 @@ fn generated_rust_executes_a_synthetic_region() {
         fixture.0.join("devices.rs"),
         translate(
             &encode(&[
-                (31 << 26) | (3 << 21) | (83 << 1),  // mfmsr r3
-                (31 << 26) | (5 << 21) | (146 << 1), // mtmsr r5
-                d(36, 3, 6, 0),                      // skipped by interrupt entry
-                d(44, 5, 6, 2),                      // sth r5,2(r6)
-                d(42, 7, 6, 4),                      // lha r7,4(r6)
-                spr(467, 5, 920),                    // mtspr HID2,r5
-                spr(339, 8, 920),                    // mfspr r8,HID2
-                spr(339, 9, 921),                    // unmodeled read
+                (31 << 26) | (3 << 21) | (83 << 1),              // mfmsr r3
+                (31 << 26) | (5 << 21) | (146 << 1),             // mtmsr r5
+                d(36, 3, 6, 0),                                  // skipped by interrupt entry
+                d(44, 5, 6, 2),                                  // sth r5,2(r6)
+                d(42, 7, 6, 4),                                  // lha r7,4(r6)
+                spr(467, 5, 920),                                // mtspr HID2,r5
+                spr(339, 8, 920),                                // mfspr r8,HID2
+                spr(339, 9, 921),                                // unmodeled read
+                (31 << 26) | (6 << 16) | (5 << 11) | (278 << 1), // dcbt r6,r5
+                (31 << 26) | (6 << 16) | (54 << 1),              // dcbst r6,r0
+                0x7c00_04ac,                                     // sync
+                0x4c00_012c,                                     // isync
+                0x7c00_06ac,                                     // eieio
+                (4 << 26) | (6 << 16) | (1 << 11) | (1014 << 1), // dcbz_l r6,r1
             ]),
             BASE,
         )
@@ -224,6 +230,8 @@ struct DeviceBus {
     writes: Vec<(u32, u8, u32)>,
     interrupt_checks: u32,
     hid2: u32,
+    maintenance: Vec<devices::Maintenance>,
+    zeroed: Vec<(u32, bool)>,
 }
 
 impl devices::Bus for DeviceBus {
@@ -244,6 +252,15 @@ impl devices::Bus for DeviceBus {
     fn write_spr(&mut self, number: u16, value: u32) -> bool {
         assert_eq!(number, 920);
         self.hid2 = value;
+        true
+    }
+
+    fn maintain_memory(&mut self, operation: devices::Maintenance) {
+        self.maintenance.push(operation);
+    }
+
+    fn zero_cache_block(&mut self, address: u32, locked: bool) -> bool {
+        self.zeroed.push((address, locked));
         true
     }
 
@@ -345,6 +362,21 @@ fn main() {
     assert_eq!(state.r[9], 0);
     assert_eq!(bus.interrupt_checks, 1);
     assert_eq!(bus.writes, [(0xcc000002, 2, 0x8000)]);
+
+    state.pc = 0x80004020;
+    state.r[6] = 0xe0000000;
+    state.r[5] = 35;
+    state.r[1] = 47;
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 6), devices::Exit::Outside(0x80004038));
+    assert_eq!(bus.maintenance, [
+        devices::Maintenance::Prefetch(0xe0000023),
+        devices::Maintenance::StoreDataBlock(0xe0000000),
+        devices::Maintenance::Synchronize,
+        devices::Maintenance::SynchronizeInstructions,
+        devices::Maintenance::OrderDeviceAccess,
+    ]);
+    assert_eq!(bus.zeroed, [(0xe0000020, true)]);
+
 
 
 }
