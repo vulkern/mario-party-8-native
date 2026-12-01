@@ -1,6 +1,8 @@
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct State {
     pub r: [u32; 32],
+    /// Raw binary64 bits for each floating-point register lane.
+    pub fpr: [[u64; 2]; 32],
     pub pc: u32,
     pub lr: u32,
     pub ctr: u32,
@@ -15,13 +17,30 @@ pub enum Exit {
     /// The next address is outside this module's translated code.
     Outside(u32),
     /// An instruction at a discovered address is not modeled yet.
-    Unsupported { pc: u32, word: u32 },
+    Unsupported {
+        pc: u32,
+        word: u32,
+    },
     /// The machine has no implementation for this register access.
-    SpecialRegister { pc: u32, number: u16, write: bool },
+    SpecialRegister {
+        pc: u32,
+        number: u16,
+        write: bool,
+    },
+    InvalidQuantization {
+        pc: u32,
+        number: u16,
+        kind: u8,
+    },
+
     /// The instruction budget ended before the next instruction.
     Budget,
     /// A modeled load or store exceeds the supplied guest RAM.
-    Memory { pc: u32, address: u32, bytes: u8 },
+    Memory {
+        pc: u32,
+        address: u32,
+        bytes: u8,
+    },
 }
 
 #[allow(dead_code)]
@@ -53,6 +72,17 @@ pub enum Maintenance {
 pub trait Bus {
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
+
+    fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
+        if bytes > 4 {
+            return None;
+        }
+        self.read(address, bytes).map(u64::from)
+    }
+    /// Accept the whole transfer or leave the destination unchanged.
+    fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
+        bytes <= 4 && self.write(address, bytes, value as u32)
+    }
 
     fn read_spr(&mut self, _number: u16) -> Option<u32> {
         None
@@ -94,10 +124,17 @@ struct FlatRam<'a> {
 
 impl Bus for FlatRam<'_> {
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        if bytes > 4 {
+            return None;
+        }
+        self.read_wide(address, bytes).map(|value| value as u32)
+    }
+
+    fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
         let (start, width) = memory_range(address, self.base, bytes, self.memory.len())?;
-        let mut word = [0; 4];
-        word[4 - width..].copy_from_slice(&self.memory[start..start + width]);
-        Some(u32::from_be_bytes(word))
+        let mut word = [0; 8];
+        word[8 - width..].copy_from_slice(&self.memory[start..start + width]);
+        Some(u64::from_be_bytes(word))
     }
 
     fn zero_cache_block(&mut self, address: u32, locked: bool) -> bool {
@@ -119,11 +156,15 @@ impl Bus for FlatRam<'_> {
     }
 
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        bytes <= 4 && self.write_wide(address, bytes, u64::from(value))
+    }
+
+    fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
         let Some((start, width)) = memory_range(address, self.base, bytes, self.memory.len())
         else {
             return false;
         };
-        self.memory[start..start + width].copy_from_slice(&value.to_be_bytes()[4 - width..]);
+        self.memory[start..start + width].copy_from_slice(&value.to_be_bytes()[8 - width..]);
         true
     }
 }
@@ -131,7 +172,7 @@ impl Bus for FlatRam<'_> {
 #[allow(dead_code)]
 fn memory_range(address: u32, base: u32, bytes: u8, length: usize) -> Option<(usize, usize)> {
     let width = match bytes {
-        1 | 2 | 4 => usize::from(bytes),
+        1 | 2 | 4 | 8 => usize::from(bytes),
         _ => return None,
     };
     let start = usize::try_from(address.checked_sub(base)?).ok()?;

@@ -124,6 +124,28 @@ fn generated_rust_executes_a_synthetic_region() {
     )
     .unwrap();
 
+    fs::write(
+        fixture.0.join("floats.rs"),
+        translate(
+            &encode(&[
+                d(56, 0, 4, 0), // psq_l f0,0(r4),0,0
+                d(61, 0, 4, 8), // psq_stu f0,8(r4),0,0
+                (4 << 26) | (1 << 21) | (4 << 16) | (5 << 11) | (1 << 10) | (1 << 7) | (38 << 1),
+                d(60, 1, 4, 0x1ffd),         // psq_st f1,-3(r4),0,1
+                d(50, 2, 4, 4),              // lfd f2,4(r4)
+                d(55, 2, 4, 12),             // stfdu f2,12(r4)
+                d(56, 3, 4, 0x3000),         // invalid type from GQR3
+                4 << 26 | 3 << 21 | 72 << 1, // ps_mr f3, f0
+                4 << 26 | 3 << 21 | 3 << 16 | 1 << 11 | 592 << 1, // ps_merge10 f3, f3, f1
+                4 << 26 | 3 << 21 | 3 << 11 | 40 << 1, // ps_neg f3, f3
+                63 << 26 | 2 << 21 | 3 << 11 | 72 << 1, // fmr f2, f3
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
     let linked = fixture.0.join("linked.rs");
     let linked_dol = fixture.0.join("linked.dol");
     let mut image = vec![0u8; 0x100];
@@ -223,6 +245,7 @@ fn generated_rust_executes_a_synthetic_region() {
 mod generated;
 mod linked;
 mod devices;
+mod floats;
 use generated::{Exit, State, run};
 
 #[derive(Default)]
@@ -273,7 +296,68 @@ impl devices::Bus for DeviceBus {
 }
 
 
+struct FloatRam(Vec<u8>);
+
+impl floats::Bus for FloatRam {
+    fn read(&mut self, _: u32, _: u8) -> Option<u32> { None }
+    fn write(&mut self, _: u32, _: u8, _: u32) -> bool { false }
+
+    fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
+        let at = address.checked_sub(0x90001000)? as usize;
+        let mut raw = [0; 8];
+        raw[8 - bytes as usize..].copy_from_slice(self.0.get(at..at + bytes as usize)?);
+        Some(u64::from_be_bytes(raw))
+    }
+
+    fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
+        let at = (address - 0x90001000) as usize;
+        let Some(buffer) = self.0.get_mut(at..at + bytes as usize) else { return false };
+        buffer.copy_from_slice(&value.to_be_bytes()[8 - bytes as usize..]);
+        true
+    }
+
+    fn read_spr(&mut self, number: u16) -> Option<u32> {
+        match number {
+            912 => Some(0),
+            913 => Some(0x02060106), // load s8 at scale 2, store s8 at scale 1
+            915 => Some(0x00030000),
+            _ => None,
+        }
+    }
+}
+
+fn float_checks() {
+    let mut state = floats::State { pc: 0x80004000, ..Default::default() };
+    state.r[4] = 0x90001000;
+    state.r[5] = 12;
+    state.fpr[2][1] = 42.0_f64.to_bits();
+    let mut ram = FloatRam(vec![0xa1; 12]);
+    ram.0[..8].copy_from_slice(&0xbf800000_7fa00200_u64.to_be_bytes());
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 2),
+        floats::Exit::Memory { pc: 0x80004004, address: 0x90001008, bytes: 8 });
+    assert_eq!(state.r[4], 0x90001000);
+    assert_eq!(&ram.0[8..], &[0xa1; 4]);
+    assert_eq!(state.fpr[0], [(-1.0_f64).to_bits(), 0x7ff4_0040_0000_0000]);
+
+    ram.0.resize(48, 0);
+    ram.0[20] = 0x80;
+    ram.0[24..32].copy_from_slice(&(-2.0_f64).to_be_bytes());
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 6),
+        floats::Exit::InvalidQuantization { pc: 0x80004018, number: 915, kind: 3 });
+    assert_eq!(&ram.0[8..16], &0xbf800000_7fa00200_u64.to_be_bytes());
+    assert_eq!(&ram.0[17..19], &[0xc0, 2]);
+    assert_eq!(state.fpr[1], [(-32.0_f64).to_bits(), 1.0_f64.to_bits()]);
+    assert_eq!(state.fpr[2], [(-2.0_f64).to_bits(), 42.0_f64.to_bits()]);
+    assert_eq!(&ram.0[32..40], &(-2.0_f64).to_be_bytes());
+    assert_eq!(state.r[4], 0x90001020);
+    state.pc += 4;
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Outside(0x8000402c));
+    assert_eq!(state.fpr[3], [0xfff4_0040_0000_0000, 32.0_f64.to_bits()]);
+    assert_eq!(state.fpr[2], [0xfff4_0040_0000_0000, 42.0_f64.to_bits()]);
+}
+
 fn main() {
+    float_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -416,6 +500,7 @@ impl Drop for Fixture {
             "linked.rs",
             "linked.dol",
             "devices.rs",
+            "floats.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }

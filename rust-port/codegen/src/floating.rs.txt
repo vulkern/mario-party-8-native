@@ -1,0 +1,152 @@
+// Floating-point memory operations keep register payloads as raw bits.
+#[allow(dead_code)]
+fn widen_single(bits: u32) -> u64 {
+    if bits & 0x7f80_0000 == 0x7f80_0000 {
+        (u64::from(bits & 0x8000_0000) << 32)
+            | 0x7ff0_0000_0000_0000
+            | (u64::from(bits & 0x007f_ffff) << 29)
+    } else {
+        f64::from(f32::from_bits(bits)).to_bits()
+    }
+}
+
+#[allow(dead_code)]
+fn narrow_single(bits: u64, flush: bool) -> u32 {
+    let mut single = if bits & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 {
+        let payload = ((bits >> 29) as u32) & 0x007f_ffff;
+        ((bits >> 32) as u32 & 0x8000_0000) | 0x7f80_0000 | payload
+    } else {
+        (f64::from_bits(bits) as f32).to_bits()
+    };
+    if flush && single & 0x7f80_0000 == 0 {
+        single &= 0x8000_0000;
+    }
+    single
+}
+
+#[allow(dead_code)]
+fn float_transfer(
+    state: &mut State,
+    bus: &mut impl Bus,
+    address: u32,
+    register: usize,
+    load: bool,
+    double: bool,
+) -> Result<(), Exit> {
+    let bytes = if double { 8 } else { 4 };
+    let fault = Exit::Memory {
+        pc: state.pc,
+        address,
+        bytes,
+    };
+    if load {
+        let raw = bus.read_wide(address, bytes).ok_or(fault)?;
+        if double {
+            state.fpr[register][0] = raw;
+        } else {
+            state.fpr[register] = [widen_single(raw as u32); 2];
+        }
+    } else {
+        let bits = state.fpr[register][0];
+        let value = if double {
+            bits
+        } else {
+            u64::from(narrow_single(bits, false))
+        };
+        if !bus.write_wide(address, bytes, value) {
+            return Err(fault);
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn paired_transfer(
+    state: &mut State,
+    bus: &mut impl Bus,
+    address: u32,
+    register: usize,
+    gqr: u16,
+    single: bool,
+    load: bool,
+) -> Result<(), Exit> {
+    let number = 912 + gqr;
+    let control = bus.read_spr(number).ok_or(Exit::SpecialRegister {
+        pc: state.pc,
+        number,
+        write: false,
+    })?;
+    let control = if load { control >> 16 } else { control };
+    let kind = (control & 7) as u8;
+    let width = match kind {
+        0 => 4,
+        4 | 6 => 1,
+        5 | 7 => 2,
+        _ => {
+            return Err(Exit::InvalidQuantization {
+                pc: state.pc,
+                number,
+                kind,
+            });
+        }
+    };
+    let scale = ((control >> 8) & 63) as i32;
+    let scale = if scale >= 32 { scale - 64 } else { scale };
+    let bytes = width * if single { 1 } else { 2 };
+    let fault = Exit::Memory {
+        pc: state.pc,
+        address,
+        bytes,
+    };
+    let lane_bits = u32::from(width) * 8;
+    if load {
+        let packed = bus.read_wide(address, bytes).ok_or(fault)?;
+        let decode = |lane| dequantize(lane, kind, scale);
+        let first = decode((packed >> if single { 0 } else { lane_bits }) as u32);
+        let second = if single {
+            1.0_f64.to_bits()
+        } else {
+            decode(packed as u32)
+        };
+        state.fpr[register] = [first, second];
+    } else {
+        let [first, second] = state.fpr[register];
+        let first = u64::from(quantize(first, kind, scale));
+        let value = if single {
+            first
+        } else {
+            (first << lane_bits) | u64::from(quantize(second, kind, scale))
+        };
+        if !bus.write_wide(address, bytes, value) {
+            return Err(fault);
+        }
+    }
+    Ok(())
+}
+
+fn dequantize(bits: u32, kind: u8, scale: i32) -> u64 {
+    let value = match kind {
+        0 => return widen_single(bits),
+        4 => f64::from(bits as u8),
+        5 => f64::from(bits as u16),
+        6 => f64::from(bits as i8),
+        7 => f64::from(bits as i16),
+        _ => unreachable!(),
+    };
+    (value * 2.0_f64.powi(-scale)).to_bits()
+}
+
+fn quantize(bits: u64, kind: u8, scale: i32) -> u32 {
+    if kind == 0 {
+        return narrow_single(bits, true);
+    }
+    let value = f64::from_bits(bits) * 2.0_f64.powi(scale);
+    // Rust integer casts truncate and saturate, with NaN producing zero.
+    match kind {
+        4 => u32::from(value as u8),
+        5 => u32::from(value as u16),
+        6 => u32::from(value as i8 as u8),
+        7 => u32::from(value as i16 as u16),
+        _ => unreachable!(),
+    }
+}

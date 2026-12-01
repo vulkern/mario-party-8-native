@@ -20,9 +20,16 @@ next PC when execution can resume.
 The subset covers `addi`, `addis`, `add` without overflow update,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with base-update forms,
-rotates and masks, LR/CTR and condition-register transfers, and both direct
-and indirect branches. Loads and stores use big-endian guest data and a bounded
-RAM slice with `run`, or a caller-provided `Bus` with `run_with_bus`.
+rotates and masks, LR/CTR and condition-register transfers, direct and indirect
+branches, scalar floating-point memory operations, quantized paired-single
+loads and stores, paired-single merges, and scalar and paired-single moves and
+sign operations without condition recording. The floating-point register file
+keeps both lanes as raw bits.
+Loads and stores use big-endian guest data and a bounded RAM slice with `run`, or
+a caller-provided `Bus` with `run_with_bus`. A custom bus must implement wide
+reads and writes to support eight-byte transfers.
+Single-precision stores round finite values using the host conversion, as in
+the current C runtime. Exact Gekko truncation for non-single inputs is pending.
 The bus can route accesses to guest devices and receives an instruction-boundary
 callback after a machine-state register write. Its interrupt and address
 translation behavior belongs to the caller. The bus also receives special-register
@@ -44,7 +51,7 @@ follows supported control flow through all DOL text sections, starting at the
 DOL entry. Additional hexadecimal roots allow known indirect targets to be
 included. Execution reports an unimplemented instruction with its PC and word,
 and reports an undiscovered address separately. Whole-title translation, REL
-support, and game-runtime integration are still pending. CPU exceptions,
-floating point, paired singles, hardware registers, and dynamic title modules
-remain outside this subset. The tests use original synthetic instructions and
+support, and game-runtime integration are still pending. CPU exception delivery,
+floating-point arithmetic, and most hardware devices remain outside this subset.
+The tests use original synthetic instructions and
 compile generated Rust with `rustc` before exercising the modeled behavior.

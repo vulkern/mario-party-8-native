@@ -92,6 +92,14 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     assert!(!machine.ram.write(0x817ffffe, 4, u32::MAX));
     assert_eq!(machine.ram.read(0x817ffffe, 2), Some(0));
     assert_eq!(machine.ram.read(0xcc000000, 4), None);
+    assert!(machine.ram.write_wide(0x90002001, 8, 0x0123_4567_89ab_cdef));
+    assert_eq!(
+        machine.ram.read_wide(0xd0002001, 8),
+        Some(0x0123_4567_89ab_cdef)
+    );
+    assert!(machine.ram.write(0x817ffffc, 4, 0x0123_4567));
+    assert!(!machine.ram.write_wide(0x817ffffc, 8, u64::MAX));
+    assert_eq!(machine.ram.read(0x817ffffc, 4), Some(0x0123_4567));
     assert_eq!(machine.read_spr(920), Some(0));
     assert!(machine.write_spr(920, 0x80000000));
     assert_eq!(machine.read_spr(920), Some(0x80000000));

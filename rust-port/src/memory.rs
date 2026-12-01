@@ -55,21 +55,32 @@ impl WiiRam {
     }
 
     pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
-        let width = width(bytes)?;
-        let (bank, range) = locate(address, width)?;
-        let mut word = [0; 4];
-        word[4 - width..].copy_from_slice(&self.banks[bank][range]);
-        Some(u32::from_be_bytes(word))
+        if bytes > 4 {
+            return None;
+        }
+        self.read_wide(address, bytes).map(|value| value as u32)
     }
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        bytes <= 4 && self.write_wide(address, bytes, u64::from(value))
+    }
+
+    pub fn read_wide(&self, address: u32, bytes: u8) -> Option<u64> {
+        let width = width(bytes)?;
+        let (bank, range) = locate(address, width)?;
+        let mut word = [0; 8];
+        word[8 - width..].copy_from_slice(&self.banks[bank][range]);
+        Some(u64::from_be_bytes(word))
+    }
+
+    pub fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
         let Some(width) = width(bytes) else {
             return false;
         };
         let Some((bank, range)) = locate(address, width) else {
             return false;
         };
-        self.banks[bank][range].copy_from_slice(&value.to_be_bytes()[4 - width..]);
+        self.banks[bank][range].copy_from_slice(&value.to_be_bytes()[8 - width..]);
         true
     }
 }
@@ -88,7 +99,7 @@ impl ProgramMemory for WiiRam {
 
 fn width(bytes: u8) -> Option<usize> {
     match bytes {
-        1 | 2 | 4 => Some(usize::from(bytes)),
+        1 | 2 | 4 | 8 => Some(usize::from(bytes)),
         _ => None,
     }
 }
