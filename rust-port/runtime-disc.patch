@@ -1,0 +1,150 @@
+--- a/recomp/runtime/drive.c
++++ b/recomp/runtime/drive.c
+@@ -6,9 +6,12 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <windows.h>
++#undef interface
+
+ #include "memory_watch.h"
+ #include "drive.h"
++#include "mp8_disc.h"
+ #include "title.h"
+
+ enum {
+@@ -43,6 +46,7 @@
+ static int source_count;
+ static int has_disc;
+ static int is_image;
++static Mp8Wrd *rust_disc;
+ static Part ticket, tmd, native, shaders;  // In the image, or from the folder's own files.
+ static char folder_ticket[NAME_LIMIT], folder_tmd[NAME_LIMIT];
+ static uint8_t raw[RAW_BYTES];
+@@ -54,11 +58,6 @@
+ static uint32_t big32(const uint8_t *data) {
+   return (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
+ }
+-static uint32_t little32(const uint8_t *data) {
+-  return (uint32_t)data[3] << 24 | (uint32_t)data[2] << 16 | (uint32_t)data[1] << 8 | data[0];
+-}
+-static uint64_t little64(const uint8_t *data) { return (uint64_t)little32(data + 4) << 32 | little32(data); }
+-
+ const char *drive_platform(void) {
+ #if defined(__APPLE__) && defined(__x86_64__)
+   return "darwin-x86_64";
+@@ -76,6 +75,8 @@
+ }
+
+ void drive_eject(void) {
++  mp8_wrd_close(rust_disc);
++  rust_disc = NULL;
+   if (open_file) fclose(open_file);
+   open_file = 0;
+   open_source = -1;
+@@ -206,43 +207,28 @@
+   return ok;
+ }
+
++static Part image_part(uint32_t kind, const char *name) {
++  Mp8WrdSpan span;
++  if (!mp8_wrd_entry(rust_disc, kind, name, &span)) return (Part){0, 0};
++  return (Part){span.offset, span.size};
++}
++
+ static int insert_image(const char *path) {
+-  FILE *file = fopen(path, "rb");
+-  if (!file) { perror(path); return 0; }
+-  uint8_t header[IMAGE_HEADER_BYTES];
+-  int ok = fread(header, 1, sizeof header, file) == sizeof header && !memcmp(header, "WIIRDISC", 8);
+-  if (ok && little32(header + 8) != IMAGE_VERSION) {
+-    fprintf(stderr, "drive: %s is a disc image of version %u, and this console reads version %d\n", path, little32(header + 8),
+-            IMAGE_VERSION);
+-    ok = 0;
+-  }
+-  uint32_t count = ok ? little32(header + 12) : 0;
+-  Piece raw_parts[8];
+-  int raw_count = 0;
+-  ok = ok && count <= MAX_PIECES && !fseeko(file, (off_t)little64(header + 16), SEEK_SET);
+-  int source = ok ? add_source(path) : 0;
+-  for (uint32_t i = 0; ok && i < count; i++) {
+-    uint8_t entry[IMAGE_ENTRY_BYTES];
+-    if (fread(entry, 1, sizeof entry, file) != sizeof entry) { ok = 0; break; }
+-    uint32_t kind = little32(entry);
+-    uint64_t disc_offset = little64(entry + 8), at = little64(entry + 16), size = little64(entry + 24);
+-    char name[IMAGE_NAME_BYTES + 1] = {0};
+-    memcpy(name, entry + 32, IMAGE_NAME_BYTES);
+-    if (kind == PARTITION) ok = add_piece(disc_offset, at, size, source);
+-    else if (kind == RAW && disc_offset < RAW_BYTES) raw_parts[raw_count < 8 ? raw_count++ : 7] = (Piece){disc_offset, at, size, source};
+-    else if (kind == TICKET) ticket = (Part){at, size};
+-    else if (kind == TMD) tmd = (Part){at, size};
+-    else if (kind == NATIVE && !strcmp(name, drive_platform())) native = (Part){at, size};
+-    else if (kind == SHADERS) shaders = (Part){at, size};
+-  }
+-  fclose(file);
+-  for (int i = 0; ok && i < raw_count; i++) {  // Small, so read once.
+-    uint64_t room = RAW_BYTES - raw_parts[i].offset, bytes = raw_parts[i].size < room ? raw_parts[i].size : room;
+-    ok = read_source(source, raw_parts[i].source_offset, bytes, raw + raw_parts[i].offset);
+-  }
+-  if (!ok) fprintf(stderr, "drive: %s isn't a readable disc image\n", path);
+-  is_image = has_disc = ok;
+-  return ok;
++  // Match the Windows runtime's narrow path interpretation at the C boundary.
++  uint16_t wide[NAME_LIMIT];
++  int count = MultiByteToWideChar(CP_ACP, 0, path, -1, (WCHAR *)wide, NAME_LIMIT);
++  if (!count) {
++    fprintf(stderr, "drive: cannot convert the disc image path to UTF-16\n");
++    return 0;
++  }
++  rust_disc = mp8_wrd_open_windows(wide, (size_t)count - 1);
++  if (!rust_disc) return 0;
++  ticket = image_part(TICKET, NULL);
++  tmd = image_part(TMD, NULL);
++  native = image_part(NATIVE, drive_platform());
++  shaders = image_part(SHADERS, NULL);
++  is_image = has_disc = 1;
++  return 1;
+ }
+
+ int drive_insert(const char *path) {
+@@ -253,7 +239,9 @@
+   if (!ok) { drive_eject(); return 0; }
+   qsort(pieces, (size_t)piece_count, sizeof *pieces, by_offset);
+   if (has_disc) write_partition_table();
+-  if (has_disc) fprintf(stderr, "drive: %s, %d pieces\n", path, piece_count);
++  if (has_disc) fprintf(stderr, "drive: %s, %d pieces%s\n", path,
++                        rust_disc ? (int)mp8_wrd_partition_count(rust_disc) : piece_count,
++                        rust_disc ? " (Rust reader)" : "");
+   return 1;
+ }
+
+@@ -278,8 +266,9 @@
+ }
+
+ static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
++  watch_before_write(out, (size_t)bytes);
++  if (rust_disc) return mp8_wrd_read_image(rust_disc, at, (size_t)bytes, out);
+   FILE *file = source_file(source);
+-  watch_before_write(out, (size_t)bytes);
+   return file && !fseeko(file, (off_t)at, SEEK_SET) && fread(out, 1, (size_t)bytes, file) == bytes;
+ }
+
+@@ -288,6 +277,10 @@
+   static int logged = -1;  // WII_RECOMP_DISC_LOG: each read's place in the data partition and size.
+   if (logged < 0) logged = getenv("WII_RECOMP_DISC_LOG") != 0;
+   if (logged) fprintf(stderr, "disc read %llx %x\n", (unsigned long long)offset, bytes);
++  if (rust_disc) {
++    watch_before_write(out, bytes);
++    return mp8_wrd_read_partition(rust_disc, offset, bytes, out);
++  }
+   int index = piece_from(offset);
+   while (bytes) {
+     const Piece *piece = index < piece_count ? &pieces[index] : 0;
+@@ -310,6 +303,7 @@
+
+ int drive_read_raw(uint64_t offset, uint32_t bytes, uint8_t *out) {
+   if (!has_disc || offset > RAW_BYTES || bytes > RAW_BYTES - offset) return 0;
++  if (rust_disc) return mp8_wrd_read_raw(rust_disc, offset, bytes, out);
+   memcpy(out, raw + offset, bytes);
+   return 1;
+ }
