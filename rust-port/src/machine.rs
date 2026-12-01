@@ -12,6 +12,7 @@ use crate::exi::Exi;
 use crate::ipc::Ipc;
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
+use crate::serial_interface::SerialInterface;
 use crate::video_interface::VideoInterface;
 
 const TBL_READ: u16 = 268;
@@ -35,6 +36,7 @@ const PI_AUDIO: u32 = 1 << 5;
 const PI_EXI: u32 = 1 << 4;
 const PI_DI: u32 = 1 << 2;
 const PI_VIDEO: u32 = 1 << 8;
+const PI_SERIAL: u32 = 1 << 3;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -57,6 +59,7 @@ pub struct BootMachine {
     exi: Exi,
     disc: DiscInterface,
     video: VideoInterface,
+    serial: SerialInterface,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -126,6 +129,11 @@ impl BootMachine {
         {
             return Some(self.disc.read(register));
         }
+        if bytes == 4
+            && let Some(register) = SerialInterface::offset(physical)
+        {
+            return Some(self.serial.read(register));
+        }
         let value = match physical & !3 {
             PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
             PI_MASK => self.interrupt_mask,
@@ -173,6 +181,11 @@ impl BootMachine {
             && let Some(register) = DiscInterface::register(physical)
         {
             return self.disc.write(register, value, &mut self.ram);
+        }
+        if bytes == 4
+            && let Some(register) = SerialInterface::offset(physical)
+        {
+            return self.serial.write(register, value);
         }
         match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
@@ -238,6 +251,9 @@ impl BootMachine {
         if self.video.interrupt_pending(self.host_time_base()) {
             sources |= PI_VIDEO;
         }
+        if self.serial.interrupt_pending() {
+            sources |= PI_SERIAL;
+        }
         sources
     }
 
@@ -259,6 +275,11 @@ impl BootMachine {
     pub fn mount_disc(&mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         self.disc.mount(crate::Disc::open(path)?);
         Ok(())
+    }
+
+    /// Set or disconnect a GameCube controller report for one of the four SI ports.
+    pub fn set_controller_report(&mut self, port: usize, report: Option<[u8; 8]>) -> bool {
+        self.serial.update_report(port, report)
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.
@@ -335,6 +356,39 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_interface_reports_empty_ports_and_transfers_attached_controller_data() {
+        let mut machine = BootMachine::default();
+        let si = 0xcd00_6400;
+        assert!(machine.write(PI_MASK, 4, PI_SERIAL));
+        assert!(machine.write(si + 0x34, 4, 0x4000_0305));
+        assert_eq!(machine.read(si + 0x34, 4), Some(0xe000_0304));
+        assert_eq!(machine.read(si + 0x38, 4), Some(0x0000_0800));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(si + 0x38, 4, 0x0000_0800));
+        assert!(machine.write(si + 0x34, 4, 0xc000_0000));
+        assert!(!machine.external_interrupt_pending());
+
+        let report = [0x01, 0x02, 0x80, 0x81, 0x82, 0x83, 5, 6];
+        assert!(machine.set_controller_report(2, Some(report)));
+        assert!(!machine.set_controller_report(4, Some(report)));
+        assert!(machine.write(si + 0x80, 4, 0));
+        assert!(machine.write(si + 0x34, 4, 0x4000_0305));
+        assert_eq!(machine.read(0xcc00_6480, 4), Some(0x0900_0000));
+        assert!(machine.write(si + 0x80, 4, 0x4000_0000));
+        assert!(machine.write(si + 0x34, 4, 0xc000_0805));
+        assert_eq!(machine.read(si + 0x80, 4), Some(0x0102_8081));
+        assert_eq!(machine.read(si + 0x84, 4), Some(0x8283_0506));
+        assert!(machine.write(si + 0x34, 4, 0x8800_0000));
+        assert!(machine.write(si + 0x30, 4, 0x20));
+        assert_eq!(machine.read(si + 0x30, 4), Some(0x20));
+        assert!(machine.set_controller_report(2, Some(report)));
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(machine.read(si + 0x1c, 4), Some(0x0102_8081));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.set_controller_report(2, None));
+    }
 
     #[test]
     fn video_registers_are_accessible_through_the_machine_bus() {

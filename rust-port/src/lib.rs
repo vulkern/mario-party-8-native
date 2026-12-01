@@ -13,6 +13,7 @@ pub mod machine;
 pub mod memory;
 mod memory_interface;
 pub mod recipes;
+mod serial_interface;
 pub mod settings;
 pub mod video;
 mod video_interface;

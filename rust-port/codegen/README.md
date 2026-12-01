@@ -95,6 +95,10 @@ and completion/error interrupts. Command timing, encrypted partitions and IOS
 disc services are pending.
 The video interface uses the shared Rust timing model for its clock select,
 beam counters, display interrupts and register state. Presentation is pending.
+The Serial Interface models the four GameCube ports, poll and communication
+registers, and transfer/read-ready interrupts. A host can supply an attached
+controller's report to the machine. Native input mapping and Wii Remote
+Bluetooth transport are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`
