@@ -3,11 +3,25 @@ const EXCEPTION_CLEARED_MSR: u32 = 0x0004_ef36;
 const EXCEPTION_PREFIX: u32 = 1 << 6;
 const INTERRUPT_LITTLE_ENDIAN: u32 = 1 << 16;
 const POWER_MANAGEMENT: u32 = 1 << 18;
+const EXTERNAL_INTERRUPT_ENABLE: u32 = 1 << 15;
 const USER_MODE: u32 = 1 << 14;
 
 impl State {
     #[allow(dead_code)]
     fn enter_system_call(&mut self, return_pc: u32) {
+        self.enter_exception(0xc00, return_pc);
+    }
+
+    fn poll_external_interrupt(&mut self, bus: &mut impl Bus, budget: usize) {
+        if budget != 0
+            && self.msr & EXTERNAL_INTERRUPT_ENABLE != 0
+            && bus.external_interrupt_pending()
+        {
+            self.enter_exception(0x500, self.pc);
+        }
+    }
+
+    fn enter_exception(&mut self, vector: u32, return_pc: u32) {
         self.srr0 = return_pc;
         self.srr1 = self.msr & SAVED_MSR;
         let prefix = if self.msr & EXCEPTION_PREFIX != 0 {
@@ -17,7 +31,7 @@ impl State {
         };
         let little_endian = u32::from(self.msr & INTERRUPT_LITTLE_ENDIAN != 0);
         self.msr = (self.msr & !(EXCEPTION_CLEARED_MSR | 1)) | little_endian;
-        self.pc = prefix | 0xc00;
+        self.pc = prefix | vector;
         self.exception_vector = Some(self.pc);
     }
 
@@ -41,8 +55,8 @@ impl State {
     }
 }
 
-// The SDK copies its synchronization vector into RAM at startup. Fetch the
-// actual installed words so it can be changed without rebuilding the DOL.
+// Fetch the installed exception vectors from RAM. The Wii SDK copies and
+// patches these stubs at startup before they enter translated title code.
 fn step_exception_vector(
     state: &mut State,
     bus: &mut impl Bus,
@@ -59,6 +73,10 @@ fn step_exception_vector(
     })?;
     let source = ((word >> 21) & 31) as usize;
     let destination = ((word >> 16) & 31) as usize;
+    let operand_b = ((word >> 11) & 31) as usize;
+    let base = if destination == 0 { 0 } else { state.r[destination] };
+    let immediate = word as i16 as i32 as u32;
+    let mut next = pc.wrapping_add(4);
     match word {
         0x4c00_0064 => {
             state.return_from_interrupt(bus)?;
@@ -67,12 +85,60 @@ fn step_exception_vector(
         }
         0x4c00_012c => bus.maintain_memory(Maintenance::SynchronizeInstructions),
         0x7c00_04ac => bus.maintain_memory(Maintenance::Synchronize),
+        _ if word >> 26 == 14 => state.r[source] = base.wrapping_add(immediate),
+        _ if word >> 26 == 15 => state.r[source] = base.wrapping_add(immediate << 16),
+        _ if word >> 26 == 16 => {
+            if word & 1 != 0 {
+                state.lr = next;
+            }
+            if branch_taken(state, source as u32, destination as u32) {
+                let displacement = (word & 0xfffc) as i16 as i32 as u32;
+                next = if word & 2 != 0 { displacement } else { pc.wrapping_add(displacement) };
+            }
+        }
+        _ if word >> 26 == 21 => {
+            let left = u32::MAX >> ((word >> 6) & 31);
+            let right = u32::MAX << (31 - ((word >> 1) & 31));
+            let mask = if left & right == 0 { left | right } else { left & right };
+            let value = state.r[source].rotate_left(operand_b as u32) & mask;
+            state.r[destination] = value;
+            if word & 1 != 0 {
+                let comparison = match (value as i32).cmp(&0) {
+                    std::cmp::Ordering::Less => 8,
+                    std::cmp::Ordering::Greater => 4,
+                    std::cmp::Ordering::Equal => 2,
+                };
+                state.cr = (state.cr & 0x0fff_ffff)
+                    | ((comparison | u32::from(state.summary_overflow)) << 28);
+            }
+        }
         _ if word >> 26 == 24 => state.r[destination] = state.r[source] | u32::from(word as u16),
+        _ if matches!(word >> 26, 32 | 36 | 40 | 44) => {
+            let opcode = word >> 26;
+            let bytes = if opcode & 8 != 0 { 2 } else { 4 };
+            let address = base.wrapping_add(immediate);
+            let error = Exit::Memory { pc, address, bytes };
+            if opcode & 4 == 0 {
+                state.r[source] = bus.read(address, bytes).ok_or(error)?;
+            } else {
+                let value = state.r[source];
+                let value = if bytes == 2 { value & 0xffff } else { value };
+                if !bus.write(address, bytes, value) {
+                    return Err(error);
+                }
+            }
+        }
         _ if word >> 26 == 31 && word & 1 == 0 => {
             let number = (((word >> 11) & 31) << 5 | ((word >> 16) & 31)) as u16;
             match ((word >> 1) & 1023, number) {
+                (19, 0) => state.r[source] = state.cr,
+                (83, 0) => state.r[source] = state.msr,
+                (339, 1) => state.r[source] = state.xer(),
+                (339, 8) => state.r[source] = state.lr,
+                (339, 9) => state.r[source] = state.ctr,
                 (339, 26) => state.r[source] = state.srr0,
                 (339, 27) => state.r[source] = state.srr1,
+                (444, _) => state.r[destination] = state.r[source] | state.r[operand_b],
                 (467, 26) => state.srr0 = state.r[source],
                 (467, 27) => state.srr1 = state.r[source],
                 (339, _) => {
@@ -96,7 +162,7 @@ fn step_exception_vector(
         }
         _ => return Err(Exit::Unsupported { pc, word }),
     }
-    state.pc = pc.wrapping_add(4);
+    state.pc = next;
     *budget -= 1;
     Ok(())
 }

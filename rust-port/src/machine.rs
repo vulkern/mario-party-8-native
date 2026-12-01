@@ -23,6 +23,8 @@ const TBL_READ: u16 = 268;
 const TBU_READ: u16 = 269;
 const TBL_WRITE: u16 = 284;
 const TBU_WRITE: u16 = 285;
+const SPRG0: u16 = 272;
+const SPRG3: u16 = 275;
 const HID0: u16 = 1008;
 const HID4: u16 = 1011;
 const L2CR: u16 = 1017;
@@ -50,6 +52,7 @@ pub struct BootMachine {
     hid4: u32,
     l2cr: u32,
     bat: [u32; 32],
+    scratch: [u32; 4],
     quantization: [u32; 8],
     // MMCR0, PMC1, PMC2, SIA, MMCR1, PMC3, PMC4.
     performance: [u32; 7],
@@ -344,6 +347,7 @@ impl BootMachine {
         match number {
             TBL_READ => Some(self.clock.guest_ticks(self.host_time_base()) as u32),
             TBU_READ => Some((self.clock.guest_ticks(self.host_time_base()) >> 32) as u32),
+            SPRG0..=SPRG3 => Some(self.scratch[usize::from(number - SPRG0)]),
             HID0 => Some(self.hid0),
             HID2 => Some(self.hid2),
             HID4 => Some(self.hid4),
@@ -362,6 +366,7 @@ impl BootMachine {
                 self.clock
                     .write_half(self.host_time_base(), number == TBU_WRITE, value);
             }
+            SPRG0..=SPRG3 => self.scratch[usize::from(number - SPRG0)] = value,
             HID0 => self.hid0 = value,
             HID2 => self.hid2 = value,
             HID4 => self.hid4 = value,
@@ -428,6 +433,18 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exception_scratch_registers_are_independent() {
+        let mut machine = BootMachine::default();
+        for register in 272..=275 {
+            assert!(machine.write_spr(register, u32::from(register) * 3));
+        }
+        for register in 272..=275 {
+            assert_eq!(machine.read_spr(register), Some(u32::from(register) * 3));
+        }
+        assert!(!machine.write_spr(276, 0));
+    }
 
     #[test]
     fn dsp_reads_boot_and_init_mail_and_records_rom_upload() {

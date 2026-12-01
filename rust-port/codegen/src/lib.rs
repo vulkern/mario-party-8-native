@@ -141,7 +141,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                 dispatcher_end(&mut source);
             }
             pages.push(page);
-            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {{\n    loop {{\n        if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n        match state.code_address(bus) {{").unwrap();
+            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {{\n    loop {{\n        state.poll_external_interrupt(bus, *budget);\n        if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n        match state.code_address(bus) {{").unwrap();
         }
         match instruction {
             Ok((body, falls_through)) => write_arm(&mut source, address, &body, falls_through),
@@ -191,6 +191,7 @@ fn module_start() -> String {
 
 fn write_exception_dispatch(source: &mut String) {
     source.push_str(concat!(
+        "        state.poll_external_interrupt(bus, *budget);\n",
         "        if state.at_exception_vector() {\n",
         "            if let Err(exit) = step_exception_vector(state, bus, budget) { return exit; }\n",
         "            continue;\n",

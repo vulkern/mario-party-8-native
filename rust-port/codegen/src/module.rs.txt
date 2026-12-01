@@ -114,6 +114,11 @@ pub trait Bus {
         pc
     }
 
+    /// Whether the machine is asserting the external interrupt input.
+    fn external_interrupt_pending(&mut self) -> bool {
+        false
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
 

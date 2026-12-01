@@ -331,15 +331,37 @@ fn generated_rust_executes_a_synthetic_region() {
 mod generated;
 mod linked;
 
-struct WiiCodeMap;
+#[derive(Default)]
+struct WiiCodeMap {
+    interrupt: bool,
+    saved_pc: Option<u32>,
+}
 
 impl linked::Bus for WiiCodeMap {
     fn code_address(&self, pc: u32, relocation_enabled: bool) -> u32 {
         if !relocation_enabled && pc < 0x01800000 { pc | 0x80000000 } else { pc }
     }
 
-    fn read(&mut self, _: u32, _: u8) -> Option<u32> { None }
-    fn write(&mut self, _: u32, _: u8, _: u32) -> bool { false }
+    fn external_interrupt_pending(&mut self) -> bool { self.interrupt }
+
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        match (address & 0x000fffff, bytes) {
+            (0x500, 4) => Some(0x7ce002a6 | (26 << 16)), // mfsrr0 r7
+            (0x504, 4) => Some(36 << 26 | 7 << 21 | 0x200), // stw r7,0x200(0)
+            (0x508, 4) => Some(21 << 26 | 7 << 21 | 8 << 16 | 24 << 6 | 31 << 1 | 1), // rlwinm. r8,r7,0,24,31
+            (0x50c, 4) => Some(16 << 26 | 4 << 21 | 2 << 16 | 8), // bne +8
+            (0x514, 4) => {
+                self.interrupt = false;
+                Some(0x4c000064) // rfi
+            }
+            _ => None,
+        }
+    }
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        if (address, bytes) != (0x200, 4) { return false; }
+        self.saved_pc = Some(value);
+        true
+    }
 }
 mod devices;
 mod floats;
@@ -676,7 +698,7 @@ fn main() {
         srr0: 0x4000,
         ..Default::default()
     };
-    let mut map = WiiCodeMap;
+    let mut map = WiiCodeMap::default();
     assert_eq!(
         linked::run_with_bus(&mut state, &mut map, 10),
         linked::Exit::Unsupported { pc: 0x4004, word: 0x44000000 },
@@ -694,6 +716,33 @@ fn main() {
     );
     assert_eq!(state.r[4], 5);
     assert!(state.instruction_relocation_enabled());
+
+    let mut interrupt_bus = WiiCodeMap { interrupt: true, ..Default::default() };
+    let mut state = linked::State {
+        pc: 0x80005008,
+        msr: 0x30,
+        ..Default::default()
+    };
+    assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 1), linked::Exit::Outside(0x8000500c));
+    assert!(interrupt_bus.interrupt);
+    for (vector, prefix_bit) in [(0x500, 0), (0xfff00500, 0x40)] {
+        state.pc = 0x80005008;
+        state.msr = 0x8030 | prefix_bit;
+        interrupt_bus.interrupt = true;
+        assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 0), linked::Exit::Budget);
+        assert_eq!(state.pc, 0x80005008);
+        assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 1), linked::Exit::Budget);
+        assert_eq!(state.pc, vector + 4);
+        assert_eq!(state.srr0, 0x80005008);
+        assert_eq!(state.srr1, 0x8030 | prefix_bit);
+        assert_eq!(state.msr, prefix_bit);
+        assert_eq!(state.r[7], state.srr0);
+        assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 5), linked::Exit::Outside(0x8000500c));
+        assert_eq!(interrupt_bus.saved_pc, Some(0x80005008));
+        assert_eq!(state.r[8], 8);
+        assert_eq!(state.msr, 0x8030 | prefix_bit);
+        assert!(!interrupt_bus.interrupt);
+    }
 
     let mut state = devices::State { pc: 0x80004000, msr: 0x20, ..Default::default() };
     state.r[5] = 0x12348000;

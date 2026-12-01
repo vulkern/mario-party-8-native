@@ -16,6 +16,10 @@ impl Bus for System {
         }
     }
 
+    fn external_interrupt_pending(&mut self) -> bool {
+        self.0.external_interrupt_pending()
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         self.0.read(address, bytes)
     }
@@ -93,6 +97,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     for count in 0..limit {
         let start_pc = state.pc;
         let start_code = bus.code_address(start_pc, state.instruction_relocation_enabled());
+        let start_in_vector = state
+            .exception_vector
+            .is_some_and(|vector| start_pc.wrapping_sub(vector) < 0x100);
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
         let reason = match exit {
             Exit::Budget => continue,
@@ -101,10 +108,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     bus.code_address(address, state.instruction_relocation_enabled());
                 if let Some(file) = discovery
                     && dol.text_range(code_address, 4).is_ok()
-                    && let Ok(bytes) = dol.text_range(start_code, 4)
                 {
-                    let word = u32::from_be_bytes(bytes.try_into().unwrap());
-                    if word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 50 | 528) {
+                    let word = if start_in_vector {
+                        bus.0.ram.read(start_pc, 4)
+                    } else {
+                        dol.text_range(start_code, 4)
+                            .ok()
+                            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                    };
+                    if word.is_some_and(|word| word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 50 | 528)) {
                         std::fs::write(file, format!("{code_address:08x}\n"))?;
                     }
                 }
@@ -137,6 +149,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn report_devices(bus: &mut System) {
+    if let (Some(cause), Some(mask)) = (
+        bus.0.read(0xcc00_3000, 4),
+        bus.0.read(0xcc00_3004, 4),
+    ) {
+        println!("PI cause {cause:#010x}, mask {mask:#010x}");
+    }
     if let Some(upload) = bus.0.pending_dsp_upload() {
         println!(
             "DSP program pending: {} bytes from {:#010x} to DSP {:#06x}, entry {:#06x}",
