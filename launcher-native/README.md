@@ -11,6 +11,14 @@ The script writes the launcher, DLLs, photo, and dependency licenses to
 them with `Launcher.bat`. Game setup and launch use the same PowerShell scripts
 and settings as RecompLauncher.
 
+The Build page shows the current setup step, completed and pending steps, and
+the latest log messages. The current PowerPC translator emits C, which the
+toolchain compiles into the native title library. Setup checks the installed
+image header and compares the installed file sizes with the build outputs.
+When Play starts, a separate checklist shows preparation of known Vulkan
+shaders before the first frame. New shader variants can still be generated
+while playing.
+
 ## Third-party code
 
 - `vendor/recharged/launcher` contains the original CC0 widgets and DPI utilities

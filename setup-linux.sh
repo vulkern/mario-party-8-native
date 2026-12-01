@@ -28,7 +28,7 @@ RUNTIME=$HERE/build/runtime
 [ -d "$RUNTIME/.git" ] || git clone --quiet "$REPO" "$RUNTIME"
 git -C "$RUNTIME" fetch --quiet origin
 git -C "$RUNTIME" checkout --quiet "$COMMIT"
-for name in runtime-module-fallback.patch runtime-module-reuse.patch runtime-title-debug.patch; do
+for name in runtime-module-fallback.patch runtime-module-reuse.patch runtime-title-debug.patch runtime-shader-warmup-status.patch; do
   patch="$HERE/patches/$name"
   if ! git -C "$RUNTIME" apply --reverse --check "$patch" >/dev/null 2>&1; then
     git -C "$RUNTIME" apply "$patch"

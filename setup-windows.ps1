@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $env:PYTHONUNBUFFERED = '1'
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.05 Checking build tools' }
 $game = Get-Content "$PSScriptRoot\game.json" -Raw | ConvertFrom-Json
 $discItem = Get-Item -LiteralPath $Disc
 $Disc = $discItem.FullName
@@ -35,7 +36,6 @@ if (-not (Test-Path -LiteralPath $bash)) {
 }
 $env:MSYS2_ROOT = $msys
 $env:MSYSTEM = 'CLANG64'
-if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.05 Checking build tools' }
 Write-Host 'Installing build dependencies in MSYS2...'
 & $bash -lc 'pacman -S --needed --noconfirm mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-glfw mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader mingw-w64-clang-x86_64-shaderc'
 if ($LASTEXITCODE) { throw 'MSYS2 could not install the dependencies. Run pacman -Syu in MSYS2, then retry setup.' }
@@ -54,7 +54,7 @@ $patches = 'runtime-build-paths.patch', 'runtime-large-disc.patch', 'runtime-poi
            'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-pc-display.patch',
            'runtime-fullscreen.patch', 'runtime-input-diagnostics.patch', 'runtime-window-title.patch',
            'runtime-shader-cache.patch', 'runtime-bootstrap-shaders.patch', 'runtime-disc-timing.patch', 'runtime-module-fallback.patch', 'runtime-module-reuse.patch',
-           'runtime-title-debug.patch'
+           'runtime-title-debug.patch', 'runtime-shader-warmup-status.patch'
 foreach ($name in $patches) {
   if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "patches\$name"))) {
     throw "Required patch $name is missing. Extract the complete setup archive."
@@ -183,5 +183,25 @@ if ([IO.File]::Exists($image)) {
 }
 Copy-Item -LiteralPath $exe -Destination $play -Force
 foreach ($library in $libraries.Values) { Copy-Item -LiteralPath $library -Destination $play -Force }
+
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.98 Verifying installed files' }
+$installedImage = [IO.File]::OpenRead($image)
+try {
+  $reader = [IO.BinaryReader]::new($installedImage)
+  $magic = [Text.Encoding]::ASCII.GetString($reader.ReadBytes(8))
+  if ($installedImage.Length -ne $source.Length -or $magic -cne 'WIIRDISC' -or $reader.ReadUInt32() -ne 1) {
+    throw 'The installed game image did not pass verification.'
+  }
+} finally {
+  $installedImage.Dispose()
+}
+foreach ($original in (@($exe) + @($libraries.Values))) {
+  $originalFile = Get-Item -LiteralPath $original
+  $installedFile = Join-Path $play $originalFile.Name
+  if (-not (Test-Path -LiteralPath $installedFile -PathType Leaf) -or
+      (Get-Item -LiteralPath $installedFile).Length -ne $originalFile.Length) {
+    throw "The installed file did not pass verification: $installedFile"
+  }
+}
 if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 1 Build complete' }
 Write-Host "Build ready. Start with Play.bat from the project folder."

@@ -1,0 +1,29 @@
+--- a/recomp/runtime/gx_recipes.c
++++ b/recomp/runtime/gx_recipes.c
+@@ -114,9 +114,11 @@
+ }
+
+ void gx_recipes_start(void) {
+-  if (getenv("WII_RECOMP_NO_SHADER_CACHE") || !title) return;
+   char path[4096];
+-  if (!title_data_path("shaders.bin", path, sizeof path)) return;
++  if (getenv("WII_RECOMP_NO_SHADER_CACHE") || !title || !title_data_path("shaders.bin", path, sizeof path)) {
++    fprintf(stderr, "shader recipes: 0 ready (recipe cache unavailable)\n");
++    return;
++  }
+   size_t bytes = 0, carried_bytes = 0;
+   uint8_t *data = read_file(path, &bytes);
+   int own = data ? keep_all(data, bytes) : -1;
+@@ -125,7 +127,11 @@
+   int from_disc = carried ? keep_all(carried, carried_bytes) : -1;
+   free(carried);
+   file = own >= 0 && from_disc <= 0 ? fopen(path, "ab") : write_fresh(path);
+-  if (!recipe_count) return;
++  if (!recipe_count) {
++    fprintf(stderr, "shader recipes: 0 ready (no recorded recipes yet)\n");
++    return;
++  }
++  fprintf(stderr, "shader recipes: preparing %u\n", recipe_count);
+   double start = seconds_now();
+   gx_shader_prepare(recipes, recipe_count);
+   fprintf(stderr, "shader recipes: %u ready in %.0f ms (%d from the disc)\n", recipe_count, (seconds_now() - start) * 1000,

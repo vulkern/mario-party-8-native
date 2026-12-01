@@ -39,11 +39,17 @@ constexpr std::array windowFilters{"linear", "nearest"};
 constexpr std::array windowFilterLabels{"Smooth", "Nearest-neighbor"};
 constexpr std::array windowAspects{"original", "stretch"};
 constexpr std::array windowAspectLabels{"Original Wii aspect", "Stretch to fill"};
+enum BuildStep { Tools, Disc, Host, Translate, Compile, Package, Install, Verify, BuildComplete };
 constexpr std::array buildSteps{
-    "Check the build tools", "Verify and extract the Wii disc", "Build the Windows runtime",
-    "Translate PowerPC code", "Compile the native game", "Pack the translated game and data",
-    "Install the local files",
+    "Check build tools", "Extract and verify the Wii disc", "Build the Windows runtime",
+    "Translate PowerPC code to C", "Compile the native title library", "Pack the game and shader recipes",
+    "Install local files", "Verify the installed files",
 };
+static_assert(buildSteps.size() == BuildComplete);
+
+enum StartupStep { LoadGame, PrepareShaders, RenderFirstFrame, StartupComplete };
+constexpr std::array startupSteps{"Load the native title", "Prepare known Vulkan shaders", "Render the first frame"};
+static_assert(startupSteps.size() == StartupComplete);
 
 struct Child {
     HANDLE process{};
@@ -160,6 +166,48 @@ bool logInUse(const fs::path& path) {
     return false;
 }
 
+template <class Consume>
+void readCompleteLogLines(const fs::path& path, std::streamoff& offset, Consume consume) {
+    std::ifstream log(path, std::ios::binary);
+    log.seekg(offset);
+    std::string line;
+    while (std::getline(log, line)) {
+        if (log.eof()) break; // Retry an incomplete line once its newline is available.
+        offset = log.tellg();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!consume(line)) break;
+    }
+}
+
+template <std::size_t N>
+void checklist(const char* id, const std::array<const char*, N>& labels, int current, bool failed = false) {
+    if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp)) return;
+    ImGui::TableSetupColumn("Step", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, Dp(79));
+    for (int i = 0; i < static_cast<int>(N); ++i) {
+        const bool active = i == current;
+        const bool done = i < current;
+        const auto tint = active ? (failed ? ui::color::danger : ui::color::accent) :
+                          done ? ui::color::success : ui::color::muted;
+        const char* state = active ? (failed ? "Stopped" : "In progress") : done ? "Done" : "Pending";
+        const Icon icon = active ? (failed ? Icon::Error : Icon::Play) : done ? Icon::Check : Icon::None;
+        ImGui::TableNextRow(0, Dp(28));
+        if (active) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ui::Col(tint, 0.12f));
+        ImGui::TableNextColumn();
+        const auto pos = ImGui::GetCursorScreenPos();
+        const auto center = ImVec2{pos.x + Dp(8), pos.y + Dp(10)};
+        auto* draw = ImGui::GetWindowDrawList();
+        if (icon == Icon::None) draw->AddCircle(center, Dp(3.5f), ui::Col(tint));
+        else ui::DrawIcon(draw, icon, center, Dp(13), ui::Col(tint));
+        ImGui::Dummy(Dp(17, 2));
+        ImGui::SameLine(0, Dp(3));
+        ui::TextWrappedColored(ui::CurrentFonts().body, active || done ? ui::color::text : ui::color::muted, labels[i]);
+        ImGui::TableNextColumn();
+        ui::TextColored(ui::CurrentFonts().caption, tint, state);
+    }
+    ImGui::EndTable();
+}
+
 bool shortcut(const char* id, Icon icon, const char* title, const char* detail, float width) {
     const ImVec2 start = ImGui::GetCursorScreenPos();
     const float height = Dp(102);
@@ -219,8 +267,10 @@ struct Launcher {
     int page{};
     int displaySection{};
     int step = -1;
+    int startupStep = LoadGame;
     float stepProgress{};
     std::streamoff buildLogOffset{};
+    std::streamoff runtimeLogOffset{};
     uint64_t nextLogRead{};
     uint64_t buildStarted{};
     uint64_t gameStarted{};
@@ -260,7 +310,7 @@ struct Launcher {
         if (logInUse(buildLog())) {
             observingBuild = true;
             page = 1;
-            step = 0;
+            step = Tools;
             status = "A previously started build is still running.";
         }
     }
@@ -287,36 +337,45 @@ struct Launcher {
     }
 
     void readBuildProgress() {
-        std::ifstream log(buildLog(), std::ios::binary);
-        log.seekg(buildLogOffset);
-        std::string line;
         const auto advance = [&](int phase) {
             if (phase > step) { step = phase; stepProgress = 0.0f; }
         };
-        while (std::getline(log, line)) {
-            if (log.eof()) break; // Read an unfinished line again once its newline arrives.
-            buildLogOffset = log.tellg();
-            if (!line.empty() && line.back() == '\r') line.pop_back();
+        readCompleteLogLines(buildLog(), buildLogOffset, [&](const std::string& line) {
             if (!line.empty()) {
                 if (recentBuildLines.size() == 6) recentBuildLines.pop_front();
                 recentBuildLines.push_back(line.substr(0, 360));
             }
-            if (line.starts_with("progress 0.05")) advance(0);
-            if (line.starts_with("progress 0.15")) advance(1);
-            if (line.find("== build the console") != std::string::npos) advance(2);
-            if (line.find("== translate the program") != std::string::npos) advance(3);
-            if (line.find("== compile the title") != std::string::npos) advance(4);
-            if (line.find("== pack the recompiled disc image") != std::string::npos) advance(5);
-            if (line.starts_with("progress 0.92")) advance(6);
-            if (line.starts_with("progress 1 ")) advance(static_cast<int>(buildSteps.size()));
+            if (line.starts_with("progress 0.05 ")) advance(Tools);
+            if (line.starts_with("progress 0.15 ")) advance(Disc);
+            if (line == "== build the console") advance(Host);
+            if (line == "== translate the program") advance(Translate);
+            if (line == "== compile the title") advance(Compile);
+            if (line == "== pack the recompiled disc image") advance(Package);
+            if (line.starts_with("progress 0.92 ")) advance(Install);
+            if (line.starts_with("progress 0.98 ")) advance(Verify);
+            if (line.starts_with("progress 1 ")) advance(BuildComplete);
             unsigned done, total;
-            if (step == 4 && std::sscanf(line.c_str(), "[%u/%u]", &done, &total) == 2 && total) {
+            if (step == Compile && std::sscanf(line.c_str(), "[%u/%u]", &done, &total) == 2 && total) {
                 stepProgress = std::clamp(static_cast<float>(done) / total, 0.0f, 1.0f);
             }
-            if (step == 6 && std::sscanf(line.c_str(), "install-copy %u", &done) == 1) {
+            if (step == Install && std::sscanf(line.c_str(), "install-copy %u", &done) == 1) {
                 stepProgress = std::min(static_cast<float>(done) / 100, 1.0f);
             }
-        }
+            return true;
+        });
+    }
+
+    void readStartupProgress() {
+        readCompleteLogLines(runtimeLog(), runtimeLogOffset, [&](const std::string& line) {
+            if (line.starts_with("shader recipes: preparing ")) {
+                startupStep = PrepareShaders;
+            } else if (line.starts_with("shader recipes: ") && line.find(" ready") != std::string::npos) {
+                startupStep = RenderFirstFrame;
+            }
+            if (line.starts_with("frame 1: ")) startupStep = StartupComplete;
+            return startupStep < StartupComplete;
+        });
+        gameHasPicture = startupStep == StartupComplete;
     }
 
     bool save() {
@@ -335,10 +394,7 @@ struct Launcher {
 
     void poll() {
         if (child.process && !child.building && !gameHasPicture && SDL_GetTicks() >= nextLogRead) {
-            std::ifstream log(runtimeLog(), std::ios::binary);
-            std::array<char, 65536> output;
-            log.read(output.data(), output.size());
-            gameHasPicture = std::string_view(output.data(), static_cast<std::size_t>(log.gcount())).find("\nframe 1: ") != std::string_view::npos;
+            readStartupProgress();
             if (gameHasPicture) {
                 status = "Game running.";
                 std::ofstream timing(root / "build/launcher-startup.log", std::ios::app);
@@ -353,7 +409,8 @@ struct Launcher {
             if (observingBuild && !logInUse(buildLog())) {
                 observingBuild = false;
                 readBuildProgress();
-                buildFailed = step < static_cast<int>(buildSteps.size()) || !ready();
+                buildFailed = step < BuildComplete || !ready();
+                if (buildFailed && step == BuildComplete) step = Verify;
                 status = buildFailed ? "Build stopped. Open the build log." : "Build complete.";
             }
         }
@@ -365,7 +422,8 @@ struct Launcher {
         if (child.building) {
             readBuildProgress();
             buildFailed = exitCode != 0 || !ready();
-            if (!buildFailed) step = static_cast<int>(buildSteps.size());
+            if (!buildFailed) step = BuildComplete;
+            else if (step == BuildComplete) step = Verify;
             status = buildFailed ? "Build stopped. Check the build log." : "Build complete.";
         }
         else {
@@ -379,17 +437,21 @@ struct Launcher {
         if (!save() || !prepareLog(runtimeLog())) return;
         child.building = false;
         gameHasPicture = false;
+        startupStep = LoadGame;
+        runtimeLogOffset = 0;
         gameStarted = SDL_GetTicks();
         nextLogRead = 0;
-        status = start(root, L"-File " + quoted(root / "play-windows.ps1") + (rust ? L" -Rust" : L""),
-                       CREATE_NO_WINDOW, child, runtimeLog()) ? "Starting the game. Waiting for the first picture." : "Could not start the game.";
+        const bool launched = start(root, L"-File " + quoted(root / "play-windows.ps1") + (rust ? L" -Rust" : L""),
+                                    CREATE_NO_WINDOW, child, runtimeLog());
+        if (launched) page = 0;
+        status = launched ? "Starting the game." : "Could not start the game.";
     }
 
     void build() {
         if (!save() || !prepareLog(buildLog())) return;
         repairRequested = false;
         child.building = true;
-        step = 0;
+        step = Tools;
         stepProgress = 0;
         buildLogOffset = 0;
         buildStarted = SDL_GetTicks();
@@ -422,6 +484,15 @@ struct Launcher {
     void pageContent(SDL_Texture* photo, ImFont* headline, HWND owner) {
         const bool idle = !child.process && !observingBuild;
         if (page == 0) {
+            if (child.process && !child.building && !gameHasPicture) {
+                ui::PageHeader("Starting Mario Party 8", usingRust ? "Rust hybrid runtime" : "C runtime");
+                ui::BeginCard("startup", "Game startup", nullptr, Icon::Play);
+                checklist("startup-steps", startupSteps, startupStep);
+                if (ui::GhostButton("startup-log", "Open game log", Dp(134, 38),
+                                    fs::is_regular_file(runtimeLog()), Icon::Clipboard)) open(runtimeLog());
+                ui::EndCard();
+                return;
+            }
             const bool installed = ready();
             hero(photo, headline, installed);
             const auto run = ui::SplitPrimaryButton("play", "Play", Dp(235, 52),
@@ -475,36 +546,35 @@ struct Launcher {
                 ui::EndCard();
             }
             if (step >= 0) {
-                ui::BeginCard("install", buildFailed ? "Installation stopped" : "Installation progress", nullptr, Icon::Download);
-                const auto phase = static_cast<std::size_t>(step);
-                if (phase < buildSteps.size()) {
-                    ui::Chip(buildSteps[phase], buildFailed ? ui::color::danger : ui::color::info,
-                             buildFailed ? Icon::Error : Icon::Refresh);
+                ui::BeginCard("install", buildFailed ? "Installation stopped" : step == BuildComplete ? "Build complete" : "Installing",
+                              nullptr, Icon::Download);
+                if (step == BuildComplete) {
+                    ui::Chip("Ready to play", ui::color::success, Icon::Check);
+                } else if (buildFailed) {
+                    ui::Chip("Open the build log for details", ui::color::danger, Icon::Error);
                 } else {
-                    ui::Chip("Build complete", ui::color::success, Icon::Check);
+                    const auto count = std::to_string(step) + " of " + std::to_string(BuildComplete) + " steps complete";
+                    ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, count.c_str());
                 }
-                if (!idle && buildStarted) {
+                if (building && buildStarted) {
                     ImGui::SameLine();
                     const auto seconds = (SDL_GetTicks() - buildStarted) / 1000;
                     ImGui::Text("Elapsed %llu:%02llu", static_cast<unsigned long long>(seconds / 60),
                                 static_cast<unsigned long long>(seconds % 60));
                 }
-                const float progress = (step + stepProgress) / static_cast<float>(buildSteps.size());
-                ImGui::ProgressBar(std::min(progress, 1.0f), Dp(-1, 21), "");
-                if (!idle && step == 3) ImGui::TextWrapped("Translating the game can take several minutes.");
+                const float progress = (step + stepProgress) / static_cast<float>(BuildComplete);
+                ImGui::ProgressBar(std::min(progress, 1.0f), Dp(-1, 12), "");
+                if (building && step == Translate) ImGui::TextWrapped("Translating PowerPC code can take several minutes.");
                 ui::EndCard();
                 if (ImGui::BeginTable("build-details", 2, ImGuiTableFlags_SizingStretchProp)) {
-                    ImGui::TableSetupColumn("stages", ImGuiTableColumnFlags_WidthStretch, 0.85f);
-                    ImGui::TableSetupColumn("messages", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+                    ImGui::TableSetupColumn("stages", ImGuiTableColumnFlags_WidthStretch, 1.12f);
+                    ImGui::TableSetupColumn("messages", ImGuiTableColumnFlags_WidthStretch, 0.88f);
                     ImGui::TableNextColumn();
-                    ui::BeginCard("stages", "Build stages", nullptr, Icon::Layers);
-                    for (std::size_t i = 0; i < buildSteps.size(); ++i) {
-                        const auto color = i < phase ? ui::color::success : i == phase ? ui::color::accent : ui::color::muted;
-                        ui::TextWrappedColored(ui::CurrentFonts().body, color, buildSteps[i]);
-                    }
+                    ui::BeginCard("stages", "Build checklist", nullptr, Icon::Layers);
+                    checklist("build-steps", buildSteps, step, buildFailed);
                     ui::EndCard();
                     ImGui::TableNextColumn();
-                    ui::BeginCard("log-tail", "Latest build messages", nullptr, Icon::Clipboard);
+                    ui::BeginCard("log-tail", "Build log", nullptr, Icon::Clipboard);
                     for (const auto& line : recentBuildLines) {
                         ui::TextWrappedColored(ui::CurrentFonts().caption, ui::color::muted, line.c_str());
                     }
