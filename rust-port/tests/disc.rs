@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use mp8_disc::{Disc, NATIVE, PARTITION, RAW, RAW_SIZE};
+use std::cell::Cell;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 fn header(count: u32, table: u64) -> [u8; 64] {
@@ -129,4 +130,50 @@ fn reads_table_and_payload_beyond_four_gibibytes() {
     disc.read_partition(data - 1, &mut out).unwrap();
     assert_eq!(&out, b"\0wide\0");
     assert!(disc.read_partition(u64::MAX, &mut out).is_err());
+}
+
+#[test]
+fn nearby_partition_reads_share_a_window_without_changing_padding() {
+    struct Counted<'a> {
+        bytes: Cursor<Vec<u8>>,
+        reads: &'a Cell<usize>,
+    }
+    impl Read for Counted<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            self.bytes.read(out)
+        }
+    }
+    impl Seek for Counted<'_> {
+        fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+            self.bytes.seek(offset)
+        }
+    }
+    let reads = Cell::new(0);
+    let table = 64 + 220_000;
+    let mut image = header(2, table).to_vec();
+    image.extend((0..220_000).map(|i| (i % 251) as u8));
+    image.extend(row(PARTITION, 20, 64, 219_990, b"part"));
+    image.extend(row(PARTITION, 220_020, table - 10, 10, b"next"));
+    let mut disc = Disc::from_reader(Counted {
+        bytes: Cursor::new(image),
+        reads: &reads,
+    })
+    .unwrap()
+    .with_partition_cache();
+    reads.set(0);
+    let mut out = [0u8; 4];
+    for start in [20, 34, 700, 4000, 1150] {
+        disc.read_partition(start, &mut out).unwrap();
+        assert_eq!(
+            out,
+            std::array::from_fn(|index| ((start as usize - 20 + index) % 251) as u8)
+        );
+    }
+    assert_eq!(reads.get(), 1);
+    disc.read_partition(220_008, &mut out).unwrap();
+    assert_eq!(&out[2..], &[0, 0]);
+    disc.read_partition(220_020, &mut out).unwrap();
+    assert_eq!(out[0], (219_990 % 251) as u8);
+    assert_eq!(reads.get(), 3);
 }

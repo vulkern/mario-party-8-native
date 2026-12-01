@@ -4,6 +4,8 @@ These are the first Rust runtime components for Mario Party 8 Native. The disc
 reader opens WIIRDISC v1 files (`.wrd`) with 64-bit offsets, serves the Wii data
 partition and raw header, and locates native title libraries, tickets, title
 metadata, and shader recipes. The crate uses only the Rust standard library.
+File-backed images use up to 8 MiB of partition read-ahead windows. Padding
+between disc files stays virtual and large reads bypass the cache.
 
 The optional Windows hybrid uses Rust for the disc image reader, DOL parsing and
 loading, Wii firmware low-memory initialization, INI settings parsing, and Wii video timing (VI). The DOL
@@ -65,6 +67,17 @@ executable to the harness:
 ```powershell
 py -3 rust-port/build-hybrid.py --without-video
 py -3 rust-port/compare-hosts.py --rust-host build/rust-port/hybrid-without-video/recomp/build/wii-recomp.exe
+```
+
+## Replay an I/O trace without restarting the game
+
+Set `WII_RECOMP_DISC_LOG=1` for a QA run and save the runtime's output. The
+runtime reports reads over 25 ms with their size and partition offset. Compare
+the file reads and checksums from the recorded workload:
+
+```powershell
+cargo run --release --locked --manifest-path rust-port/Cargo.toml -- replay play/games/RM8P01.wrd build/runtime.log
+cargo run --release --locked --manifest-path rust-port/Cargo.toml -- replay play/games/RM8P01.wrd build/runtime.log --cache
 ```
 
 ## Verification and remaining work

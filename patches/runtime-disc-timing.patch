@@ -1,0 +1,21 @@
+--- a/recomp/runtime/dvd.c
++++ b/recomp/runtime/dvd.c
+@@ -125,9 +125,16 @@
+   if (code == READ_DISC_ID) return read_disc(0, DISC_ID_BYTES, output);
+   if (code == UNENCRYPTED_READ) return read_unencrypted((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
+   if (code == READ) {
++    uint64_t offset = (uint64_t)rd32(input + 8) << 2;
++    uint32_t bytes = rd32(input + 4);
+     uint64_t started = time_base();
+-    int result = read_disc((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
+-    stage_add(STAGE_DISC, time_base() - started);
++    int result = read_disc(offset, bytes, output);
++    uint64_t elapsed = time_base() - started;
++    stage_add(STAGE_DISC, elapsed);
++    if (elapsed >= 25 * 60750ull) {
++      fprintf(stderr, "drive: slow read %.1f ms, %u bytes at 0x%llx, status %d\n",
++              (double)elapsed / 60750.0, bytes, (unsigned long long)offset, result);
++    }
+     return result;
+   }
+   if (code == READ_BCA) {

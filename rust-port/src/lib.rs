@@ -7,6 +7,7 @@ pub mod loader;
 pub mod settings;
 pub mod video;
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -22,6 +23,8 @@ pub const RAW_SIZE: usize = 0x50000;
 const RECORD_SIZE: usize = 64;
 const MAX_ENTRIES: u32 = 16_384;
 const FORMAT_VERSION: u32 = 1;
+const READ_WINDOW_BYTES: usize = 128 * 1024;
+const READ_WINDOW_COUNT: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Entry {
@@ -46,11 +49,17 @@ pub struct Disc<R> {
     entries: Vec<Entry>,
     partition: Vec<Entry>,
     raw: Vec<u8>,
+    partition_cache: Option<VecDeque<ReadWindow>>,
+}
+
+struct ReadWindow {
+    offset: u64,
+    data: Box<[u8]>,
 }
 
 impl Disc<File> {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_reader(File::open(path)?)
+        Ok(Self::from_reader(File::open(path)?)?.with_partition_cache())
     }
 }
 
@@ -126,11 +135,23 @@ impl<R: Read + Seek> Disc<R> {
             entries,
             partition,
             raw,
+            partition_cache: None,
         })
+    }
+
+    /// Enable a bounded read-ahead cache for small partition reads.
+    /// The raw header and large native libraries have separate read paths.
+    pub fn with_partition_cache(mut self) -> Self {
+        self.partition_cache = Some(VecDeque::new());
+        self
     }
 
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    pub fn into_reader(self) -> R {
+        self.image
     }
 
     pub fn entry(&self, kind: u32, name: Option<&[u8]>) -> Option<Entry> {
@@ -167,13 +188,59 @@ impl<R: Read + Seek> Disc<R> {
             } else {
                 let inside = offset - entry.disc_offset;
                 let count = (entry.size - inside).min(out.len() as u64) as usize;
-                self.read_image(entry.image_offset + inside, &mut out[..count])?;
+                self.read_partition_piece(entry, inside, &mut out[..count])?;
                 index += 1;
                 count
             };
             offset += count as u64;
             out = &mut out[count..];
         }
+        Ok(())
+    }
+
+    fn read_partition_piece(
+        &mut self,
+        entry: Entry,
+        inside: u64,
+        out: &mut [u8],
+    ) -> io::Result<()> {
+        let offset = entry.image_offset + inside;
+        let Some(cache) = self.partition_cache.as_mut() else {
+            return self.read_image(offset, out);
+        };
+        let width = READ_WINDOW_BYTES as u64;
+        let window_start = inside / width * width;
+        let skip = (inside - window_start) as usize;
+        if out.len() > READ_WINDOW_BYTES - skip {
+            return self.read_image(offset, out);
+        }
+        let start = entry.image_offset + window_start;
+        let bytes = (entry.size - window_start).min(width) as usize;
+        if let Some(index) = cache
+            .iter()
+            .position(|window| window.offset == start && window.data.len() == bytes)
+        {
+            let window = cache.remove(index).unwrap();
+            out.copy_from_slice(&window.data[skip..skip + out.len()]);
+            cache.push_front(window);
+            return Ok(());
+        }
+        let mut data = vec![0; bytes].into_boxed_slice();
+        if self.image.seek(SeekFrom::Start(start)).is_err()
+            || self.image.read_exact(&mut data).is_err()
+        {
+            // Read-ahead is opportunistic. If adjacent data can't be fetched,
+            // retry only the bytes the guest actually asked for.
+            return self.read_image(offset, out);
+        }
+        out.copy_from_slice(&data[skip..skip + out.len()]);
+        if cache.len() == READ_WINDOW_COUNT {
+            cache.pop_back();
+        }
+        cache.push_front(ReadWindow {
+            offset: start,
+            data,
+        });
         Ok(())
     }
 
