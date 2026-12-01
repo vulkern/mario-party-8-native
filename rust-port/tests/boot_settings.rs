@@ -82,6 +82,22 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     let dol = Dol::parse(&image).unwrap();
     assert_eq!(dol.entry(), 0x80004002);
     assert_eq!(dol.program().len(), 0x122);
+    let mut machine = mp8_disc::machine::BootMachine::default();
+    assert!(machine.ram.write(0xc0004000, 4, u32::MAX));
+    dol.load(&mut machine.ram);
+    assert_eq!(machine.ram.read(0xc0004000, 4), Some(0x0000636f));
+    assert_eq!(machine.ram.read(0xd0002000, 2), Some(0x6d32));
+    assert!(machine.ram.write(0xe0000000, 1, 0xfe));
+    assert_eq!(machine.ram.read(0x20000000, 4), Some(0xfe000000));
+    assert!(!machine.ram.write(0x817ffffe, 4, u32::MAX));
+    assert_eq!(machine.ram.read(0x817ffffe, 2), Some(0));
+    assert_eq!(machine.ram.read(0xcc000000, 4), None);
+    assert_eq!(machine.read_spr(920), Some(0));
+    assert!(machine.write_spr(920, 0x80000000));
+    assert_eq!(machine.read_spr(920), Some(0x80000000));
+    assert!(!machine.write_spr(921, 0));
+    assert_eq!(machine.read_spr(921), None);
+
     let mut memory = Memory::default();
     dol.load(&mut memory);
     let mem1: Vec<_> = (0x80004000..0x80004008)

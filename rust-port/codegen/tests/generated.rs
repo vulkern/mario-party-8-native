@@ -108,6 +108,9 @@ fn generated_rust_executes_a_synthetic_region() {
                 d(36, 3, 6, 0),                      // skipped by interrupt entry
                 d(44, 5, 6, 2),                      // sth r5,2(r6)
                 d(42, 7, 6, 4),                      // lha r7,4(r6)
+                spr(467, 5, 920),                    // mtspr HID2,r5
+                spr(339, 8, 920),                    // mfspr r8,HID2
+                spr(339, 9, 921),                    // unmodeled read
             ]),
             BASE,
         )
@@ -220,6 +223,7 @@ use generated::{Exit, State, run};
 struct DeviceBus {
     writes: Vec<(u32, u8, u32)>,
     interrupt_checks: u32,
+    hid2: u32,
 }
 
 impl devices::Bus for DeviceBus {
@@ -230,6 +234,16 @@ impl devices::Bus for DeviceBus {
 
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         self.writes.push((address, bytes, value));
+        true
+    }
+
+    fn read_spr(&mut self, number: u16) -> Option<u32> {
+        (number == 920).then_some(self.hid2)
+    }
+
+    fn write_spr(&mut self, number: u16, value: u32) -> bool {
+        assert_eq!(number, 920);
+        self.hid2 = value;
         true
     }
 
@@ -322,9 +336,13 @@ fn main() {
     state.r[5] = 0x12348000;
     state.r[6] = 0xcc000000;
     let mut bus = DeviceBus::default();
-    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 4), devices::Exit::Outside(0x80004014));
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 7), devices::Exit::SpecialRegister {
+        pc: 0x8000401c, number: 921, write: false
+    });
     assert_eq!(state.r[3], 0x20);
     assert_eq!(state.r[7], 0xffff8002);
+    assert_eq!(state.r[8], 0x12348000);
+    assert_eq!(state.r[9], 0);
     assert_eq!(bus.interrupt_checks, 1);
     assert_eq!(bus.writes, [(0xcc000002, 2, 0x8000)]);
 

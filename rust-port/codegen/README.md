@@ -25,7 +25,13 @@ and indirect branches. Loads and stores use big-endian guest data and a bounded
 RAM slice with `run`, or a caller-provided `Bus` with `run_with_bus`.
 The bus can route accesses to guest devices and receives an instruction-boundary
 callback after a machine-state register write. Its interrupt and address
-translation behavior belongs to the caller. Unsupported instructions
+translation behavior belongs to the caller. The bus also receives special-register
+accesses other than LR and CTR. If the machine cannot handle an access, the code
+returns `Exit::SpecialRegister` with the guest PC, register number and direction.
+
+The Rust `BootMachine` in the parent crate provides MEM1, MEM2 and locked-cache
+addressing plus HID2 register state. It is used for isolated boot probes. The
+production launcher still uses the hybrid host. Unsupported instructions
 abort translation and report the word and guest address.
 
 DOL input accepts a byte range from one executable text section. Use a guest

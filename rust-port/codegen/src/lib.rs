@@ -251,15 +251,27 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             line!("if state.pc != {next:#010x} {{ continue; }}");
         }
         31 if matches!(extended, 339 | 467) && word & 1 == 0 => {
-            let register = match (rb << 5) | ra {
-                8 => "lr",
-                9 => "ctr",
-                _ => return Err(Error::Unsupported { address, word }),
-            };
-            if extended == 339 {
-                line!("state.r[{rs}] = state.{register};");
-            } else {
-                line!("state.{register} = state.r[{rs}];");
+            let number = (rb << 5) | ra;
+            match (extended, number) {
+                (339, 8) => line!("state.r[{rs}] = state.lr;"),
+                (339, 9) => line!("state.r[{rs}] = state.ctr;"),
+                (467, 8) => line!("state.lr = state.r[{rs}];"),
+                (467, 9) => line!("state.ctr = state.r[{rs}];"),
+                (339, _) => {
+                    line!("let Some(value) = bus.read_spr({number}) else {{");
+                    line!(
+                        "    return Exit::SpecialRegister {{ pc: state.pc, number: {number}, write: false }};"
+                    );
+                    line!("}};");
+                    line!("state.r[{rs}] = value;");
+                }
+                _ => {
+                    line!("if !bus.write_spr({number}, state.r[{rs}]) {{");
+                    line!(
+                        "    return Exit::SpecialRegister {{ pc: state.pc, number: {number}, write: true }};"
+                    );
+                    line!("}}");
+                }
             }
         }
         31 if extended == 19 && word & 0x001f_f801 == 0 => {

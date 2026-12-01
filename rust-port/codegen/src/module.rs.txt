@@ -16,6 +16,8 @@ pub enum Exit {
     Outside(u32),
     /// An instruction at a discovered address is not modeled yet.
     Unsupported { pc: u32, word: u32 },
+    /// The machine has no implementation for this register access.
+    SpecialRegister { pc: u32, number: u16, write: bool },
     /// The instruction budget ended before the next instruction.
     Budget,
     /// A modeled load or store exceeds the supplied guest RAM.
@@ -41,6 +43,9 @@ fn branch_taken(state: &mut State, options: u32, bit: u32) -> bool {
 pub trait Bus {
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
+
+    fn read_spr(&mut self, _number: u16) -> Option<u32> { None }
+    fn write_spr(&mut self, _number: u16, _value: u32) -> bool { false }
 
     /// Called after `mtmsr`. PC points to the next instruction. A system
     /// implementing interrupts can update registers and redirect execution.

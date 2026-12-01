@@ -3,13 +3,13 @@
 
 use std::io::{self, ErrorKind};
 
+use crate::memory::{MEM1_SIZE, MEM2_SIZE, contains};
+
 pub const DOL_HEADER: usize = 0x100;
 pub const DISC_HEADER: usize = 0x440;
 
 const TEXT_SECTIONS: usize = 7;
 const SECTIONS: usize = 18;
-const MEM1_SIZE: u32 = 24 << 20;
-const MEM2_SIZE: u32 = 64 << 20;
 const MEM1_END: u32 = 0x81800000;
 const ARENA_HIGH_BEFORE_TABLE: u32 = 0x817fec60;
 
@@ -239,16 +239,7 @@ fn table_address(bytes: usize) -> io::Result<u32> {
 }
 
 fn validate_guest_range(address: u32, size: u32) -> io::Result<()> {
-    let physical = address & 0x3fffffff;
-    let end = u64::from(physical) + u64::from(size);
-    if ![
-        (0, MEM1_SIZE),
-        (0x10000000, 0x10000000 + MEM2_SIZE),
-        (0x20000000, 0x20004000),
-    ]
-    .into_iter()
-    .any(|(start, limit)| physical >= start && end <= u64::from(limit))
-    {
+    if !contains(address, size as usize) {
         return Err(invalid("a DOL section extends beyond guest RAM"));
     }
     Ok(())
