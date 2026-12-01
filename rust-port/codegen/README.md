@@ -17,11 +17,15 @@ returns at a branch or fall-through outside the translated region, on an
 out-of-range RAM access, or when it uses its budget. The CPU state keeps the
 next PC when execution can resume.
 
-The subset covers `addi`, `addis`, `add` without overflow update,
-`ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, `cmpi`/`cmpli` in 32-bit
-mode, integer byte, halfword and word loads and stores with base-update forms,
+The subset covers `addi`, `addis`, `add` without overflow update, `mulli`,
+`addic`/`addic.` and `subfic` with carry updates,
+`ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, integer register bit operations,
+`cmp`/`cmpl` and `cmpi`/`cmpli` in 32-bit
+mode, integer byte, halfword and word loads and stores with immediate and indexed
+addressing, base updates and dedicated byte-reversed forms,
 rotates and masks, LR/CTR transfers, condition-register moves and bit operations,
-direct and indirect branches, scalar floating-point memory operations, quantized paired-single
+direct and indirect branches, scalar floating-point memory operations with
+immediate and indexed addressing, quantized paired-single
 loads and stores, paired-single merges, scalar and paired-single moves and
 sign operations, and FPSCR transfers with condition recording. The floating-point
 register file keeps both lanes as raw bits. FPSCR writes maintain the exception

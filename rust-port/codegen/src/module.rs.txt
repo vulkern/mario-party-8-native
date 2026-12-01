@@ -9,6 +9,7 @@ pub struct State {
     pub cr: u32,
     pub msr: u32,
     pub fpscr: u32,
+    pub carry: bool,
     pub summary_overflow: bool,
 }
 

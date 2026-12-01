@@ -18,6 +18,10 @@ fn spr(extended: u32, reg: u32, number: u32) -> u32 {
     (31 << 26) | (reg << 21) | ((number & 31) << 16) | ((number >> 5) << 11) | (extended << 1)
 }
 
+fn x(extended: u32, reg: u32, base: u32, index: u32) -> u32 {
+    (31 << 26) | (reg << 21) | (base << 16) | (index << 11) | (extended << 1)
+}
+
 fn rotate(opcode: u32, source: u32, dest: u32, shift: u32, begin: u32, end: u32) -> u32 {
     opcode << 26 | source << 21 | dest << 16 | shift << 11 | begin << 6 | end << 1
 }
@@ -35,7 +39,14 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
         Err(Error::AddressOverflow)
     );
 
-    for word in [d(37, 1, 0, -4), d(33, 1, 1, 4)] {
+    for word in [
+        d(37, 1, 0, -4),
+        d(33, 1, 1, 4),
+        x(55, 1, 1, 2),
+        x(183, 1, 0, 2),
+        x(567, 1, 0, 2),
+        x(23, 1, 2, 3) | 1,
+    ] {
         assert_eq!(
             translate(&encode(&[word]), BASE),
             Err(Error::Unsupported {
@@ -151,6 +162,24 @@ fn generated_rust_executes_a_synthetic_region() {
                 19 << 26 | 3 << 21 | 3 << 16 | 3 << 11 | 193 << 1, // crxor 3, 3, 3
                 19 << 26 | 31 << 16 | 31 << 11 | 289 << 1, // creqv 0, 31, 31
                 19 << 26 | 31 << 21 | 31 << 16 | 129 << 1, // crandc 31, 31, 0
+                x(23, 8, 0, 9),              // lwzx r8,0,r9
+                x(375, 11, 10, 12),          // lhaux r11,r10,r12
+                x(247, 8, 10, 13),           // stbux r8,r10,r13
+                x(534, 14, 0, 9),            // lwbrx r14,0,r9
+                x(918, 8, 10, 13),           // sthbrx r8,r10,r13
+                x(790, 16, 10, 13),          // lhbrx r16,r10,r13
+                x(631, 9, 17, 12),           // lfdux f9,r17,r12
+                x(983, 9, 17, 18),           // stfiwx f9,r17,r18
+                x(535, 10, 17, 18),          // lfsx f10,r17,r18
+                x(759, 9, 17, 19),           // stfdux f9,r17,r19
+                x(55, 8, 17, 20),            // lwzux r8,r17,r20
+                x(0, 8, 11, 8),              // cmpw cr2,r11,r8
+                x(32, 12, 11, 8),            // cmplw cr3,r11,r8
+                x(60, 8, 7, 11) | 1,         // andc. r7,r8,r11
+                d(13, 21, 0, -1),            // addic. r21,r0,-1
+                d(8, 22, 8, 0),              // subfic r22,r8,0
+                d(8, 23, 8, -1),             // subfic r23,r8,-1
+                d(7, 24, 0, -2),             // mulli r24,r0,-2
             ]),
             BASE,
         )
@@ -384,8 +413,53 @@ fn float_checks() {
     assert_eq!(state.fpscr, 0x1000_3085);
     assert_eq!(state.cr, 0x1131_5678);
     assert_eq!(state.fpr[6][0], 0xfff8_0000_7100_3080);
-    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Outside(0x8000405c));
+    assert_eq!(floats::run_with_bus(&mut state, &mut ram, 4), floats::Exit::Budget);
     assert_eq!(state.cr, 0x8131_5670);
+
+    let base = 0x90001000;
+    let mut memory = [0; 32];
+    memory[..6].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x80, 0x02]);
+    memory[12..20].copy_from_slice(&0x3ff0_0000_3f80_0000_u64.to_be_bytes());
+    state.r[0] = 1;
+    state.r[9] = base;
+    state.r[10] = base;
+    state.r[12] = 4;
+    state.r[13] = 2;
+    state.r[17] = base + 8;
+    state.r[18] = 8;
+    state.r[19] = 12;
+    state.r[20] = 8;
+    state.fpr[9][1] = 321;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 11),
+        floats::Exit::Memory { pc: 0x80004084, address: base + 32, bytes: 4 });
+    assert_eq!(state.r[8], 0x1234_5678);
+    assert_eq!(state.r[10], base + 6);
+    assert_eq!(state.r[11], 0xffff_8002);
+    assert_eq!(memory[6], 0x78);
+    assert_eq!(state.r[14], 0x7856_3412);
+    assert_eq!(&memory[8..10], &[0x78, 0x56]);
+    assert_eq!(state.r[16], 0x5678);
+    assert_eq!(state.r[17], base + 24);
+    assert_eq!(state.fpr[9], [0x3ff0_0000_3f80_0000, 321]);
+    assert_eq!(state.fpr[10], [1.0_f64.to_bits(); 2]);
+    assert_eq!(&memory[20..24], &0x3f80_0000_u32.to_be_bytes());
+    assert_eq!(&memory[24..32], &0x3ff0_0000_3f80_0000_u64.to_be_bytes());
+    state.pc += 4;
+    state.summary_overflow = true;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 3), floats::Exit::Budget);
+    assert_eq!(state.r[7], 0x5678);
+    assert_eq!(state.cr, 0x5195_5670);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
+    assert_eq!(state.r[21], 0);
+    assert!(state.carry);
+    assert_eq!(state.cr, 0x3195_5670);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
+    assert_eq!(state.r[22], 0xedcb_a988);
+    assert!(!state.carry);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 2), floats::Exit::Outside(0x800040a4));
+    assert_eq!(state.r[23], 0xedcb_a987);
+    assert_eq!(state.r[24], u32::MAX - 1);
+    assert!(state.carry);
 }
 
 fn main() {

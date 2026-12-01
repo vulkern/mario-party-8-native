@@ -172,6 +172,22 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
         format!("state.r[{ra}]")
     };
     let next = address.wrapping_add(4);
+    let indexed_transfer = match extended & !32 {
+        23 => Some(32),  // lwzx
+        87 => Some(34),  // lbzx
+        151 => Some(36), // stwx
+        215 => Some(38), // stbx
+        279 => Some(40), // lhzx
+        343 => Some(42), // lhax
+        407 => Some(44), // sthx
+        535 => Some(48), // lfsx
+        599 => Some(50), // lfdx
+        663 => Some(52), // stfsx
+        727 => Some(54), // stfdx
+        _ => None,
+    }
+    .filter(|_| opcode == 31 && word & 1 == 0)
+    .map(|operation| operation | ((extended >> 5) & 1));
 
     macro_rules! line {
         ($($args:tt)*) => {{
@@ -181,6 +197,20 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
     }
 
     match opcode {
+        7 => line!("state.r[{rs}] = state.r[{ra}].wrapping_mul({signed:#010x});"),
+        8 => {
+            line!("let (result, borrow) = {signed:#010x}_u32.overflowing_sub(state.r[{ra}]);");
+            line!("state.r[{rs}] = result;");
+            line!("state.carry = !borrow;");
+        }
+        12 | 13 => {
+            line!("let (result, carry) = state.r[{ra}].overflowing_add({signed:#010x});");
+            line!("state.r[{rs}] = result;");
+            line!("state.carry = carry;");
+            if opcode == 13 {
+                emit_compare(source, 0, "result as i32", "0");
+            }
+        }
         14 => line!("state.r[{rs}] = {base}.wrapping_add({signed:#010x});"),
         15 => line!(
             "state.r[{rs}] = {base}.wrapping_add({:#010x});",
@@ -312,20 +342,38 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.cr = (state.cr & !{mask:#010x}) | (state.r[{rs}] & {mask:#010x});");
             }
         }
-        31 if matches!(extended, 28 | 316 | 444) => {
-            let op = match extended {
-                28 => "&",
-                316 => "^",
-                _ => "|",
+        31 if matches!(extended, 0 | 32) && rs & 3 == 0 && word & 1 == 0 => {
+            let suffix = if extended == 0 { " as i32" } else { "" };
+            emit_compare(
+                source,
+                rs >> 2,
+                &format!("state.r[{ra}]{suffix}"),
+                &format!("state.r[{rb}]{suffix}"),
+            );
+        }
+        31 if matches!(extended, 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476) => {
+            let left = format!("state.r[{rs}]");
+            let right = format!("state.r[{rb}]");
+            let value = match extended {
+                28 => format!("{left} & {right}"),
+                60 => format!("{left} & !{right}"),
+                124 => format!("!({left} | {right})"),
+                284 => format!("!({left} ^ {right})"),
+                316 => format!("{left} ^ {right}"),
+                412 => format!("{left} | !{right}"),
+                444 => format!("{left} | {right}"),
+                476 => format!("!({left} & {right})"),
+                _ => unreachable!(),
             };
-            line!("state.r[{ra}] = state.r[{rs}] {op} state.r[{rb}];");
+            line!("state.r[{ra}] = {value};");
             if word & 1 != 0 {
                 emit_compare(source, 0, &format!("state.r[{ra}] as i32"), "0");
             }
         }
-        32..=45 => {
-            let operation = opcode & !1;
-            let update = opcode & 1 != 0;
+        31..=45 if opcode != 31 || matches!(indexed_transfer, Some(32..=45)) => {
+            let transfer = indexed_transfer.unwrap_or(opcode);
+            let operation = transfer & !1;
+            let update = transfer & 1 != 0;
             let load = matches!(operation, 32 | 34 | 40 | 42);
             if update && (ra == 0 || (load && ra == rs)) {
                 return Err(Error::Unsupported { address, word });
@@ -335,7 +383,12 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 34 | 38 => 1,
                 _ => 2,
             };
-            line!("let address = {base}.wrapping_add({signed:#010x});");
+            let offset = if opcode == 31 {
+                format!("state.r[{rb}]")
+            } else {
+                format!("{signed:#010x}")
+            };
+            line!("let address = {base}.wrapping_add({offset});");
             if load {
                 line!("let Some(value) = bus.read(address, {bytes}) else {{");
                 line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
@@ -362,19 +415,49 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.r[{ra}] = address;");
             }
         }
-        48..=55 => {
-            let update = opcode & 1 != 0;
+        48..=55 | 31 if opcode != 31 || matches!(indexed_transfer, Some(48..=55)) => {
+            let transfer = indexed_transfer.unwrap_or(opcode);
+            let update = transfer & 1 != 0;
             if update && ra == 0 {
                 return Err(Error::Unsupported { address, word });
             }
-            let load = opcode & 4 == 0;
-            let double = opcode & 2 != 0;
-            line!("let address = {base}.wrapping_add({signed:#010x});");
+            let load = transfer & 4 == 0;
+            let double = transfer & 2 != 0;
+            let offset = if opcode == 31 {
+                format!("state.r[{rb}]")
+            } else {
+                format!("{signed:#010x}")
+            };
+            line!("let address = {base}.wrapping_add({offset});");
             line!(
                 "if let Err(exit) = float_transfer(state, bus, address, {rs}, {load}, {double}) {{ return exit; }}"
             );
             if update {
                 line!("state.r[{ra}] = address;");
+            }
+        }
+        31 if word & 1 == 0 && matches!(extended, 534 | 662 | 790 | 918 | 983) => {
+            let (bytes, swap) = match extended {
+                790 | 918 => (2, "|value: u32| u32::from((value as u16).swap_bytes())"),
+                983 => (4, "|value: u32| value"),
+                _ => (4, "u32::swap_bytes"),
+            };
+            line!("let address = {base}.wrapping_add(state.r[{rb}]);");
+            line!("let swap = {swap};");
+            if matches!(extended, 534 | 790) {
+                line!("let Some(value) = bus.read(address, {bytes}) else {{");
+                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
+                line!("}};");
+                line!("state.r[{rs}] = swap(value);");
+            } else {
+                let value = if extended == 983 {
+                    format!("state.fpr[{rs}][0] as u32")
+                } else {
+                    format!("state.r[{rs}]")
+                };
+                line!("if !bus.write(address, {bytes}, swap({value})) {{");
+                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
+                line!("}}");
             }
         }
         63 if extended == 64 && word & 0x0063_f801 == 0 => {
@@ -569,7 +652,8 @@ fn emit_compare(source: &mut String, field: u32, lhs: &str, rhs: &str) {
     let shift = (7 - field) * 4;
     writeln!(
         source,
-        "                let comparison = match ({lhs}).cmp(&{rhs}) {{\n\
+        "                let rhs = {rhs};\n\
+                    let comparison = match ({lhs}).cmp(&rhs) {{\n\
                         std::cmp::Ordering::Less => 8u32,\n\
                         std::cmp::Ordering::Greater => 4u32,\n\
                         std::cmp::Ordering::Equal => 2u32,\n\
