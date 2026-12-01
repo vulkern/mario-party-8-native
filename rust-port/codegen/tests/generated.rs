@@ -222,7 +222,7 @@ fn generated_rust_executes_a_synthetic_region() {
         (0x00, 0x100u32),
         (0x04, 0x10c),
         (0x48, BASE),
-        (0x4c, BASE + 0x100),
+        (0x4c, BASE + 0x1000),
         (0x90, 12),
         (0x94, 12),
         (0xe0, BASE),
@@ -230,9 +230,9 @@ fn generated_rust_executes_a_synthetic_region() {
         image[field..field + 4].copy_from_slice(&value.to_be_bytes());
     }
     image.extend_from_slice(&encode(&[
-        (18 << 26) | 0x101, // bl to the second text section
-        0x4400_0002,        // sc, must stop without executing later bytes
-        0x4e80_0420,        // bctr, reachable through an explicit root
+        (18 << 26) | 0x1001, // bl to the second text section on another page
+        0x4400_0002,         // sc, must stop without executing later bytes
+        0x4e80_0420,         // bctr, reachable through an explicit root
         d(14, 3, 0, 7),
         0x4e80_0020, // blr
         d(14, 3, 0, 11),
@@ -252,7 +252,7 @@ fn generated_rust_executes_a_synthetic_region() {
         .arg("--dol-entry")
         .arg(&linked_dol)
         .arg(&linked)
-        .args(["80004008", "80004108"])
+        .args(["80004008", "80005008"])
         .output()
         .unwrap();
     assert!(
@@ -589,7 +589,9 @@ fn main() {
     assert_eq!(state.lr, 0x80004070);
 
     let mut state = linked::State { pc: 0x80004000, ..Default::default() };
-    assert_eq!(linked::run(&mut state, &mut [], 0, 3), linked::Exit::Budget);
+    assert_eq!(linked::run(&mut state, &mut [], 0, 1), linked::Exit::Budget);
+    assert_eq!(state.pc, 0x80005000);
+    assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Budget);
     assert_eq!(state.r[3], 7);
     assert_eq!(state.lr, 0x80004004);
     assert_eq!(linked::run(&mut state, &mut [], 0, 1),
@@ -597,8 +599,8 @@ fn main() {
     assert_eq!(state.pc, 0x80004004);
 
     state.pc = 0x80004008;
-    state.ctr = 0x80004108;
-    assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Outside(0x8000410c));
+    state.ctr = 0x80005008;
+    assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Outside(0x8000500c));
     assert_eq!(state.r[3], 11);
 
     let mut state = devices::State { pc: 0x80004000, msr: 0x20, ..Default::default() };
