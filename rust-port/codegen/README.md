@@ -49,7 +49,8 @@ condition-register moves and bit operations,
 direct and indirect branches, scalar floating-point memory operations with
 immediate and indexed addressing, quantized paired-single
 loads and stores, paired-single merges, scalar and paired-single moves and
-sign operations, and FPSCR transfers with condition recording. The floating-point
+sign operations, ordered and unordered scalar and paired comparisons, and
+FPSCR transfers with condition recording. The floating-point
 register file keeps both lanes as raw bits. FPSCR writes maintain the exception
 summary bits and guest rounding flags. Arithmetic rounding and throwing
 floating-point exceptions will need a separate execution implementation.

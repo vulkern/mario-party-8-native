@@ -227,6 +227,23 @@ fn generated_rust_executes_a_synthetic_region() {
     .unwrap();
 
     let linked = fixture.0.join("linked.rs");
+    let compare = |opcode: u32, field: u32, operation: u32| {
+        opcode << 26 | field << 23 | 1 << 16 | (operation << 1)
+    };
+    fs::write(
+        fixture.0.join("comparisons.rs"),
+        translate(
+            &encode(&[
+                compare(63, 2, 32), // fcmpo cr2,f1,f0
+                compare(63, 6, 0),  // fcmpu cr6,f1,f0
+                compare(4, 4, 64),  // ps_cmpu1 cr4,f1,f0
+                compare(4, 0, 96),  // ps_cmpo1 cr0,f1,f0
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let linked_dol = fixture.0.join("linked.dol");
     let mut image = vec![0u8; 0x100];
     for (field, value) in [
@@ -372,6 +389,7 @@ impl linked::Bus for WiiCodeMap {
 }
 mod devices;
 mod floats;
+mod comparisons;
 use generated::{Exit, State, run};
 
 #[derive(Default)]
@@ -622,6 +640,7 @@ fn float_checks() {
 
 fn main() {
     float_checks();
+    float_compare_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -794,6 +813,40 @@ fn main() {
 
 
 }
+
+fn float_compare_checks() {
+    const START: u32 = 0x80004000;
+    const QUIET_NAN: u64 = 0x7ff8000000000011;
+    const SIGNALING_NAN: u64 = 0xfff0000000000011;
+    let mut state = comparisons::State {
+        pc: START,
+        cr: 0xdeadbeef,
+        fpscr: 0x10000,
+        ..Default::default()
+    };
+    state.fpr[0] = [0, 1.0f64.to_bits()];
+    state.fpr[1] = [(-0.0f64).to_bits(), 2.0f64.to_bits()];
+    assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Budget);
+    assert_eq!(state.cr, 0xde2dbeef); // signed zero compares equal
+    assert_eq!(state.fpscr, 0x12000); // retain the FPRF class bit
+    state.fpr[1][0] = QUIET_NAN;
+    assert_eq!(comparisons::run(&mut state, &mut [], 0, 2), comparisons::Exit::Budget);
+    assert_eq!(state.cr, 0xde2d4e1f); // unordered in CR6, lane 1 greater in CR4
+    assert_eq!(state.fpscr, 0x14000);
+
+    for (left, enable_invalid, flags) in [
+        (QUIET_NAN, 0, 0xa0080000),
+        (SIGNALING_NAN, 0, 0xa1080000),
+        (SIGNALING_NAN, 0x80, 0xe1000000),
+    ] {
+        state.pc = START + 12;
+        state.fpscr = enable_invalid;
+        state.fpr[1][1] = left;
+        assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Outside(START + 16));
+        assert_eq!(state.cr >> 28, 1);
+        assert_eq!(state.fpscr, flags | enable_invalid | 0x1000);
+    }
+}
 "#,
     )
     .unwrap();
@@ -831,6 +884,7 @@ impl Drop for Fixture {
             "linked.dol",
             "devices.rs",
             "floats.rs",
+            "comparisons.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }

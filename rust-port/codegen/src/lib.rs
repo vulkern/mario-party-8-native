@@ -686,6 +686,17 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("}}");
             }
         }
+        4 | 63
+            if word & 0x0060_0001 == 0
+                && (matches!(extended, 0 | 32) || opcode == 4 && matches!(extended, 64 | 96)) =>
+        {
+            let lane = extended / 64;
+            let ordered = extended & 32 != 0;
+            let cr_shift = 28 - (rs >> 2) * 4;
+            line!(
+                "state.compare_floats({cr_shift}, state.fpr[{ra}][{lane}], state.fpr[{rb}][{lane}], {ordered});"
+            );
+        }
         63 if extended == 64 && word & 0x0063_f801 == 0 => {
             let cr_shift = 28 - (rs >> 2) * 4;
             let fpscr_shift = 28 - (ra >> 2) * 4;

@@ -6,6 +6,10 @@ impl State {
     const FP_INVALID_SUMMARY: u32 = 0x2000_0000;
     const FP_INVALID_CAUSES: u32 = 0x01f8_0700;
     const FP_EXCEPTION_CAUSES: u32 = 0x1e00_0000 | Self::FP_INVALID_CAUSES;
+    const FP_INVALID_COMPARE: u32 = 0x0008_0000;
+    const FP_SIGNALING_NAN: u32 = 0x0100_0000;
+    const FP_ENABLE_INVALID: u32 = 0x80;
+    const FP_CONDITION_SHIFT: u32 = 12;
 
     fn write_fpscr(&mut self, mask: u32, value: u32) {
         let mut bits = (self.fpscr & !mask) | (value & mask);
@@ -20,11 +24,34 @@ impl State {
     }
 
     fn set_fpscr_bit(&mut self, bit: u32) {
-        let mut mask = 0x8000_0000 >> bit;
-        if mask & Self::FP_EXCEPTION_CAUSES & !self.fpscr != 0 {
-            mask |= Self::FP_EXCEPTION_SUMMARY;
+        self.set_fpscr_flags(0x8000_0000 >> bit);
+    }
+
+    fn set_fpscr_flags(&mut self, mut flags: u32) {
+        if flags & Self::FP_EXCEPTION_CAUSES & !self.fpscr != 0 {
+            flags |= Self::FP_EXCEPTION_SUMMARY;
         }
-        self.write_fpscr(mask, mask);
+        self.write_fpscr(flags, flags);
+    }
+
+    fn compare_floats(&mut self, cr_shift: u32, left: u64, right: u64, ordered: bool) {
+        let condition = match f64::from_bits(left).partial_cmp(&f64::from_bits(right)) {
+            Some(std::cmp::Ordering::Less) => 8,
+            Some(std::cmp::Ordering::Greater) => 4,
+            Some(std::cmp::Ordering::Equal) => 2,
+            None => {
+                let signaling = is_signaling_nan(left) || is_signaling_nan(right);
+                let mut flags = if signaling { Self::FP_SIGNALING_NAN } else { 0 };
+                if ordered && (!signaling || self.fpscr & Self::FP_ENABLE_INVALID == 0) {
+                    flags |= Self::FP_INVALID_COMPARE;
+                }
+                self.set_fpscr_flags(flags);
+                1
+            }
+        };
+        self.cr = (self.cr & !(15 << cr_shift)) | (condition << cr_shift);
+        self.fpscr = (self.fpscr & !(15 << Self::FP_CONDITION_SHIFT))
+            | (condition << Self::FP_CONDITION_SHIFT);
     }
 
     fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {
@@ -37,6 +64,14 @@ impl State {
     fn record_fpscr(&mut self) {
         self.cr = (self.cr & !0x0f00_0000) | ((self.fpscr >> 4) & 0x0f00_0000);
     }
+}
+
+#[allow(dead_code)]
+fn is_signaling_nan(bits: u64) -> bool {
+    const MAGNITUDE: u64 = 0x7fff_ffff_ffff_ffff;
+    const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+    const QUIET: u64 = 1 << 51;
+    bits & MAGNITUDE > INFINITY && bits & QUIET == 0
 }
 
 #[allow(dead_code)]
