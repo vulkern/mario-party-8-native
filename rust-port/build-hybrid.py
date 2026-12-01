@@ -1,4 +1,4 @@
-"""Build a separate Windows runtime with the Rust WIIRDISC reader."""
+"""Build a separate Windows runtime with the Rust disc, boot and settings modules."""
 
 import json
 import os
@@ -24,8 +24,9 @@ def main():
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=runtime, text=True).strip()
     if commit != pinned_commit:
         sys.exit(f"Wii Recomp checkout is {commit}. Expected {pinned_commit}.")
-    generator = runtime / "recomp" / "translate" / "build_file.py"
-    if "-D_FILE_OFFSET_BITS=64" not in generator.read_text(encoding="utf-8"):
+    offset_patch = project / "patches" / "runtime-large-disc.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", str(offset_patch)], cwd=runtime,
+                      capture_output=True).returncode:
         sys.exit("The Windows runtime needs the project's 64-bit file offset patch.")
 
     msys = Path(os.environ.get("MSYS2_ROOT", "C:/msys64"))
@@ -46,10 +47,12 @@ def main():
     for folder in ("runtime", "translate"):
         relative = Path("recomp", folder)
         shutil.copytree(runtime / relative, hybrid / relative, dirs_exist_ok=True)
-    shutil.copy2(port / "include" / "mp8_disc.h", hybrid / "recomp" / "runtime")
+    for header in sorted((port / "include").glob("*.h")):
+        shutil.copy2(header, hybrid / "recomp" / "runtime")
     if not (hybrid / ".git").exists():
         run(["git", "init", "--quiet"], cwd=hybrid)
-    run(["git", "apply", "--whitespace=nowarn", str(port / "runtime-disc.patch")], cwd=hybrid)
+    patches = sorted(str(path) for path in port.glob("runtime-*.patch"))
+    run(["git", "apply", "--whitespace=nowarn", *patches], cwd=hybrid)
     run([sys.executable, str(hybrid / "recomp" / "translate" / "build_file.py"),
          str(hybrid_build)], env=env)
 

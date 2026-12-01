@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! WIIRDISC v1 reader. The format and virtual drive behavior come from Wii Recomp.
 
+mod boot_ffi;
 mod ffi;
+pub mod loader;
+pub mod settings;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};

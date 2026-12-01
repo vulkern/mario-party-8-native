@@ -1,0 +1,224 @@
+--- a/recomp/runtime/loader.c
++++ b/recomp/runtime/loader.c
+@@ -9,22 +9,8 @@
+ #include "ios.h"
+ #include "title.h"
+ #include "loader.h"
++#include "mp8_boot.h"
+ #include "titles.h"
+-
+-#define SECTIONS 18
+-#define IOS_BUILD_DATE 0x00123120u  // December 31, 2020, as 00 MM DD YY.
+-
+-static uint32_t big32(const uint8_t *data) { return __builtin_bswap32(*(const uint32_t *)data); }
+-
+-// A program file's size, from its section table: the furthest any section reaches.
+-static size_t program_bytes(const uint8_t *header) {
+-  size_t end = 0x100;
+-  for (int i = 0; i < SECTIONS; i++) {
+-    size_t reach = (size_t)big32(header + i * 4) + big32(header + 0x90 + i * 4);
+-    if (big32(header + 0x90 + i * 4) && reach > end) end = reach;
+-  }
+-  return end;
+-}
+
+ static uint8_t *read_whole(const char *folder, const char *name, size_t *length) {
+   char path[1024];
+@@ -51,7 +37,7 @@
+
+ static uint8_t *read_disc(uint64_t offset, size_t bytes, const char *what) {
+   uint8_t *data = malloc(bytes ? bytes : 1);
+-  if (!drive_read(offset, (uint32_t)bytes, data)) {
++  if (!data || !drive_read(offset, (uint32_t)bytes, data)) {
+     fprintf(stderr, "stop: the disc's %s can't be read\n", what);
+     exit(1);
+   }
+@@ -63,138 +49,69 @@
+     fprintf(stderr, "stop: the disc's header can't be read\n");
+     exit(1);
+   }
+-  uint64_t program_at = (uint64_t)big32(boot->header + 0x420) << 2, table_at = (uint64_t)big32(boot->header + 0x424) << 2;
++  Mp8DiscBoot layout;
++  if (!mp8_disc_boot(boot->header, sizeof boot->header, &layout)) exit(1);
+   uint8_t header[0x100];
+-  if (!drive_read(program_at, sizeof header, header)) {
++  if (!drive_read(layout.program_offset, sizeof header, header)) {
+     fprintf(stderr, "stop: the disc's program can't be read\n");
+     exit(1);
+   }
+-  boot->program_bytes = program_bytes(header);
+-  boot->program = read_disc(program_at, boot->program_bytes, "program");
+-  boot->table_bytes = (size_t)big32(boot->header + 0x428) << 2;
+-  boot->table = read_disc(table_at, boot->table_bytes, "file table");
++  boot->program_bytes = mp8_dol_size(header, sizeof header);
++  if (!boot->program_bytes) exit(1);
++  boot->program = read_disc(layout.program_offset, boot->program_bytes, "program");
++  boot->table_bytes = layout.table_bytes;
++  boot->table = read_disc(layout.table_offset, boot->table_bytes, "file table");
++}
++
++static void guest_copy(uint32_t address, const uint8_t *data, size_t bytes) {
++  memcpy(host(address), data, bytes);
++}
++
++static void guest_zero(uint32_t address, uint32_t bytes) {
++  memset(host(address), 0, bytes);
++}
++
++static void verify_dol(const uint8_t *data, size_t bytes) {
++  title_verify_program(data, (unsigned long)bytes);
+ }
+
+ uint32_t load_program(const Boot *boot) {
+-  const uint8_t *data = boot->program;
+-  size_t length = program_bytes(data);  // Without any padding after it, which a disc may not keep.
+-  if (length > boot->program_bytes) {
+-    fprintf(stderr, "stop: the program is cut short\n");
+-    exit(1);
+-  }
+-  title_verify_program(data, (unsigned long)length);
+-  // The zeroed area overlaps the small data sections, so it must be cleared first.
+-  uint32_t bss = big32(data + 0xd8), bss_size = big32(data + 0xdc);
+-  memset(host(bss), 0, bss_size);
+-  for (int i = 0; i < SECTIONS; i++) {
+-    uint32_t offset = big32(data + i * 4), address = big32(data + 0x48 + i * 4), size = big32(data + 0x90 + i * 4);
+-    if (size) memcpy(host(address), data + offset, size);
+-  }
+-  return big32(data + 0xe0);
++  static const Mp8ProgramHooks hooks = {guest_copy, guest_zero, verify_dol};
++  uint32_t entry;
++  if (!mp8_dol_load(boot->program, boot->program_bytes, &hooks, &entry)) exit(1);
++  return entry;
+ }
+
+-// What the Wii's firmware leaves in low memory before a game starts.
+-#define MEM1_END 0x81800000u
+-// The top of the arena as the system menu leaves it, which the apploader puts the disc's
+-// file table just below, 32-byte aligned, and lowers the arena to (Dolphin's SetupWiiMemory).
+-// The table used to take whole 64 KB blocks with one spare below, which cost Super Smash
+-// Bros. Brawl 89 KB: its first fight then couldn't make a 0.6 MB heap and stopped.
+-#define ARENA_HIGH_BEFORE_TABLE 0x817fec60u
+-#define BUS_HZ 243000000u
+-#define CPU_HZ 729000000u
++static void guest_word(uint32_t address, uint32_t value) {
++  wr32(address, value);
++}
+
+-// The IOS the title asks for, with the revision installed in storage, as 00 VV RR RR.
+-static uint32_t ios_version(void) {
++static void hardware_word(uint32_t address, uint32_t value, uint32_t bytes) {
++  hw_write(address, value, bytes);
++}
++
++static int pal_video(uint8_t region) {
++  char video[8];
++  uint8_t sixty = 1;
++  int pal = !strchr("EJKW", (char)region);
++  if (console_setting("VIDEO", video, sizeof video)) pal = !strcmp(video, "PAL");
++  files_system_setting("IPL.E60", &sixty, 1);
++  if (pal && !sixty) fprintf(stderr, "vi: a PAL console at 50 Hz isn't modelled; EuRGB60 is given\n");
++  return pal;
++}
++
++static uint32_t ios_revision(void) {
+   static uint8_t tmd[TMD_MAX_BYTES];
+   long size = title_tmd(1ull << 32 | title->ios_version, tmd, sizeof tmd);
+-  uint32_t revision = size >= 0 ? tmd_title_version(tmd) : 0;
+-  if (size < 0) fprintf(stderr, "IOS %u isn't in storage, so its revision is given as 0\n", title->ios_version);
+-  return title->ios_version << 16 | revision;
+-}
+-
+-// Where each IOS keeps its own memory at the top of MEM2, which is where the game's
+-// arena ends. From Dolphin's VersionInfo.cpp: up to IOS 22 it starts at 0x93400000,
+-// IOS 28 at 0x93800000, and from IOS 30 on at 0x93600000. Games size their heaps to the
+-// arena, so a top set too low leaves a game short: Wii Fit Plus (IOS 53) is 2 MB short
+-// and can't fit its main menu.
+-static uint32_t ios_mem2_end(uint32_t ios) {
+-  if (ios <= 22) return 0x93400000u;
+-  if (ios == 28) return 0x93800000u;
+-  return 0x93600000u;
++  if (size >= 0) return tmd_title_version(tmd);
++  fprintf(stderr, "IOS %u isn't in storage, so its revision is given as 0\n", title->ios_version);
++  return 0;
+ }
+
+ void set_up_low_memory(const Boot *boot) {
+-  memcpy(host(0x80000000u), boot->header, 0x20);
+-  uint32_t table_size = (uint32_t)boot->table_bytes;
+-  uint32_t table_address = (ARENA_HIGH_BEFORE_TABLE - table_size) & ~31u;
+-  uint32_t arena_high = table_address;
+-  memcpy(host(table_address), boot->table, table_size);
+-  wr32(0x80000018, 0x5d1c9ea3);   // Wii disc.
+-  wr32(0x80000020, 0x0d15ea5e);   // Normal boot.
+-  wr32(0x80000024, 1);
+-  wr32(0x80000028, MEM1_SIZE);
+-  wr32(0x8000002c, 0x23);         // Retail console.
+-  uint8_t settings[0x100];
+-  if (console_settings_raw(settings)) memcpy(host(0x80003800u), settings, sizeof settings);  // As the system menu leaves it.
+-  // The TV standard, which the system menu leaves here from the console's settings and
+-  // the SDK's VIInit and VIConfigure hold a game to: 0 is NTSC, 1 PAL, 5 EuRGB60 (a PAL
+-  // console set to 60 Hz, IPL.E60). A console's own setting.txt says which (VIDEO);
+-  // without one it follows the disc's region letter, as Dolphin's boot does. Left at
+-  // NTSC, VIConfigure stops a PAL game that asks for a PAL or EuRGB60 mode. The video
+-  // registers themselves stay as they are: an EuRGB60 console's say NTSC timing, which is
+-  // what VIInit expects to find beside the 5 here.
+-  char video[8];
+-  uint8_t sixty = 1;
+-  int pal = !strchr("EJKW", (char)boot->header[3]);
+-  if (console_setting("VIDEO", video, sizeof video)) pal = !strcmp(video, "PAL");
+-  files_system_setting("IPL.E60", &sixty, 1);
+-  if (pal && !sixty) fprintf(stderr, "vi: a PAL console at 50 Hz isn't modelled; EuRGB60 is given\n");
+-  wr32(0x800000cc, pal ? 1 : 0);  // PAL, as Dolphin's boot fakes the IPL's VIInit; 60 Hz comes from IPL.E60.
+-  // The system menu also leaves the video interface running. VIInit, finding it off,
+-  // starts it as NTSC and writes 0 over the word above, so for a PAL game it's left as the
+-  // menu's own VIInit would have it: switched on (the control register's low bit), and
+-  // the two display interrupts enabled, one a field: the first at line 263, sample 430,
+-  // the second at line 1, sample 1, which is what the SDK sets for 525-line timing and
+-  // what Dolphin's VideoInterface presets. A game that waits for a retrace before it
+-  // configures the picture needs them, and VIInit doesn't set them itself when it finds
+-  // the interface on: with only the first, every game ran at half its frame rate.
+-  if (pal) {
+-    hw_write(0xcc002002u, 1, 2);
+-    hw_write(0xcc002030u, (1u << 28) | (263u << 16) | 430u, 4);
+-    hw_write(0xcc002034u, (1u << 28) | (1u << 16) | 1u, 4);
+-  }
+-  wr32(0x80000030, 0);
+-  wr32(0x80000034, arena_high);
+-  wr32(0x80000038, table_address);
+-  wr32(0x8000003c, table_size);
+-  wr32(0x800000f0, MEM1_SIZE);
+-  wr32(0x800000f8, BUS_HZ);
+-  wr32(0x800000fc, CPU_HZ);
+-  wr32(0x80003100, MEM1_SIZE);
+-  wr32(0x80003104, MEM1_SIZE);
+-  wr32(0x80003108, MEM1_END);       // End of main memory.
+-  wr32(0x8000310c, 0);                 // Pool start: 0 means straight after the game.
+-  wr32(0x80003110, arena_high);        // The OS's real memory limit, below the file table.
+-  wr32(0x80003118, MEM2_SIZE);
+-  wr32(0x8000311c, MEM2_SIZE);
+-  // The IOS's IPC buffer is the 128 KB below its memory, and the arena stops there.
+-  uint32_t mem2_end = ios_mem2_end(title->ios_version), ipc_buffer = mem2_end - 0x20000u;
+-  wr32(0x80003120, mem2_end);
+-  wr32(0x80003124, 0x90000800u);
+-  wr32(0x80003128, ipc_buffer);        // End of the MEM2 arena.
+-  wr32(0x80003130, ipc_buffer);
+-  wr32(0x80003134, mem2_end);
+-  wr32(0x80003138, 0x11);         // Graphics chip revision.
+-  wr32(0x80003140, ios_version());
+-  wr32(0x80003144, IOS_BUILD_DATE);
+-  // From IOS 28 on, the 128 KB above it is the IOS's own too.
+-  if (title->ios_version >= 28) {
+-    wr32(0x80003148, mem2_end);
+-    wr32(0x8000314c, mem2_end + 0x20000u);
+-  }
+-  wr32(0x80003188, ios_version());       // The version the game asked to run on.
+-  // The game's code, the disc ID's first four letters, which the apploader leaves here
+-  // (Dolphin's Boot_BS2Emu.cpp copies it from 0x80000000). Mario Party 9 reads its region
+-  // from it and stops with "Region Error!" on zeros.
+-  memcpy(host(0x80003180u), boot->header, 4);
++  static const Mp8FirmwareHooks hooks = {
++      guest_copy, guest_word, hardware_word, console_settings_raw, pal_video, ios_revision,
++  };
++  if (!mp8_firmware_initialize(boot->header, sizeof boot->header, boot->table,
++                               boot->table_bytes, title->ios_version, &hooks)) exit(1);
+ }
