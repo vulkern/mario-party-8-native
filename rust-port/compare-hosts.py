@@ -12,6 +12,26 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 PRESENT = re.compile(r"^shown ([0-9.]+)")
 SLOW = re.compile(r"^slow frame ([0-9.]+) ms: stream ([0-9.]+), present ([0-9.]+), disc ([0-9.]+)")
+COMPILATION = re.compile(r"^shader: (stage [0-9a-f]+|pipeline) compiled in ([0-9.]+) ms")
+
+
+def trace_summary(path):
+    try:
+        events = json.loads(path.read_text(encoding="utf-8"))["traceEvents"]
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    active = {}
+    longest = {}
+    for event in events:
+        key = (event["tid"], event["name"])
+        if event["ph"] == "B":
+            active.setdefault(key, []).append(event["ts"])
+        elif event["ph"] == "E" and active.get(key):
+            duration = (event["ts"] - active[key].pop()) / 1_000
+            name = event["name"]
+            longest[name] = max(longest.get(name, 0), duration)
+    return [{"operation": name, "max_ms": round(duration, 2)}
+            for name, duration in sorted(longest.items(), key=lambda item: -item[1])[:8]]
 
 
 def measure(executable, image, folder, args):
@@ -25,6 +45,7 @@ def measure(executable, image, folder, args):
         "WII_RECOMP_FULLSCREEN": "0",
         "WII_RECOMP_FPS_LOG": "1",
         "WII_RECOMP_FRAME_LOG": "1",
+        "WII_RECOMP_SHADER_LOG": "1",
         "WII_RECOMP_MUTE": "1",
         "WII_RECOMP_POINTER": "mouse",
         "WII_RECOMP_WINDOW_TITLE": f"Wii Recomp benchmark - {folder.name}",
@@ -39,6 +60,9 @@ def measure(executable, image, folder, args):
     }
     if args.native_library:
         env["WII_RECOMP_NATIVE"] = str(args.native_library)
+    timeline = folder / "timeline.json"
+    if args.trace_frames:
+        env["WII_RECOMP_TIMELINE"] = f"0:{args.trace_frames}:{timeline}"
     log_path = folder / "runtime.log"
     first_picture = None
     began = time.monotonic()
@@ -62,6 +86,7 @@ def measure(executable, image, folder, args):
     intervals = []
     worst = None
     stop = None
+    compilation = {"stages": [], "pipelines": []}
     for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if match := PRESENT.match(line):
             intervals.append(float(match[1]))
@@ -71,6 +96,9 @@ def measure(executable, image, folder, args):
                 worst = {"frame_ms": total, "present_ms": present, "disc_ms": disc}
         if line.startswith("stop:"):
             stop = line
+        if match := COMPILATION.match(line):
+            key = "pipelines" if match[1] == "pipeline" else "stages"
+            compilation[key].append(float(match[2]))
     intervals.sort()
     return {
         "first_frame_seconds": first_picture,
@@ -80,6 +108,12 @@ def measure(executable, image, folder, args):
         "worst_frame": worst,
         "exit_code_before_deadline": exit_code,
         "runtime_error": stop,
+        "shader_compilation": {
+            key: {"count": len(times), "total_ms": round(sum(times), 2), "max_ms": max(times, default=None)}
+            for key, times in compilation.items()
+        },
+        "longest_traced_operations": trace_summary(timeline) if args.trace_frames else None,
+        "timeline": str(timeline) if timeline.is_file() else None,
         "log": str(log_path),
     }
 
@@ -93,9 +127,13 @@ def main():
                         default=ROOT / "build" / "rust-port" / "hybrid" / "recomp" / "build" / "wii-recomp.exe")
     parser.add_argument("--native-library", type=Path,
                         help="Use the same existing native title DLL for both hosts, bypassing disc extraction")
+    parser.add_argument("--trace-frames", type=int, default=0,
+                        help="Capture a Vulkan and host timeline from startup through the given number of frames")
     args = parser.parse_args()
     if args.seconds < 5:
         parser.error("--seconds must be at least 5")
+    if not 0 <= args.trace_frames <= 1000:
+        parser.error("--trace-frames must be between 0 and 1000")
     hosts = {
         "c": ROOT / "play" / "wii-recomp.exe",
         "rust": args.rust_host.resolve(),

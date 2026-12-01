@@ -54,6 +54,9 @@ are under `build/rust-port/benchmarks`. `--image` selects a different Wii Recomp
 image to run through the same harness. The first frame can be part of startup.
 With `--native-library`, both hosts load the same existing title DLL for the
 selected image. This allows a comparison without the disc-to-cache copy.
+Reports also include new shader stage and pipeline timings. Add
+`--trace-frames 100` to write a Chrome trace for each host and list the longest
+Vulkan and host operations in the report.
 
 For isolating regressions, build the same hybrid with C video timing and pass its
 executable to the harness:

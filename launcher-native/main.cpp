@@ -247,7 +247,7 @@ struct Launcher {
                     if (settings.contains(key) && !settings[key].is_number_integer()) settings.erase(key);
                 }
                 for (const char* key : {"customWindow", "capDisplay", "showFps", "muteAudio", "logFrameRate",
-                                        "logFrameTimes", "nativeOnly"}) {
+                                        "logFrameTimes", "logShaders", "nativeOnly"}) {
                     if (settings.contains(key) && !settings[key].is_boolean()) settings.erase(key);
                 }
                 disc = utf8Path(settings.value("discImage", ""));
@@ -669,6 +669,8 @@ struct Launcher {
             toggle("logFrameRate", settings);
             ui::Row("Log frame times", "Report time between displayed frames.");
             toggle("logFrameTimes", settings);
+            ui::Row("Log shader compilation", "Record shader and Vulkan pipeline compilation times.");
+            toggle("logShaders", settings);
             ui::Row("Native-only", "Stop at an untranslated PowerPC address.");
             toggle("nativeOnly", settings);
             ui::EndRows();

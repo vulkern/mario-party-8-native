@@ -30,7 +30,7 @@ From a source checkout, use the same build from PowerShell. The ZIP includes the
 | Controls | Keyboard and mouse or right-stick gamepad presets, player 1 pointer source, virtual Wii Remote attachments, and an editable controller configuration |
 | Audio | Volume and mute |
 | Save data | Open local saves and create a timestamped backup |
-| Diagnostics | Build and runtime logs, FPS and frame-time logging, and native-only mode for testing |
+| Diagnostics | Build and runtime logs, FPS, frame-time, and shader compilation logging, and native-only mode for testing |
 
 The window can start at any size between **320 × 240 and 8192 × 8192**, subject to the desktop and GPU. The default keeps the Wii picture's aspect ratio. Fullscreen offers modes advertised by the primary monitor, with the desktop mode as fallback. Internal render scale controls the game's drawing resolution separately.
 
@@ -45,6 +45,8 @@ The mouse points the virtual Wii Remote. Left click or Enter presses **A**. Righ
 **Play** shows startup until the first rendered frame, then hides the launcher until the game exits. Use **Build → Repair or rebuild** when you want to rebuild an existing installation. Mouse offsets are under **Controls → Player 1**.
 
 Use **Diagnostics** to open the build, game, or Rust log. The files are `build/launcher-setup.log`, `build/launcher-game.log`, and `build/launcher-rust-game.log`. The previous session's log is kept beside each one. The launcher writes measured time to first frame to `build/launcher-startup.log`.
+
+Vulkan caches shader stages and pipelines locally. Cache files are written in the background, and a partial final record is repaired on the next run. **Diagnostics → Log shader compilation** records compile durations for new stages and pipelines. First-time shader compilation can still delay a cold start.
 
 ## RecompLauncher
 

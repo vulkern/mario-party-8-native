@@ -78,6 +78,7 @@ if (-not $env:WII_RECOMP_VOLUME -and "$($settings.audioVolume)" -match '^(100|[1
   $env:WII_RECOMP_VOLUME = [string]$settings.audioVolume
 }
 if ($settings.logFrameTimes -eq $true) { $env:WII_RECOMP_FRAME_LOG = '1' }
+if ($settings.logShaders -eq $true) { $env:WII_RECOMP_SHADER_LOG = '1' }
 if ($settings.showFps -eq $true) { $env:WII_RECOMP_FPS_OVERLAY = '1' }
 if ($settings.nativeOnly -eq $true) { $env:WII_RECOMP_NATIVE_ONLY = '1' }
 
