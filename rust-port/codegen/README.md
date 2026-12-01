@@ -11,6 +11,17 @@ cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- --dol-entry m
 cargo test --locked --manifest-path rust-port/codegen/Cargo.toml
 ```
 
+Run the CPU boot probe against a local DOL from any Wii title:
+
+```powershell
+& ./rust-port/codegen/probe-boot.ps1 -DolPath ./main.dol -InstructionLimit 1000000
+```
+
+Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
+The probe translates, compiles and executes a bounded number of single-step
+calls, then prints the stop reason and guest PC. Its generated title code and
+executable stay under the ignored `build/rust-boot-probe` directory.
+
 Give the emitted `run` function the initial guest PC, registers, a mutable RAM
 slice and its guest base address, and an instruction budget. The function
 returns at a branch or fall-through outside the translated region, on an
@@ -58,8 +69,10 @@ affecting device time. The production launcher still uses the hybrid host.
 Unsupported instructions
 abort translation and report the word and guest address.
 The boot machine routes RAM and the Processor Interface's interrupt cause and
-mask through its bus methods. The controller exposes a pending interrupt line.
-CPU exception entry and device scheduling are pending.
+mask through its bus methods. The Hollywood IPC mailbox exposes requests and
+queues completed replies, with acknowledge and reply interrupts routed through
+both controllers. An IOS host must consume requests and write results to RAM.
+CPU exception entry, IOS services and device scheduling are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`

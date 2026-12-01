@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use crate::TIME_BASE_HZ;
+use crate::ipc::Ipc;
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 
 const TBL_READ: u16 = 268;
@@ -21,6 +22,7 @@ const HID2_LOCKED_CACHE_ENABLE: u32 = 1 << 28;
 const PI_CAUSE: u32 = 0x0c00_3000;
 const PI_MASK: u32 = 0x0c00_3004;
 const PI_RESET_BUTTON_UP: u32 = 1 << 16;
+const PI_IPC: u32 = 1 << 14;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -36,6 +38,7 @@ pub struct BootMachine {
     clock: TimeBase,
     interrupt_sources: u32,
     interrupt_mask: u32,
+    ipc: Ipc,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -85,9 +88,16 @@ impl BootMachine {
     pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
         let physical = address & 0x3fff_ffff;
         let value = match physical & !3 {
-            PI_CAUSE => self.interrupt_sources | PI_RESET_BUTTON_UP,
+            PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
             PI_MASK => self.interrupt_mask,
-            _ => return self.ram.read(address, bytes),
+            _ => {
+                if bytes == 4
+                    && let Some(value) = self.ipc.read(physical)
+                {
+                    return Some(value);
+                }
+                return self.ram.read(address, bytes);
+            }
         };
         match (bytes, physical & 3) {
             (4, 0) => Some(value),
@@ -101,6 +111,7 @@ impl BootMachine {
         match (bytes, address & 0x3fff_ffff) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
             (4, PI_MASK) => self.interrupt_mask = value,
+            (4, physical) if self.ipc.write(physical, value) => {}
             _ => return self.ram.write(address, bytes, value),
         }
         true
@@ -132,7 +143,26 @@ impl BootMachine {
     }
 
     pub fn external_interrupt_pending(&self) -> bool {
-        self.interrupt_sources & self.interrupt_mask != 0
+        self.active_interrupt_sources() & self.interrupt_mask != 0
+    }
+
+    fn active_interrupt_sources(&self) -> u32 {
+        self.interrupt_sources
+            | if self.ipc.interrupt_pending() {
+                PI_IPC
+            } else {
+                0
+            }
+    }
+
+    /// Transfer ownership of a pending shared-memory request to the IOS host.
+    pub fn take_ipc_request(&mut self) -> Option<u32> {
+        self.ipc.take_request()
+    }
+
+    /// Publish the request address after IOS has written its result into RAM.
+    pub fn queue_ipc_reply(&mut self, address: u32) {
+        self.ipc.queue_reply(address);
     }
 
     /// Monotonic Wii ticks for device timing, independent of guest writes.
@@ -223,6 +253,56 @@ mod tests {
         assert_eq!(machine.read(mask, 4), Some(0x1080));
         assert_eq!(machine.read(mask + 1, 2), None);
         assert_eq!(machine.read(0xcc00_3008, 4), None);
+    }
+
+    #[test]
+    fn ipc_mirrors_exchange_requests_and_gate_the_processor_interrupt() {
+        let mut machine = BootMachine::default();
+        let ipc = 0xcd00_0000;
+        let mirror = 0xcd80_0000;
+        let ipc_flag = 0x4000_0000;
+        let request = 0x0020_0120;
+        let next = 0x0020_01c0;
+
+        assert_eq!(machine.read(ipc + 0x34, 4), Some(ipc_flag));
+        assert_eq!(machine.read(ipc + 0x34, 2), None);
+        assert!(machine.write(PI_MASK, 4, PI_IPC));
+        assert!(machine.write(ipc + 0x34, 4, 0));
+        assert!(machine.write(ipc, 4, request));
+        assert!(machine.write(mirror + 4, 4, 0x31));
+        assert_eq!(machine.read(ipc + 4, 4), Some(0x31));
+        assert!(!machine.write(ipc + 4, 4, 1));
+        assert_eq!(machine.take_ipc_request(), Some(request));
+        assert_eq!(machine.take_ipc_request(), None);
+        assert_eq!(machine.read(ipc + 4, 4), Some(0x32));
+        assert_eq!(machine.read(mirror + 0x30, 4), Some(ipc_flag));
+        assert!(!machine.external_interrupt_pending());
+
+        assert!(machine.write(mirror + 0x34, 4, ipc_flag));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(ipc + 0x30, 4, ipc_flag));
+        assert!(machine.external_interrupt_pending());
+        machine.queue_ipc_reply(request);
+        machine.queue_ipc_reply(next);
+        assert_eq!(machine.read(ipc + 8, 4), Some(0));
+        assert!(machine.write(ipc + 4, 4, 0x32));
+        assert_eq!(machine.read(mirror + 8, 4), Some(0));
+        assert!(machine.write(mirror + 0x30, 4, ipc_flag));
+        assert_eq!(machine.read(mirror + 8, 4), Some(request));
+        assert_eq!(machine.read(ipc + 4, 4), Some(0x34));
+        assert!(machine.write(ipc + 4, 4, 0x34));
+        assert_eq!(machine.read(ipc + 8, 4), Some(request));
+        assert!(machine.write(mirror + 0x30, 4, ipc_flag));
+        assert_eq!(machine.read(ipc + 8, 4), Some(next));
+        assert!(machine.write(ipc, 4, next + 0x40));
+        assert!(machine.write(ipc + 4, 4, 0x31));
+        assert_eq!(machine.take_ipc_request(), None);
+        assert!(machine.write(ipc + 4, 4, 0x34));
+        assert_eq!(machine.take_ipc_request(), None);
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(mirror + 0x30, 4, ipc_flag));
+        assert!(!machine.external_interrupt_pending());
+        assert_eq!(machine.take_ipc_request(), Some(next + 0x40));
     }
 
     #[test]

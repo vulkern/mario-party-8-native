@@ -1,0 +1,87 @@
+mod generated;
+
+use std::error::Error;
+use std::ffi::OsString;
+
+use generated::{Bus, Exit, State};
+use mp8_disc::{loader::Dol, machine::BootMachine};
+
+struct System(BootMachine);
+
+impl Bus for System {
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        self.0.read(address, bytes)
+    }
+
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        self.0.write(address, bytes, value)
+    }
+
+    fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
+        self.0.read_wide(address, bytes)
+    }
+
+    fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
+        self.0.write_wide(address, bytes, value)
+    }
+
+    fn read_spr(&mut self, number: u16) -> Option<u32> {
+        self.0.read_spr(number)
+    }
+
+    fn write_spr(&mut self, number: u16, value: u32) -> bool {
+        self.0.write_spr(number, value)
+    }
+
+    fn zero_cache_block(&mut self, address: u32, locked: bool) -> bool {
+        self.0.zero_cache_block(address, locked)
+    }
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let [path, limit] = args.as_slice() else {
+        return Err("expected a DOL path and instruction budget".into());
+    };
+    let limit: u64 = limit
+        .to_str()
+        .ok_or("invalid instruction budget")?
+        .parse()?;
+    let data = std::fs::read(path)?;
+    let dol = Dol::parse(&data)?;
+    let mut bus = System(BootMachine::default());
+    dol.load(&mut bus.0.ram);
+    let mut state = State {
+        pc: dol.entry(),
+        ..State::default()
+    };
+
+    for count in 0..limit {
+        let start_pc = state.pc;
+        let exit = generated::run_with_bus(&mut state, &mut bus, 1);
+        let reason = match exit {
+            Exit::Budget => continue,
+            Exit::Outside(address) => format!("untranslated PC {address:#010x}"),
+            Exit::Unsupported { word, .. } => format!("unsupported opcode {word:#010x}"),
+            Exit::Memory { address, bytes, .. } => {
+                format!("unhandled memory access at {address:#010x} ({bytes} bytes)")
+            }
+            Exit::SpecialRegister { number, write, .. } => {
+                let action = if write { "write" } else { "read" };
+                format!("unhandled SPR {number} {action}")
+            }
+            Exit::InvalidQuantization { number, kind, .. } => {
+                format!("invalid quantization type {kind} in SPR {number}")
+            }
+        };
+        println!(
+            "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {reason}"
+        );
+        return Ok(());
+    }
+    println!(
+        "Completed {limit} step calls; budget reached at PC {:#010x}",
+        state.pc
+    );
+    Ok(())
+}

@@ -3,6 +3,7 @@
 
 mod boot_ffi;
 mod ffi;
+mod ipc;
 pub mod loader;
 pub mod machine;
 pub mod memory;
