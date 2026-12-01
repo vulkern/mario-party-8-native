@@ -1,5 +1,6 @@
 """Build a separate Windows runtime with the Rust disc, boot and settings modules."""
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ def run(args, **kwargs):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--without-video", action="store_true", help="Keep C video timing for fault isolation")
+    args = parser.parse_args()
     if sys.platform != "win32":
         sys.exit("The hybrid build currently targets Windows x64.")
     port = Path(__file__).resolve().parent
@@ -41,7 +45,7 @@ def main():
     run(["cargo", "build", "--locked", "--lib", "--release", "--target", triple,
          "--target-dir", str(target), "--manifest-path", str(port / "Cargo.toml")])
 
-    hybrid = scratch / "hybrid"
+    hybrid = scratch / ("hybrid-without-video" if args.without_video else "hybrid")
     hybrid_build = hybrid / "recomp" / "build"
     (hybrid_build / "obj").mkdir(parents=True, exist_ok=True)
     for folder in ("runtime", "translate"):
@@ -51,7 +55,10 @@ def main():
         shutil.copy2(header, hybrid / "recomp" / "runtime")
     if not (hybrid / ".git").exists():
         run(["git", "init", "--quiet"], cwd=hybrid)
-    patches = sorted(str(path) for path in port.glob("runtime-*.patch"))
+    patches = sorted(
+        str(path) for path in port.glob("runtime-*.patch")
+        if not (args.without_video and path.name == "runtime-video.patch")
+    )
     run(["git", "apply", "--whitespace=nowarn", *patches], cwd=hybrid)
     run([sys.executable, str(hybrid / "recomp" / "translate" / "build_file.py"),
          str(hybrid_build)], env=env)

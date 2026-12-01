@@ -6,13 +6,13 @@ partition and raw header, and locates native title libraries, tickets, title
 metadata, and shader recipes. The crate uses only the Rust standard library.
 
 The optional Windows hybrid uses Rust for the disc image reader, DOL parsing and
-loading, Wii firmware low-memory initialization, and INI settings parsing. The DOL
+loading, Wii firmware low-memory initialization, INI settings parsing, and Wii video timing (VI). The DOL
 loader keeps the existing title verification and hardware hooks. These modules
 contain no Mario Party 8-specific addresses or identifiers.
 
 The hybrid shares the existing Wii Recomp title ABI and compiled title library.
 The C host still handles the extracted folder reader, memory mapping, IOS and
-saves, GPU, DSP, input and scheduling. The regular Windows launcher and Release
+saves, GX rendering, DSP, input and CPU scheduling. The regular Windows launcher and Release
 ZIP use the standard host.
 
 ## Inspect an image
@@ -41,6 +41,26 @@ py -3 rust-port/build-hybrid.py
 In the desktop launcher, **Diagnostics → Play Rust hybrid** starts the built runtime and captures its log. The hybrid identifies itself in the window title and its disc startup message. Its default
 saves, controller settings, and caches live beside the hybrid executable.
 
+## Compare startup and frame pacing
+
+```powershell
+py -3 rust-port/compare-hosts.py --seconds 60 --present immediate
+```
+
+This runs the standard and hybrid hosts sequentially, with separate fresh caches
+and save directories. It records the first rendered frame, presentation
+intervals, the worst logged frame and premature exits. The logs and JSON report
+are under `build/rust-port/benchmarks`. `--image` selects a different Wii Recomp
+image to run through the same harness. The first frame can be part of startup.
+
+For isolating regressions, build the same hybrid with C video timing and pass its
+executable to the harness:
+
+```powershell
+py -3 rust-port/build-hybrid.py --without-video
+py -3 rust-port/compare-hosts.py --rust-host build/rust-port/hybrid-without-video/recomp/build/wii-recomp.exe
+```
+
 ## Verification and remaining work
 
 - Synthetic tests cover reading across files and zero-filled gaps, the Wii raw
@@ -66,6 +86,11 @@ saves, controller settings, and caches live beside the hybrid executable.
   MEM2 checksums, hardware writes, verified DOL extent, and entry address.
   The INI paths returned identical callback and error output for 12 parser
   cases and two comma-separated list cases.
+- The VI port matches the pinned C runtime across 16,384 sampled beam positions,
+  interrupt sequences and deadlines, including PAL, NTSC, register changes and
+  pauses. See `tests/video-parity.c` for the fixture and `tests/video.rs` for
+  the automated Cargo regressions. The host still owns guest registers and
+  delivers the retrace and interrupt callbacks.
 - Replacing the rest of the host requires ports and cross-checks for CPU state,
   IOS and saves, GX Vulkan rendering, DSP audio, controller input, interrupts
   and timing. Disc extraction and PowerPC translation still use the existing

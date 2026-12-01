@@ -5,6 +5,7 @@ mod boot_ffi;
 mod ffi;
 pub mod loader;
 pub mod settings;
+pub mod video;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
