@@ -1,0 +1,214 @@
+const FP64_SIGN: u64 = 1 << 63;
+const FP64_INFINITY: u64 = 0x7ff0_0000_0000_0000;
+const FP64_QUIET: u64 = 1 << 51;
+const FP64_FRACTION: u64 = (1 << 52) - 1;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum ProductMode {
+    Double,
+    Single,
+    Paired,
+    PairedScalar(usize),
+}
+
+#[allow(dead_code)]
+impl State {
+    fn multiply_floats(&mut self, dest: usize, left: usize, right: usize, format: ProductMode) {
+        let [left0, left1] = self.fpr[left];
+        let [right0, right1] = self.fpr[right];
+        let single = !matches!(format, ProductMode::Double);
+        let paired = matches!(format, ProductMode::Paired | ProductMode::PairedScalar(_));
+        let (right0, right1) = if let ProductMode::PairedScalar(lane) = format {
+            let value = self.fpr[right][lane];
+            (value, value)
+        } else {
+            (right0, right1)
+        };
+        let (first, mut flags) = self.float_product(left0, right0, single);
+        let second = if paired {
+            let (value, other_flags) = self.float_product(left1, right1, true);
+            flags |= other_flags;
+            value
+        } else {
+            first
+        };
+
+        if flags != 0 {
+            self.set_fpscr_flags(flags);
+        }
+        if !paired || first & !FP64_SIGN > FP64_INFINITY || second & !FP64_SIGN > FP64_INFINITY {
+            self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+        }
+        if !paired && flags != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+            return;
+        }
+        if single {
+            self.fpr[dest] = [first, second];
+        } else {
+            self.fpr[dest][0] = first;
+        }
+        let class = product_class(first, single);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
+    fn float_product(&self, left: u64, right: u64, single: bool) -> (u64, u32) {
+        let left_abs = left & !FP64_SIGN;
+        let right_abs = right & !FP64_SIGN;
+        let sign = (left ^ right) & FP64_SIGN;
+        if left_abs > FP64_INFINITY || right_abs > FP64_INFINITY {
+            let flags = if is_signaling_nan(left) || is_signaling_nan(right) {
+                Self::FP_SIGNALING_NAN
+            } else {
+                0
+            };
+            let payload = if left_abs > FP64_INFINITY {
+                left
+            } else {
+                right
+            } | FP64_QUIET;
+            let result = if single {
+                widen_single(narrow_single(payload, false))
+            } else {
+                payload
+            };
+            return (result, flags);
+        }
+
+        let right = if single && right_abs < FP64_INFINITY {
+            reduce_multiplier(right)
+        } else {
+            right
+        };
+        let right_abs = right & !FP64_SIGN;
+        if left_abs == FP64_INFINITY || right_abs == FP64_INFINITY {
+            if left_abs == 0 || right_abs == 0 {
+                return (FP64_INFINITY | FP64_QUIET, 1 << 20); // VXIMZ
+            }
+            return (sign | FP64_INFINITY, 0);
+        }
+        if left_abs == 0 || right_abs == 0 {
+            return (sign, 0);
+        }
+
+        let flush = self.fpscr & 4 != 0;
+        let mode = self.fpscr & 3;
+        if !single && mode == 0 {
+            let result = (f64::from_bits(left) * f64::from_bits(right)).to_bits();
+            if flush && result & FP64_INFINITY == 0 {
+                return (sign, 0);
+            }
+            return (result, 0);
+        }
+
+        let (a, a_exponent) = product_parts(left_abs);
+        let (b, b_exponent) = product_parts(right_abs);
+        let product = u128::from(a) * u128::from(b);
+        let exponent = a_exponent + b_exponent;
+        let result = round_product(product, exponent, sign != 0, single, mode, flush);
+        (result, 0)
+    }
+}
+
+// Gekko's single multiply uses a 25-bit right significand before multiplying.
+fn reduce_multiplier(bits: u64) -> u64 {
+    let fraction = bits & FP64_FRACTION;
+    let shift = if bits & FP64_INFINITY == 0 && fraction != 0 {
+        fraction.leading_zeros() - 11
+    } else {
+        0
+    };
+    let round = (1_u64 << 27) >> shift;
+    if round == 0 {
+        return bits;
+    }
+    (bits & !(round - 1)) + (bits & round)
+}
+
+fn product_parts(bits: u64) -> (u64, i32) {
+    let exponent = (bits >> 52) as i32;
+    let fraction = bits & FP64_FRACTION;
+    if exponent == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | 1 << 52, exponent - 1075)
+    }
+}
+
+// An exact significand product avoids a second rounding through host f64
+// when rounding to guest f32, and can apply all four guest rounding modes.
+fn round_product(
+    product: u128,
+    exponent: i32,
+    negative: bool,
+    single: bool,
+    mode: u32,
+    flush: bool,
+) -> u64 {
+    let (fraction_bits, bias) = if single { (23, 127) } else { (52, 1023) };
+    let minimum = 1 - bias;
+    let sign = u64::from(negative) << if single { 31 } else { 63 };
+    let mut power = exponent + 127 - product.leading_zeros() as i32;
+    let directed_up = mode == 2 && !negative || mode == 3 && negative;
+    let normalize = 1_u128 << fraction_bits;
+
+    let magnitude = if flush && single && power < minimum {
+        0
+    } else {
+        let discard = power.max(minimum) - exponent - fraction_bits;
+        let mut mantissa = if discard <= 0 {
+            product << -discard
+        } else {
+            let lower = product.checked_shr(discard as u32).unwrap_or(0);
+            let lost = product - lower.checked_shl(discard as u32).unwrap_or(0);
+            let half = 1_u128.checked_shl((discard - 1) as u32);
+            let up = if mode == 0 {
+                half.is_some_and(|half| lost > half || lost == half && lower & 1 != 0)
+            } else {
+                directed_up && lost != 0
+            };
+            lower + u128::from(up)
+        };
+        if mantissa >= normalize * 2 {
+            mantissa >>= 1;
+            power += 1;
+        }
+        if power > bias {
+            let infinity = ((bias * 2 + 1) as u64) << fraction_bits;
+            infinity - u64::from(mode != 0 && !directed_up)
+        } else if power < minimum && mantissa < normalize {
+            if flush { 0 } else { mantissa as u64 }
+        } else {
+            (((power.max(minimum) + bias) as u64) << fraction_bits) | (mantissa - normalize) as u64
+        }
+    };
+    if single {
+        widen_single((sign | magnitude) as u32)
+    } else {
+        sign | magnitude
+    }
+}
+
+fn product_class(bits: u64, single: bool) -> u32 {
+    let negative = bits & FP64_SIGN != 0;
+    let magnitude = bits & !FP64_SIGN;
+    let direction = if negative { 8 } else { 4 };
+    let smallest_normal = if single {
+        0x3810_0000_0000_0000
+    } else {
+        1 << 52
+    };
+    match magnitude {
+        0 => {
+            if negative {
+                0x12
+            } else {
+                2
+            }
+        }
+        FP64_INFINITY => direction | 1,
+        x if x > FP64_INFINITY => 0x11,
+        x if x < smallest_normal => direction | 0x10,
+        _ => direction,
+    }
+}

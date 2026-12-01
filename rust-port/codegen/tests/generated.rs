@@ -227,6 +227,24 @@ fn generated_rust_executes_a_synthetic_region() {
     .unwrap();
 
     let linked = fixture.0.join("linked.rs");
+    let multiply = |opcode: u32, operation: u32| {
+        opcode << 26 | 3 << 21 | 1 << 16 | 2 << 6 | operation << 1 | 1
+    };
+    fs::write(
+        fixture.0.join("products.rs"),
+        translate(
+            &encode(&[
+                multiply(63, 25), // fmul. f3,f1,f2
+                multiply(59, 25), // fmuls. f3,f1,f2
+                multiply(4, 25),  // ps_mul. f3,f1,f2
+                multiply(4, 12),  // ps_muls0. f3,f1,f2
+                multiply(4, 13),  // ps_muls1. f3,f1,f2
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let compare = |opcode: u32, field: u32, operation: u32| {
         opcode << 26 | field << 23 | 1 << 16 | (operation << 1)
     };
@@ -392,6 +410,7 @@ impl linked::Bus for WiiCodeMap {
 mod devices;
 mod floats;
 mod comparisons;
+mod products;
 use generated::{Exit, State, run};
 
 #[derive(Default)]
@@ -644,6 +663,7 @@ fn main() {
     float_checks();
     float_compare_checks();
     float_conversion_checks();
+    float_product_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -894,6 +914,59 @@ fn float_conversion_checks() {
     assert_eq!(state.fpscr, 0xe100_0180);
     assert_eq!(state.cr, 0x2e45_6789);
 }
+
+fn float_product_checks() {
+    const START: u32 = 0x80004000;
+    let bits = f64::to_bits;
+    let mut state = products::State::default();
+    for (offset, expected) in [(0, [6.0, 9.0]), (4, [6.0, 6.0]), (8, [6.0, -20.0]), (12, [6.0, -12.0]), (16, [10.0, -20.0])] {
+        state.pc = START + offset;
+        state.fpr[1] = [bits(2.0), bits(-4.0)];
+        state.fpr[2] = [bits(3.0), bits(5.0)];
+        state.fpr[3][1] = bits(9.0);
+        let exit = products::run(&mut state, &mut [], 0, 1);
+        assert_eq!(exit, if offset == 16 { products::Exit::Outside(START + 20) } else { products::Exit::Budget });
+        assert_eq!(state.fpr[3], expected.map(bits));
+        assert_eq!(state.fpscr & 0x1f000, 0x4000);
+    }
+
+    // The 25-bit multiplier can create a tie at the binary32 rounding boundary.
+    for (mode, expected) in [(0, 1.0), (2, f64::from(f32::from_bits(0x3f800001)))] {
+        state.pc = START + 4;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(1.0);
+        state.fpr[2][0] = bits(1.0 + 5.0 / 67108864.0);
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+    }
+
+    state.pc = START;
+    state.fpscr = 2;
+    state.fpr[1][0] = bits(1.0) + 1;
+    state.fpr[2][0] = bits(1.0) + 1;
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert_eq!(state.fpr[3][0], bits(1.0) + 3);
+
+    for (mode, expected, class) in [(0, -0.0, 0x12), (3, -f64::from(f32::from_bits(1)), 0x18), (7, -0.0, 0x12)] {
+        state.pc = START + 4;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(-2.0f64.powi(-149));
+        state.fpr[2][0] = bits(0.5);
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+        assert_eq!(state.fpscr >> 12 & 31, class);
+    }
+
+    state.pc = START;
+    state.fpscr = 0x80;
+    state.fpr[1][0] = bits(f64::INFINITY);
+    state.fpr[2][0] = bits(0.0);
+    state.fpr[3][0] = bits(99.0);
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert_eq!(state.fpr[3][0], bits(99.0));
+    assert_eq!(state.fpscr, 0xe0100080);
+    assert_eq!(state.cr >> 24 & 15, 14);
+}
 "#,
     )
     .unwrap();
@@ -932,6 +1005,7 @@ impl Drop for Fixture {
             "devices.rs",
             "floats.rs",
             "comparisons.rs",
+            "products.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }
