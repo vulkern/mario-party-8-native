@@ -188,6 +188,132 @@
           }
         }
       ]
+    },
+    {
+      "id": "presentation",
+      "group": "Display",
+      "label": "Presentation",
+      "defaults": {
+        "presentMode": "\"configured\""
+      },
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "presentMode": "\"configured\""
+          }
+        },
+        {
+          "label": "VSync",
+          "set": {
+            "presentMode": "\"fifo\""
+          }
+        },
+        {
+          "label": "Mailbox",
+          "set": {
+            "presentMode": "\"mailbox\""
+          }
+        },
+        {
+          "label": "Immediate",
+          "set": {
+            "presentMode": "\"immediate\""
+          }
+        }
+      ]
+    },
+    {
+      "id": "attachment",
+      "group": "Controls",
+      "label": "Player 1 attachment",
+      "defaults": {
+        "controllerAttachment": "\"configured\""
+      },
+      "choices": [
+        {
+          "label": "Controller settings",
+          "set": {
+            "controllerAttachment": "\"configured\""
+          }
+        },
+        {
+          "label": "Wii Remote",
+          "set": {
+            "controllerAttachment": "\"none\""
+          }
+        },
+        {
+          "label": "Nunchuk",
+          "set": {
+            "controllerAttachment": "\"nunchuk\""
+          }
+        },
+        {
+          "label": "Classic Controller",
+          "set": {
+            "controllerAttachment": "\"classic\""
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "group": "Audio",
+      "label": "Playback volume",
+      "defaults": {
+        "audioVolume": "100"
+      },
+      "slider": {
+        "key": "audioVolume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    },
+    {
+      "id": "mute",
+      "group": "Audio",
+      "label": "Mute",
+      "defaults": {
+        "muteAudio": "false"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "muteAudio": "false"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "muteAudio": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fps-overlay",
+      "group": "Display",
+      "label": "Show FPS in-game",
+      "defaults": {
+        "showFps": "false"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "showFps": "false"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "showFps": "true"
+          }
+        }
+      ]
     }
   ],
   "looks": {

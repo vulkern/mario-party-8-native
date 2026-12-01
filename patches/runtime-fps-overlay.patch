@@ -1,0 +1,103 @@
+diff --git a/recomp/runtime/gx_vulkan.c b/recomp/runtime/gx_vulkan.c
+index 418907f..f8493f1 100644
+--- a/recomp/runtime/gx_vulkan.c
++++ b/recomp/runtime/gx_vulkan.c
+@@ -1630,6 +1630,49 @@ static void copy_depth_requested(GxTexture *to, const GxRectangle *from, int wid
+   }
+ }
+
++static int fps_overlay = -1;
++static unsigned fps_frames, fps_last;
++static uint64_t fps_began;
++
++static void draw_fps_overlay(VkCommandBuffer commands, VkImage image) {
++  if (fps_overlay < 0) {
++    fps_overlay = getenv("WII_RECOMP_FPS_OVERLAY") != 0;
++    if (fps_overlay) fprintf(stderr, "vulkan: FPS overlay enabled\n");
++  }
++  enum { PAD = 5, PIXEL = 3, WIDTH = 92, HEIGHT = 25, MARGIN = 12, TEXTURE_BYTES = WIDTH * HEIGHT * 4 };
++  if (!fps_overlay || vk.swap_extent.width < WIDTH + MARGIN || vk.swap_extent.height < HEIGHT + MARGIN) return;
++  if (vk.swap_format != VK_FORMAT_B8G8R8A8_UNORM && vk.swap_format != VK_FORMAT_R8G8B8A8_UNORM) return;
++  static const uint16_t glyphs[] = {
++    0x7b6f, 0x2492, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249,
++    0x7bef, 0x7bcf, 0x79e4, 0x7be4, 0x79cf,
++  };
++  static const char characters[] = "0123456789FPS";
++  char label[8];
++  snprintf(label, sizeof label, "%u FPS", fps_last > 999 ? 999 : fps_last);
++  Ring *staging = &vk.frame->staging;
++  VkDeviceSize at = vk_ring_take(staging, TEXTURE_BYTES, 4);
++  if (at == (VkDeviceSize)-1) return;
++  uint32_t *pixels = (uint32_t *)(staging->mapped + at);
++  for (unsigned i = 0; i < WIDTH * HEIGHT; i++) pixels[i] = 0xff141414;
++  for (unsigned i = 0; label[i]; i++) {
++    const char *character = strchr(characters, label[i]);
++    if (!character) continue;
++    uint16_t mask = glyphs[character - characters];
++    for (unsigned cell = 0; cell < 15; cell++) {
++      if (!(mask & (1u << (14 - cell)))) continue;
++      unsigned x = PAD + (i * 4 + cell % 3) * PIXEL, y = PAD + (cell / 3) * PIXEL;
++      for (unsigned row = 0; row < PIXEL; row++) {
++        for (unsigned col = 0; col < PIXEL; col++) pixels[(y + row) * WIDTH + x + col] = 0xfff2f2f2;
++      }
++    }
++  }
++  barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++  VkBufferImageCopy copy = {.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                            .imageOffset = {MARGIN, MARGIN, 0}, .imageExtent = {WIDTH, HEIGHT, 1}};
++  vkCmdCopyBufferToImage(commands, staging->buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++}
++
+ static void blit_to_window(VkCommandBuffer commands, uint32_t image_index, const GxRectangle *from) {
+   VkImage image = vk.swap_images[image_index];
+   barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+@@ -1638,6 +1681,7 @@ static void blit_to_window(VkCommandBuffer commands, uint32_t image_index, const
+   VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+   blit_areas(from, (int)vk.swap_extent.width, (int)vk.swap_extent.height, blit.srcOffsets, blit.dstOffsets);
+   vkCmdBlitImage(commands, vk.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
++  draw_fps_overlay(commands, image);
+   efb_color_to_target(commands);
+   barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+@@ -1696,6 +1740,16 @@ static void show_now(uint64_t when) {
+   TIMELINE_BEGIN("to the display");
+   VkResult presented = vkQueuePresentKHR(vk.queue, &info);
+   TIMELINE_END("to the display");
++  if (fps_overlay > 0 && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
++    uint64_t now = host_nanoseconds();
++    if (!fps_began) fps_began = now;
++    if (now - fps_began >= 1000000000ull) {
++      fps_last = (unsigned)(fps_frames * 1e9 / (now - fps_began) + 0.5);
++      fps_frames = 0;
++      fps_began = now;
++    }
++    fps_frames++;
++  }
+   shown_outdated |= presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
+   last_shown = when ? when : host_nanoseconds();
+   stage_shown();
+diff --git a/recomp/runtime/gx_vulkan.h b/recomp/runtime/gx_vulkan.h
+index 3e1df79..5e5516f 100644
+--- a/recomp/runtime/gx_vulkan.h
++++ b/recomp/runtime/gx_vulkan.h
+@@ -71,6 +71,7 @@ typedef struct {
+
+   VkSwapchainKHR swapchain;
+   VkExtent2D swap_extent;
++  VkFormat swap_format;
+   int swap_window_width, swap_window_height;  // GLFW's count, which on a Retina screen isn't the extent's.
+   VkImage *swap_images;
+   VkSemaphore *swap_done;  // One per image: an image's present can outlast our frame.
+diff --git a/recomp/runtime/gx_vulkan_device.c b/recomp/runtime/gx_vulkan_device.c
+index 632bec9..dceb21d 100644
+--- a/recomp/runtime/gx_vulkan_device.c
++++ b/recomp/runtime/gx_vulkan_device.c
+@@ -438,6 +438,7 @@ void vk_create_swapchain(void) {
+   for (uint32_t i = 0; i < vk.swap_count; i++) vkDestroySemaphore(vk.device, vk.swap_done[i], 0);
+   if (old) vkDestroySwapchainKHR(vk.device, old, 0);
+   vk.swap_extent = extent;
++  vk.swap_format = format.format;
+   vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &vk.swap_count, 0);
+   vk.swap_images = realloc(vk.swap_images, vk.swap_count * sizeof *vk.swap_images);
+   vk.swap_done = realloc(vk.swap_done, vk.swap_count * sizeof *vk.swap_done);

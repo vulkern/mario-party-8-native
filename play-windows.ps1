@@ -29,6 +29,19 @@ if (-not $env:WII_RECOMP_FPS_LOG -and $settings.logFrameRate -eq $true) { $env:W
 if (-not $env:WII_RECOMP_POINTER -and $settings.primaryPointer -in @('mouse', 'gyro', 'stick')) {
   $env:WII_RECOMP_POINTER = [string]$settings.primaryPointer
 }
+if (-not $env:WII_RECOMP_PRESENT -and $settings.presentMode -in @('fifo', 'mailbox', 'immediate')) {
+  $env:WII_RECOMP_PRESENT = [string]$settings.presentMode
+}
+if (-not $env:WII_RECOMP_ATTACHMENT -and $settings.controllerAttachment -in @('none', 'nunchuk', 'classic')) {
+  $env:WII_RECOMP_ATTACHMENT = [string]$settings.controllerAttachment
+}
+if ($settings.muteAudio -eq $true) { $env:WII_RECOMP_MUTE = '1' }
+if (-not $env:WII_RECOMP_VOLUME -and "$($settings.audioVolume)" -match '^(100|[1-9]?[0-9])$') {
+  $env:WII_RECOMP_VOLUME = [string]$settings.audioVolume
+}
+if ($settings.logFrameTimes -eq $true) { $env:WII_RECOMP_FRAME_LOG = '1' }
+if ($settings.showFps -eq $true) { $env:WII_RECOMP_FPS_OVERLAY = '1' }
+if ($settings.nativeOnly -eq $true) { $env:WII_RECOMP_NATIVE_ONLY = '1' }
 
 Push-Location -LiteralPath $play
 try {

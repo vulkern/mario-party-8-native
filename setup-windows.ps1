@@ -2,6 +2,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Disc,
   [string]$DataRoot,
+  [switch]$ReportProgress,
   [ValidateRange(1, 256)][int]$Jobs = [Environment]::ProcessorCount
 )
 $ErrorActionPreference = "Stop"
@@ -33,7 +34,7 @@ if (-not (Test-Path -LiteralPath $bash)) {
 }
 $env:MSYS2_ROOT = $msys
 $env:MSYSTEM = 'CLANG64'
-if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.05 Checking build tools' }
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.05 Checking build tools' }
 Write-Host 'Installing build dependencies in MSYS2...'
 & $bash -lc 'pacman -S --needed --noconfirm mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-glfw mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader mingw-w64-clang-x86_64-shaderc'
 if ($LASTEXITCODE) { throw 'MSYS2 could not install the dependencies. Run pacman -Syu in MSYS2, then retry setup.' }
@@ -48,24 +49,28 @@ if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
   git -C $runtime checkout --quiet $game.runtime.commit
   if ($LASTEXITCODE) { throw 'Could not check out the pinned runtime.' }
 }
-$patches = [ordered]@{
-  'runtime-build-paths.patch' = 'recomp/translate/build_file.py'
-  'runtime-large-disc.patch' = 'recomp/runtime/win/win_compat.h'
-  'runtime-pointer.patch' = 'recomp/runtime/controllers.c'
-}
-foreach ($entry in $patches.GetEnumerator()) {
-  $patch = Join-Path $PSScriptRoot "patches\$($entry.Key)"
-  git -C $runtime diff --quiet HEAD -- $entry.Value
-  if ($LASTEXITCODE -eq 0) {
+$patches = 'runtime-build-paths.patch', 'runtime-large-disc.patch', 'runtime-pointer.patch',
+           'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-fps-overlay.patch'
+foreach ($name in $patches) {
+  $patch = Join-Path $PSScriptRoot "patches\$name"
+  $preference = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = 'SilentlyContinue'
+    git -C $runtime apply --check $patch 2>$null
+    $needsPatch = $LASTEXITCODE -eq 0
+  } finally {
+    $ErrorActionPreference = $preference
+  }
+  if ($needsPatch) {
     git -C $runtime apply $patch
-    if ($LASTEXITCODE) { throw "Could not apply $($entry.Key)." }
+    if ($LASTEXITCODE) { throw "Could not apply $name." }
   } else {
     git -C $runtime apply --reverse --check $patch
-    if ($LASTEXITCODE) { throw "Unexpected changes in $($entry.Value)." }
+    if ($LASTEXITCODE) { throw "$name doesn't match the runtime checkout." }
   }
 }
 
-if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.15 Checking the disc image' }
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.15 Checking the disc image' }
 if (-not $discItem.PSIsContainer) {
   Write-Host 'Checking the disc image...'
   $hash = (Get-FileHash -LiteralPath $Disc -Algorithm SHA256).Hash
@@ -95,7 +100,7 @@ if (-not (Test-Path -LiteralPath "$titleData\profile.txt")) {
 }
 $arguments = @("$runtime\recomp\tools\add_game.py", $Disc, '--jobs', $Jobs)
 if ($game.fifo_breakpoints) { $arguments += '--fifo-breakpoints' }
-if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.35 Translating and compiling the game' }
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.35 Starting the native build' }
 & $python @arguments
 if ($LASTEXITCODE) { throw 'Building the game failed. See the compiler output above.' }
 
@@ -119,6 +124,7 @@ while ($queue.Count) {
   }
 }
 
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.92 Installing the game' }
 New-Item -ItemType Directory -Force "$play\games" | Out-Null
 $image = "$play\games\$id.wrd"
 $source = Get-Item -LiteralPath "$runtime\games\$id.wrd"
@@ -126,5 +132,5 @@ Copy-Item -LiteralPath $source.FullName -Destination "$image.partial" -Force
 Move-Item -LiteralPath "$image.partial" -Destination $image -Force
 Copy-Item -LiteralPath $exe -Destination $play -Force
 foreach ($library in $libraries.Values) { Copy-Item -LiteralPath $library -Destination $play -Force }
-if ($env:RECOMPLAUNCHER) { Write-Host 'progress 1 Build complete' }
+if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 1 Build complete' }
 Write-Host "Build ready. Start with Play.bat from the project folder."

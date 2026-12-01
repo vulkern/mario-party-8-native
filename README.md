@@ -14,7 +14,7 @@ storage, controllers) is provided by the [wii-recomp runtime](https://github.com
 ## Windows quick start
 
 1. Extract the Windows beta ZIP from Releases. The package contains the launcher, build scripts, and patches.
-2. Open `Launcher.bat`. Select **Build from disc** and choose your PAL Rev 1 image (`RM8P01`).
+2. Open `Launcher.bat`. In **Game files**, select your PAL Rev 1 image (`RM8P01`) and choose **Build game**.
 3. Choose a render scale, display mode, and player 1 pointer, then select **Play**.
 
 ![Mario Party 8 Native launcher](docs/launcher.png)
@@ -27,6 +27,14 @@ recompiled disc images over 2 GiB open correctly.
 Mouse movement controls the Wii pointer. Left click or Enter is A. Right click or
 Backspace is B. Select **Mouse** as the player 1 pointer to keep a gamepad's gyro from
 moving it. **Controller mappings** opens `play/controllers.ini` after the first run.
+
+- **Controls** includes keyboard-and-mouse and right-stick gamepad presets for a virtual
+  Wii Remote. Press **Q** to shake it, hold **I/J/K/L** to tilt, or press **F2** to cycle
+  attachments. On an upright gamepad mapping, the right shoulder button shakes it.
+- **Display** includes render scale, fullscreen, Vulkan presentation mode, and an
+  in-game FPS counter. Mailbox and Immediate depend on driver support.
+- **Audio** controls the Windows playback volume. **Save data** opens or backs up local
+  saves. **Diagnostics** offers FPS logging, frame times, and native-only mode.
 
 ## Status
 
@@ -155,3 +163,8 @@ this project is not affiliated with or endorsed by Nintendo.
 The launcher banner uses the public-domain photograph
 [Santa Monica Pier Ferris Wheel at Night](https://commons.wikimedia.org/wiki/File:SantaMonicaPierFerrisWheel.jpg)
 by Matt A. / Evasion Photography.
+
+The native Windows launcher reuses the CC0 widgets and layout utilities from
+[Recharged](https://github.com/previouslevelgames/recharged) by Previous Level Games.
+It uses Dear ImGui, SDL3, and nlohmann/json. Attribution and build instructions are in
+[launcher-native](launcher-native/README.md).

@@ -1,0 +1,543 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+
+#include <SDL3/SDL.h>
+#include <imgui.h>
+#include <backends/imgui_impl_sdl3.h>
+#include <backends/imgui_impl_sdlrenderer3.h>
+#include <nlohmann/json.hpp>
+#include "launcher/ui_kit.h"
+#include "launcher/ui_metrics.h"
+
+#include <algorithm>
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace ui = mscharged::launcher;
+using json = nlohmann::json;
+using ui::Icon;
+using ui::Dp;
+
+namespace {
+constexpr std::array scaleValues{"1", "3/2", "2", "5/2", "3", "4"};
+constexpr std::array scaleLabels{"1x (Wii)", "1.5x", "2x", "2.5x", "3x", "4x"};
+constexpr std::array pointerValues{"configured", "mouse", "gyro", "stick"};
+constexpr std::array pointerLabels{"Controller settings", "Mouse", "Controller gyro", "Right stick"};
+constexpr std::array attachments{"configured", "none", "nunchuk", "classic"};
+constexpr std::array attachmentLabels{"Controller settings", "Wii Remote", "Nunchuk", "Classic Controller"};
+constexpr std::array presentModes{"configured", "fifo", "mailbox", "immediate"};
+constexpr std::array presentLabels{"Automatic", "VSync", "Mailbox", "Immediate"};
+constexpr std::array buildSteps{
+    "Check the build tools", "Verify and extract the Wii disc", "Build the Windows runtime",
+    "Translate PowerPC code", "Compile the native game", "Pack the translated game and data",
+    "Install the local files",
+};
+
+struct Child {
+    HANDLE process{};
+    bool building{};
+    ~Child() { if (process) CloseHandle(process); }
+};
+
+std::wstring quoted(const fs::path& path) { return L"\"" + path.native() + L"\""; }
+
+std::string utf8(const fs::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
+fs::path utf8Path(std::string_view text) { return fs::path(std::u8string(text.begin(), text.end())); }
+
+template <std::size_t N>
+void choice(const char* id, const char* key, json& settings, const std::array<const char*, N>& values,
+            const std::array<const char*, N>& labels, int fallback = 0) {
+    const auto found = std::find(values.begin(), values.end(), settings.value(key, values[fallback]));
+    const int current = found == values.end() ? fallback : static_cast<int>(found - values.begin());
+    ImGui::SetNextItemWidth(Dp(245));
+    if (ImGui::BeginCombo(id, labels[current])) {
+        for (int i = 0; i < static_cast<int>(N); ++i) {
+            if (ImGui::Selectable(labels[i], i == current)) settings[key] = values[i];
+            if (i == current) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+}
+
+void toggle(const char* key, json& settings) {
+    bool value = settings.value(key, false);
+    if (ui::Toggle(key, &value)) settings[key] = value;
+}
+
+fs::path pickDisc(HWND owner) {
+    wchar_t file[32768]{};
+    OPENFILENAMEW picker{};
+    picker.lStructSize = sizeof picker;
+    picker.hwndOwner = owner;
+    picker.lpstrFile = file;
+    picker.nMaxFile = static_cast<DWORD>(std::size(file));
+    picker.lpstrFilter = L"Wii disc images\0*.rvz;*.iso;*.wbfs;*.wia;*.gcz;*.ciso\0\0";
+    picker.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    picker.lpstrTitle = L"Select Mario Party 8 PAL Rev 1";
+    return GetOpenFileNameW(&picker) ? fs::path(file) : fs::path{};
+}
+
+bool start(const fs::path& root, std::wstring args, DWORD flags, Child& child, const fs::path& log = {}) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION info{};
+    HANDLE output = INVALID_HANDLE_VALUE;
+    HANDLE input = INVALID_HANDLE_VALUE;
+    if (!log.empty()) {
+        SECURITY_ATTRIBUTES inheritable{sizeof inheritable, nullptr, TRUE};
+        output = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ, &inheritable, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE || input == INVALID_HANDLE_VALUE) {
+            if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+            if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+            return false;
+        }
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = input;
+        startup.hStdOutput = startup.hStdError = output;
+    }
+    std::wstring command = L"powershell.exe -NoProfile -ExecutionPolicy Bypass " + args;
+    const bool launched = CreateProcessW(nullptr, command.data(), nullptr, nullptr, !log.empty(), flags, nullptr,
+                                          root.c_str(), &startup, &info);
+    if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+    if (!launched) return false;
+    CloseHandle(info.hThread);
+    child.process = info.hProcess;
+    return true;
+}
+
+void open(const fs::path& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
+bool shortcut(const char* id, Icon icon, const char* title, const char* detail, float width) {
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float height = Dp(102);
+    const bool pressed = ImGui::InvisibleButton(id, {width, height});
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 end{start.x + width, start.y + height};
+    draw->AddRectFilled(start, end, ui::Col(ImGui::IsItemHovered() ? ui::color::card_hover : ui::color::card), Dp(14));
+    draw->AddRect(start, end, ui::Col(ui::color::border), Dp(14));
+    ui::DrawIcon(draw, icon, {start.x + Dp(24), start.y + Dp(27)}, Dp(17), ui::Col(ui::color::accent));
+    ui::DrawLabel(draw, ui::CurrentFonts().caption, {start.x + Dp(45), start.y + Dp(20)}, ui::Col(ui::color::muted), title);
+    ui::DrawLabel(draw, ui::CurrentFonts().label, {start.x + Dp(16), start.y + Dp(54)}, ui::Col(ui::color::text), detail);
+    ui::DrawChevron(draw, {end.x - Dp(19), start.y + Dp(27)}, Dp(9), ui::Col(ui::color::muted));
+    return pressed;
+}
+
+void hero(SDL_Texture* photo, ImFont* headline, bool ready) {
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = Dp(337);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    auto* draw = ImGui::GetWindowDrawList();
+    const ImVec2 end{p.x + width, p.y + height};
+    draw->AddRectFilled(p, end, ui::Col(ui::color::window), Dp(16));
+    if (photo) {
+        const ImVec2 imageStart{p.x + width * 0.28f, p.y};
+        draw->AddImageRounded(reinterpret_cast<ImTextureID>(photo), imageStart, end,
+                              {0.16f, 0.0f}, {0.93f, 0.63f}, IM_COL32_WHITE, Dp(16));
+        draw->AddRectFilledMultiColor(imageStart, {p.x + width * 0.76f, end.y},
+            ui::Col(ui::color::window), IM_COL32(10, 14, 23, 0), IM_COL32(10, 14, 23, 0), ui::Col(ui::color::window));
+    }
+    const auto& fonts = ui::CurrentFonts();
+    ui::DrawLabel(draw, fonts.caption, {p.x + Dp(23), p.y + Dp(56)}, ui::Col(ui::color::accent), "WII  /  WINDOWS");
+    draw->AddText(headline, Dp(51), {p.x + Dp(19), p.y + Dp(91)}, ui::Col(ui::color::text), "Mario Party 8");
+    ui::DrawLabel(draw, fonts.body, {p.x + Dp(23), p.y + Dp(160)}, ui::Col(ui::color::muted),
+                  ready ? "PAL Rev 1 disc ready" : "Build from your own PAL Rev 1 disc");
+    ImGui::Dummy({width, height});
+}
+
+struct Launcher {
+    fs::path root;
+    fs::path disc;
+    json settings = json::object();
+    json stored = json::object();
+    Child child;
+    std::string status = "Settings loaded.";
+    int page{};
+    int step = -1;
+    float stepProgress{};
+    std::streamoff buildLogOffset{};
+    uint64_t nextLogRead{};
+    bool buildFailed{};
+
+    explicit Launcher(fs::path path) : root(std::move(path)) {
+        if (std::ifstream in(root / "settings.json", std::ios::binary); in) {
+            try {
+                in >> settings;
+                if (!settings.is_object()) throw std::runtime_error("settings must be an object");
+                disc = utf8Path(settings.value("discImage", ""));
+            } catch (const std::exception&) {
+                settings = json::object();
+                status = "Settings unreadable. Defaults loaded.";
+            }
+        }
+        stored = settings;
+    }
+
+    bool ready() const {
+        return fs::is_regular_file(root / "play/wii-recomp.exe") && fs::is_regular_file(root / "play/games/RM8P01.wrd");
+    }
+
+    fs::path buildLog() const { return root / "build/launcher-setup.log"; }
+
+    void readBuildProgress() {
+        std::ifstream log(buildLog(), std::ios::binary);
+        log.seekg(buildLogOffset);
+        std::string line;
+        const auto advance = [&](int phase) {
+            if (phase > step) { step = phase; stepProgress = 0.0f; }
+        };
+        while (std::getline(log, line)) {
+            if (log.eof()) break; // Read an unfinished line again once its newline arrives.
+            buildLogOffset = log.tellg();
+            if (line.starts_with("progress 0.05")) advance(0);
+            if (line.starts_with("progress 0.15")) advance(1);
+            if (line.find("== build the console") != std::string::npos) advance(2);
+            if (line.find("== translate the program") != std::string::npos) advance(3);
+            if (line.find("== compile the title") != std::string::npos) advance(4);
+            if (line.find("== pack the recompiled disc image") != std::string::npos) advance(5);
+            if (line.starts_with("progress 0.92")) advance(6);
+            if (line.starts_with("progress 1 ")) advance(static_cast<int>(buildSteps.size()));
+            unsigned done, total;
+            if (step == 4 && std::sscanf(line.c_str(), "[%u/%u]", &done, &total) == 2 && total) {
+                stepProgress = std::clamp(static_cast<float>(done) / total, 0.0f, 1.0f);
+            }
+        }
+    }
+
+    bool save() {
+        const auto temp = root / "settings.json.tmp";
+        std::ofstream out(temp, std::ios::binary);
+        out << settings.dump(2) << '\n';
+        out.close();
+        if (!out || !MoveFileExW(temp.c_str(), (root / "settings.json").c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            status = "Could not save settings.";
+            return false;
+        }
+        stored = settings;
+        status = "Settings saved.";
+        return true;
+    }
+
+    void poll() {
+        if (child.process && child.building && SDL_GetTicks() >= nextLogRead) {
+            readBuildProgress();
+            nextLogRead = SDL_GetTicks() + 250;
+        }
+        if (!child.process || WaitForSingleObject(child.process, 0) != WAIT_OBJECT_0) return;
+        DWORD exitCode{};
+        GetExitCodeProcess(child.process, &exitCode);
+        CloseHandle(child.process);
+        child.process = nullptr;
+        if (child.building) {
+            readBuildProgress();
+            buildFailed = exitCode != 0 || !ready();
+            if (!buildFailed) step = static_cast<int>(buildSteps.size());
+            status = buildFailed ? "Build stopped. Check the build log." : "Build complete.";
+        }
+        else status = exitCode == 0 ? "Ready to play." : "Game stopped. Exit code " + std::to_string(exitCode) + '.';
+    }
+
+    void play() {
+        const bool diagnostics = settings.value("logFrameRate", false) || settings.value("logFrameTimes", false)
+                              || settings.value("nativeOnly", false);
+        if (!save()) return;
+        child.building = false;
+        status = start(root, L"-File " + quoted(root / "play-windows.ps1"),
+                       diagnostics ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW, child) ? "Game running." : "Could not start the game.";
+    }
+
+    void build() {
+        if (!save()) return;
+        std::error_code error;
+        fs::create_directories(buildLog().parent_path(), error);
+        if (error) { status = "Could not create the build log folder."; return; }
+        child.building = true;
+        step = 0;
+        stepProgress = 0;
+        buildLogOffset = 0;
+        buildFailed = false;
+        const auto args = L"-File " + quoted(root / "setup-windows.ps1") + L" -Disc " + quoted(disc) + L" -ReportProgress";
+        const bool launched = start(root, args, CREATE_NO_WINDOW, child, buildLog());
+        buildFailed = !launched;
+        status = launched ? "Installing the game." : "Could not start the build.";
+    }
+
+    void backup() {
+        const auto source = root / "play/saves";
+        if (!fs::is_directory(source)) { status = "No save data yet."; return; }
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        wchar_t name[40]{};
+        swprintf(name, std::size(name), L"%04u-%02u-%02u_%02u-%02u-%02u-%03u",
+                 now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        const auto destination = root / "save-backups" / name;
+        try {
+            fs::create_directories(destination.parent_path());
+            fs::copy(source, destination, fs::copy_options::recursive);
+            status = "Backup created in save-backups.";
+        } catch (const fs::filesystem_error&) {
+            status = "Save backup failed. Check disk space and permissions.";
+        }
+    }
+
+    void pageContent(SDL_Texture* photo, ImFont* headline, HWND owner) {
+        const bool idle = !child.process;
+        if (page == 0) {
+            hero(photo, headline, ready());
+            if (ui::PrimaryButton("play", "PLAY", Dp(234, 55), idle && ready(), Icon::Play, true)) play();
+            ImGui::SameLine();
+            if (ui::SecondaryButton("setup", "Game files", Dp(150, 55), true, Icon::Disc)) page = 1;
+            ImGui::SameLine();
+            ui::Chip(ready() ? "Ready to play" : "Disc required", ready() ? ui::color::success : ui::color::warning,
+                     ready() ? Icon::Check : Icon::Disc);
+            ImGui::Dummy(Dp(0, 9));
+            ImGui::Spacing();
+            const float width = (ImGui::GetContentRegionAvail().x - Dp(24)) / 3;
+            const auto mode = settings.value("displayMode", "windowed") == "fullscreen" ? "Fullscreen" : "Windowed";
+            if (shortcut("display", Icon::Display, "Display", mode, width)) page = 2;
+            ImGui::SameLine();
+            const auto volume = settings.value("muteAudio", false) ? "Muted" : std::to_string(settings.value("audioVolume", 100)) + '%';
+            if (shortcut("audio", Icon::Audio, "Audio", volume.c_str(), width)) page = 3;
+            ImGui::SameLine();
+            if (shortcut("controls", Icon::Gamepad, "Controls", "Player 1 settings", width)) page = 4;
+            return;
+        }
+        if (page == 1) {
+            ui::PageHeader("Game files", "Mario Party 8 · Europe · Revision 1 · RM8P01");
+            ui::BeginCard("disc", "Disc image", ready() ? "Native game package ready" : "Choose a PAL Rev 1 image to build", Icon::Disc);
+            ImGui::TextWrapped("%s", disc.empty() ? "No image selected" : utf8(disc).c_str());
+            if (ui::SecondaryButton("browse", "Choose image", Dp(159, 40), idle, Icon::Folder)) {
+                if (auto file = pickDisc(owner); !file.empty()) {
+                    disc = std::move(file);
+                    settings["discImage"] = utf8(disc);
+                }
+            }
+            ImGui::SameLine();
+            if (ui::PrimaryButton("compile", "Build game", Dp(159, 40), idle && fs::is_regular_file(disc), Icon::Play)) build();
+            ImGui::SameLine();
+            if (ui::GhostButton("build-log", "Build log", Dp(118, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
+            ui::EndCard();
+            if (step >= 0) {
+                ui::BeginCard("install", buildFailed ? "Installation stopped" : "Installation progress", nullptr, Icon::Download);
+                for (int i = 0; i < static_cast<int>(buildSteps.size()); ++i) {
+                    if (i < step) ui::Chip(buildSteps[i], ui::color::success, Icon::Check);
+                    else if (i == step) ui::Chip(buildSteps[i], buildFailed ? ui::color::danger : ui::color::info,
+                                                 buildFailed ? Icon::Error : Icon::Refresh);
+                    else ui::TextColored(ui::CurrentFonts().body, ui::color::muted, buildSteps[i]);
+                }
+                const float progress = (step + stepProgress) / static_cast<float>(buildSteps.size());
+                ImGui::ProgressBar(std::min(progress, 1.0f), Dp(-1, 21), "");
+                ui::EndCard();
+            }
+            return;
+        }
+        if (page == 2) {
+            ui::PageHeader("Display", "Adjust how the Wii picture is drawn and presented.");
+            ui::BeginCard("display", "Graphics", nullptr, Icon::Display);
+            if (ui::BeginRows("graphics")) {
+                ui::Row("Internal resolution", "Higher scales sharpen 3D graphics and increase GPU load.");
+                choice("##scale", "renderScale", settings, scaleValues, scaleLabels, 2);
+                ui::Row("Fullscreen", "F11 switches display mode while playing.");
+                auto mode = settings.value("displayMode", "windowed") == "fullscreen";
+                if (ui::Toggle("fullscreen", &mode)) settings["displayMode"] = mode ? "fullscreen" : "windowed";
+                ui::Row("Presentation", "Mailbox and Immediate are used when the Vulkan driver supports them.");
+                choice("##present", "presentMode", settings, presentModes, presentLabels);
+                ui::Row("Show FPS in-game", "Show the Vulkan presentation rate in the top-left corner.");
+                toggle("showFps", settings);
+                ui::EndRows();
+            }
+            ui::EndCard();
+            return;
+        }
+        if (page == 3) {
+            ui::PageHeader("Audio", "Change the Windows playback level.");
+            ui::BeginCard("audio", "Game sound", nullptr, Icon::Audio);
+            if (ui::BeginRows("sound")) {
+                ui::Row("Volume", "Set the playback level for the next game session.");
+                int level = std::clamp(settings.value("audioVolume", 100), 0, 100);
+                if (ui::PercentSlider("level", &level, Dp(245), "Off")) settings["audioVolume"] = level;
+                ui::Row("Mute sound");
+                toggle("muteAudio", settings);
+                ui::EndRows();
+            }
+            ui::EndCard();
+            return;
+        }
+        if (page == 4) {
+            ui::PageHeader("Controls", "Configure the Wii Remote simulated for player 1.");
+            ui::BeginCard("presets", "Play without a Wii Remote", nullptr, Icon::Mouse);
+            if (ui::SecondaryButton("mouse-preset", "Keyboard + mouse", Dp(190, 40), true, Icon::Mouse)) {
+                settings["primaryPointer"] = "mouse";
+                settings["controllerAttachment"] = "none";
+            }
+            ImGui::SameLine();
+            if (ui::SecondaryButton("pad-preset", "Gamepad + right stick", Dp(210, 40), true, Icon::Gamepad)) {
+                settings["primaryPointer"] = "stick";
+                settings["controllerAttachment"] = "none";
+            }
+            ui::EndCard();
+            ui::BeginCard("p1", "Player 1", nullptr, Icon::Gamepad);
+            if (ui::BeginRows("inputs")) {
+                ui::Row("Pointer", "Mouse, controller gyro, or right stick.");
+                choice("##pointer", "primaryPointer", settings, pointerValues, pointerLabels);
+                ui::Row("Attachment", "Override the expansion attached to the Wii Remote.");
+                choice("##attachment", "controllerAttachment", settings, attachments, attachmentLabels);
+                ui::EndRows();
+            }
+            ImGui::TextWrapped("A: Left click / Enter     B: Right click / Backspace     D-pad: Arrow keys");
+            ImGui::TextWrapped("Shake: Q or the right shoulder button     Tilt: I / J / K / L     Accessory: F2");
+            if (ui::SecondaryButton("mapping", "Edit controller mappings", Dp(220, 40),
+                                    fs::is_regular_file(root / "play/controllers.ini"), Icon::Keyboard)) open(root / "play/controllers.ini");
+            ui::EndCard();
+            return;
+        }
+        if (page == 5) {
+            ui::PageHeader("Save data", "Keep a backup of your local Wii saves.");
+            ui::BeginCard("saves", "Local files", nullptr, Icon::Archive);
+            if (ui::SecondaryButton("folder", "Open saves", Dp(164, 40), fs::is_directory(root / "play/saves"), Icon::Folder)) {
+                open(root / "play/saves");
+            }
+            ImGui::SameLine();
+            if (ui::PrimaryButton("backup", "Create backup", Dp(166, 40), idle && fs::is_directory(root / "play/saves"), Icon::Archive)) {
+                backup();
+            }
+            if (fs::is_directory(root / "save-backups") &&
+                ui::GhostButton("backups", "Open backups", Dp(164, 40), true, Icon::Folder)) open(root / "save-backups");
+            ui::EndCard();
+            return;
+        }
+        ui::PageHeader("Diagnostics", "Options for testing the Windows build.");
+        ui::BeginCard("diag", "Runtime logging", nullptr, Icon::Sliders);
+        if (ui::BeginRows("diagrows")) {
+            ui::Row("Log FPS", "Report displayed frames per second in the console.");
+            toggle("logFrameRate", settings);
+            ui::Row("Log frame times", "Report time between displayed frames.");
+            toggle("logFrameTimes", settings);
+            ui::Row("Native-only", "Stop at an untranslated PowerPC address.");
+            toggle("nativeOnly", settings);
+            ui::EndRows();
+        }
+        ui::EndCard();
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const bool smoke = argc >= 3 && std::string_view(argv[1]) == "--smoke";
+    if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
+    SDL_Window* window = SDL_CreateWindow("Mario Party 8 Native", 1080, 690, SDL_WINDOW_RESIZABLE);
+    if (!window) { SDL_Quit(); return 1; }
+    SDL_SetWindowMinimumSize(window, 860, 590);
+    SDL_Renderer* renderer = SDL_CreateRenderer(window, smoke ? "software" : nullptr);
+    if (!renderer) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
+    SDL_SetRenderVSync(renderer, 1);
+
+    const auto project = utf8Path(SDL_GetBasePath());
+    Launcher app(project);
+    if (smoke && argc == 4) app.page = std::clamp(SDL_atoi(argv[3]), 0, 6);
+    SDL_Surface* photo = SDL_LoadBMP(utf8(project / "assets/pacific-pier.bmp").c_str());
+    SDL_Texture* texture = photo ? SDL_CreateTextureFromSurface(renderer, photo) : nullptr;
+    SDL_DestroySurface(photo);
+    auto owner = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    SDL_Rect available{};
+    SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &available);
+    const auto metrics = smoke ? ui::UiMetrics{} : ui::ComputeUiMetrics(
+        {SDL_GetWindowDisplayScale(window), SDL_GetWindowPixelDensity(window)}, 0.0f,
+        static_cast<float>(available.w), static_cast<float>(available.h));
+    ui::SetUiScale(metrics.ui);
+    ui::ApplyTheme(metrics.ui);
+    const auto extent = ui::FitWindow(1080, 690, metrics.ui, static_cast<float>(available.w), static_cast<float>(available.h));
+    SDL_SetWindowSize(window, extent.width, extent.height);
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    ImGui::GetIO().Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
+    wchar_t windows[MAX_PATH]{};
+    GetWindowsDirectoryW(windows, std::size(windows));
+    const auto fonts = fs::path(windows) / "Fonts";
+    ui::LoadFonts(utf8(fonts / "segoeui.ttf"), metrics.font_raster, metrics.density);
+    ImFont* headline = ImGui::GetIO().Fonts->AddFontFromFileTTF(utf8(fonts / "segoeuib.ttf").c_str(),
+                                                               51.0f * metrics.font_raster);
+    if (!headline) headline = ui::CurrentFonts().title;
+    ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+    ImGui_ImplSDLRenderer3_Init(renderer);
+
+    const std::array pages{"Play", "Game files", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
+    const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
+    bool running = true;
+    int result = 0;
+    while (running) {
+        SDL_Event event;
+        while (SDL_PollEvent(&event)) {
+            ImGui_ImplSDL3_ProcessEvent(&event);
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
+        }
+        app.poll();
+        ImGui_ImplSDLRenderer3_NewFrame();
+        ImGui_ImplSDL3_NewFrame();
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
+        ImGui::Begin("##root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PopStyleVar();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::color::sidebar);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Dp(12, 17));
+        ImGui::BeginChild("sidebar", Dp(194, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ui::TextColored(ui::CurrentFonts().heading, ui::color::text, "MARIO PARTY 8");
+        ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, "Windows native build");
+        ImGui::Dummy(Dp(0, 24));
+        for (std::size_t i = 0; i < pages.size(); ++i) {
+            if (ui::NavItem(pages[i], icons[i], app.page == i, ImGui::GetContentRegionAvail().x)) app.page = static_cast<int>(i);
+        }
+        ImGui::EndChild();
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Dp(22, 20));
+        ImGui::BeginChild("content", Dp(0, -61), ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PopStyleVar();
+        app.pageContent(texture, headline, owner);
+        ImGui::EndChild();
+        ImGui::SetCursorPos({Dp(215), ImGui::GetIO().DisplaySize.y - Dp(54)});
+        ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, app.status.c_str());
+        ImGui::SameLine(ImGui::GetIO().DisplaySize.x - Dp(148));
+        if (ui::SecondaryButton("save", "Save settings", Dp(128, 37), app.settings != app.stored, Icon::Check)) app.save();
+        ImGui::End();
+        ImGui::Render();
+        SDL_SetRenderDrawColor(renderer, 10, 14, 23, 255);
+        SDL_RenderClear(renderer);
+        ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+        if (smoke) {
+            SDL_Surface* screenshot = SDL_RenderReadPixels(renderer, nullptr);
+            result = screenshot && SDL_SaveBMP(screenshot, argv[2]) ? 0 : 1;
+            SDL_DestroySurface(screenshot);
+            running = false;
+        }
+        SDL_RenderPresent(renderer);
+    }
+    ImGui_ImplSDLRenderer3_Shutdown();
+    ImGui_ImplSDL3_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return result;
+}

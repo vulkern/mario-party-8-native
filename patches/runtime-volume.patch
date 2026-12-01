@@ -1,0 +1,27 @@
+diff --git a/recomp/runtime/audio_output_win.c b/recomp/runtime/audio_output_win.c
+index c736aa5..5d6c944 100644
+--- a/recomp/runtime/audio_output_win.c
++++ b/recomp/runtime/audio_output_win.c
+@@ -3,6 +3,7 @@
+ // samples on a thread of its own.
+ #include <SDL3/SDL.h>
+ #include <stdio.h>
++#include <stdlib.h>
+
+ #include "audio.h"
+
+@@ -33,5 +34,14 @@ int audio_output_open(void) {
+     fprintf(stderr, "sound device: %s\n", SDL_GetError());
+     return 0;
+   }
++  const char *gain = getenv("WII_RECOMP_VOLUME");
++  if (gain && *gain) {
++    char *end;
++    long percent = strtol(gain, &end, 10);
++    if (!*end && percent >= 0 && percent <= 100) {
++      if (SDL_SetAudioStreamGain(stream, (float)percent / 100.0f)) fprintf(stderr, "audio: playback volume %ld%%\n", percent);
++      else fprintf(stderr, "audio: could not set playback volume: %s\n", SDL_GetError());
++    }
++  }
+   return SDL_ResumeAudioStreamDevice(stream);
+ }

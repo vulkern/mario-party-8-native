@@ -1,0 +1,108 @@
+diff --git a/recomp/runtime/controllers.c b/recomp/runtime/controllers.c
+index 02e4434..ced783f 100644
+--- a/recomp/runtime/controllers.c
++++ b/recomp/runtime/controllers.c
+@@ -16,6 +16,7 @@ static const char *control_names[KEY_CONTROLS] = {
+   "l", "r", "zl", "zr", "c", "z",
+   "stick_up", "stick_down", "stick_left", "stick_right",
+   "shake", "next_attachment", "motionplus", "board", "lean_left", "lean_right", "lean_forward", "lean_back",
++  "tilt_left", "tilt_right", "tilt_forward", "tilt_back",
+ };
+
+ static const struct { const char *name; int key; } key_names[] = {
+@@ -41,6 +42,7 @@ static const char *default_keys[KEY_CONTROLS] = {
+   "x", "c", "z", "v", "c", "z",
+   "up", "down", "left", "right",
+   "q", "f2", "f3", "space", "a", "d", "w", "s",
++  "j", "l", "i", "k",
+ };
+
+ static struct {
+diff --git a/recomp/runtime/controllers.h b/recomp/runtime/controllers.h
+index f7c12da..e417d29 100644
+--- a/recomp/runtime/controllers.h
++++ b/recomp/runtime/controllers.h
+@@ -26,6 +26,7 @@ typedef enum {
+   KEY_L, KEY_R, KEY_ZL, KEY_ZR, KEY_C, KEY_Z,
+   KEY_STICK_UP, KEY_STICK_DOWN, KEY_STICK_LEFT, KEY_STICK_RIGHT,
+   KEY_SHAKE, KEY_NEXT_ATTACHMENT, KEY_MOTIONPLUS, KEY_BOARD, KEY_LEAN_LEFT, KEY_LEAN_RIGHT, KEY_LEAN_FORWARD, KEY_LEAN_BACK,
++  KEY_TILT_LEFT, KEY_TILT_RIGHT, KEY_TILT_FORWARD, KEY_TILT_BACK,
+   KEY_CONTROLS,
+ } KeyControl;
+
+diff --git a/recomp/runtime/input.c b/recomp/runtime/input.c
+index 89363a6..836456d 100644
+--- a/recomp/runtime/input.c
++++ b/recomp/runtime/input.c
+@@ -19,6 +19,7 @@ typedef struct {
+   uint32_t held, pulsed, pad;
+   uint64_t pulse_until, shake_until;
+   float pointer_x, pointer_y, roll;
++  float keyboard_tilt_x, keyboard_tilt_y;
+   float sticks[4];
+   float accel[3], nunchuk_stick[2], nunchuk_accel[3], gyro[3];
+   Attachment attachment;
+@@ -145,6 +146,13 @@ void input_snapshot(int player, PlayerState *out) {
+   out->roll = p->roll;
+   memcpy(out->sticks, p->sticks, sizeof out->sticks);
+   memcpy(out->accel, p->accel, sizeof out->accel);
++  if (p->keyboard_tilt_x || p->keyboard_tilt_y) {
++    float x = p->keyboard_tilt_x, y = p->keyboard_tilt_y;
++    out->accel[0] = x;
++    out->accel[1] = y;
++    out->accel[2] = sqrtf(1.0f - x * x - y * y);
++    out->roll = atan2f(-x, out->accel[2]);
++  }
+   memcpy(out->nunchuk_stick, p->nunchuk_stick, sizeof out->nunchuk_stick);
+   memcpy(out->nunchuk_accel, p->nunchuk_accel, sizeof out->nunchuk_accel);
+   out->attachment = attachment_of(p);
+@@ -168,6 +176,14 @@ void input_motion(int player, const float accel[3], float roll) {
+   pthread_mutex_unlock(&lock);
+ }
+
++void input_keyboard_tilt(int player, int x, int y) {
++  if (!valid(player)) return;
++  pthread_mutex_lock(&lock);
++  players[player].keyboard_tilt_x = (x < 0 ? -0.5f : x > 0 ? 0.5f : 0.0f);
++  players[player].keyboard_tilt_y = (y < 0 ? -0.5f : y > 0 ? 0.5f : 0.0f);
++  pthread_mutex_unlock(&lock);
++}
++
+ void input_accel(int player, const float accel[3]) {
+   if (!valid(player)) return;
+   pthread_mutex_lock(&lock);
+diff --git a/recomp/runtime/input.h b/recomp/runtime/input.h
+index 1fce4fb..4412c45 100644
+--- a/recomp/runtime/input.h
++++ b/recomp/runtime/input.h
+@@ -53,6 +53,7 @@ uint32_t input_buttons(int player);
+ void input_pad_buttons(int player, uint32_t buttons);
+ void input_classic_sticks(int player, const float left[2], const float right[2]);
+ void input_motion(int player, const float accel[3], float roll);  // Both at once, from a controller's sensors.
++void input_keyboard_tilt(int player, int x, int y);
+ void input_accel(int player, const float accel[3]);
+ void input_roll(int player, float roll);
+ void input_nunchuk(int player, float stick_x, float stick_y, const float accel[3]);
+diff --git a/recomp/runtime/window.c b/recomp/runtime/window.c
+index 905ece0..2b278fc 100644
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -89,6 +89,7 @@ static void on_key(GLFWwindow *from, int key, int scancode, int action, int mods
+   // The stick keys tilt the Classic Controller's left stick, which games such as Mario
+   // Kart steer with, and the Nunchuk's.
+   static int stick[4];
++  static int tilt[4];
+   static float lean_x, lean_y;
+   for (int i = 0; i < count; i++) {
+     KeyControl control = controls[i];
+@@ -101,6 +102,10 @@ static void on_key(GLFWwindow *from, int key, int scancode, int action, int mods
+       input_nunchuk_stick(player, x, y);
+     }
+     if (control == KEY_SHAKE && down && player >= 0) input_shake(player);
++    if (control >= KEY_TILT_LEFT && control <= KEY_TILT_BACK && player >= 0) {
++      tilt[control - KEY_TILT_LEFT] = down;
++      input_keyboard_tilt(player, tilt[1] - tilt[0], tilt[2] - tilt[3]);
++    }
+     // The next attachment: none, a Nunchuk, a Classic Controller.
+     if (control == KEY_NEXT_ATTACHMENT && down && player >= 0) {
+       input_attach(player, (Attachment)((input_attachment(player) + 1) % ATTACHMENT_KINDS));
