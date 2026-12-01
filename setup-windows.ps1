@@ -53,7 +53,7 @@ if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
 $patches = 'runtime-build-paths.patch', 'runtime-large-disc.patch', 'runtime-pointer.patch',
            'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-pc-display.patch',
            'runtime-fullscreen.patch', 'runtime-input-diagnostics.patch', 'runtime-window-title.patch',
-           'runtime-shader-cache.patch', 'runtime-bootstrap-shaders.patch', 'runtime-disc-timing.patch'
+           'runtime-shader-cache.patch', 'runtime-bootstrap-shaders.patch', 'runtime-disc-timing.patch', 'runtime-module-fallback.patch'
 foreach ($name in $patches) {
   if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "patches\$name"))) {
     throw "Required patch $name is missing. Extract the complete setup archive."

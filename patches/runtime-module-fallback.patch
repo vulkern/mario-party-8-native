@@ -1,0 +1,59 @@
+--- a/recomp/runtime/modules.c
++++ b/recomp/runtime/modules.c
+@@ -112,13 +112,55 @@
+   return 1;
+ }
+
++enum { INTERPRETED_RANGES = 8 };
++typedef struct { const Module *module; uint32_t code, header; } InterpretedRange;
++static InterpretedRange interpreted[INTERPRETED_RANGES];
++
++static int remember_interpreted(const Module *module, uint32_t code, unsigned *next) {
++  uint32_t header;
++  if (!looks_linked(module, code, &header) || code_check(module, code) != module->check) return 0;
++  interpreted[(*next)++ % INTERPRETED_RANGES] = (InterpretedRange){module, code, header};
++  fprintf(stderr, "module %s: interpreter at %08x\n", module->name, header);
++  return 1;
++}
++
++static int in_interpreted_module(uint32_t address, const char *left) {
++  static const Title *owner;
++  static unsigned next;
++  if (owner != title) {
++    memset(interpreted, 0, sizeof interpreted);
++    owner = title;
++    next = 0;
++  }
++  for (int i = 0; i < INTERPRETED_RANGES; i++) {
++    InterpretedRange *range = &interpreted[i];
++    if (!range->module || address - range->code >= range->module->code_bytes) continue;
++    uint32_t header;
++    if (looks_linked(range->module, range->code, &header) && header == range->header) return 1;
++    range->module = 0;
++  }
++  // An explicitly excluded module still gets recognized once. Subsequent
++  // interpreter calls in it needn't probe every native module and function.
++  for (int m = 0; m < title->module_count; m++) {
++    const Module *module = title->modules[m];
++    if (!strstr(left, module->name)) continue;
++    for (int i = 0; i < module->export_count; i++) {
++      if (remember_interpreted(module, address - module->exports[i], &next)) return 1;
++    }
++    for (int i = 0; i < module->function_count; i++) {
++      if (remember_interpreted(module, address - module->functions[i].offset, &next)) return 1;
++    }
++  }
++  return 0;
++}
++
+ int modules_bind(uint32_t address) {
+   // WII_RECOMP_NO_MODULES=all leaves every module to the interpreter, and a list of names
+   // those modules, to tell a module's own faults from its translation's.
+   static const char *left;
+   static int asked;
+   if (!asked) { left = getenv("WII_RECOMP_NO_MODULES"); asked = 1; }
+-  if (left && !strcmp(left, "all")) return 0;
++  if (left && *left && (!strcmp(left, "all") || in_interpreted_module(address, left))) return 0;
+   for (int m = 0; m < title->module_count; m++) {
+     const Module *module = title->modules[m];
+     if (left && strstr(left, module->name)) continue;
