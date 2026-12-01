@@ -7,6 +7,7 @@ guest instruction. It is independent of the existing game build and title ABI.
 ```powershell
 cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- fragment.bin 0x80004000 fragment.rs
 cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- --dol main.dol entry 4 entry.rs
+cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- --dol-entry main.dol boot.rs
 cargo test --locked --manifest-path rust-port/codegen/Cargo.toml
 ```
 
@@ -25,8 +26,12 @@ RAM slice. The caller owns all guest memory mappings. Unsupported instructions
 abort translation and report the word and guest address.
 
 DOL input accepts a byte range from one executable text section. Use a guest
-address instead of `entry` to select a different range. Whole-title translation,
-REL support, and game-runtime integration are still pending. CPU exceptions,
+address instead of `entry` to select a different range. `--dol-entry`
+follows supported control flow through all DOL text sections, starting at the
+DOL entry. Additional hexadecimal roots allow known indirect targets to be
+included. Execution reports an unimplemented instruction with its PC and word,
+and reports an undiscovered address separately. Whole-title translation, REL
+support, and game-runtime integration are still pending. CPU exceptions,
 floating point, paired singles, hardware registers, and dynamic title modules
 remain outside this subset. The tests use original synthetic instructions and
 compile generated Rust with `rustc` before exercising the modeled behavior.

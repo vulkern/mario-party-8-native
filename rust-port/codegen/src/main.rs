@@ -17,6 +17,12 @@ fn address(text: &std::ffi::OsStr) -> Result<u32, Box<dyn Error>> {
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let (source, output) = match arguments.as_slice() {
+        [mode, input, output, roots @ ..] if mode == "--dol-entry" => {
+            let image = fs::read(input)?;
+            let dol = Dol::parse(&image)?;
+            let roots = roots.iter().map(|root| address(root)).collect::<Result<Vec<_>, _>>()?;
+            (wii_ppc_rust::translate_dol(&dol, &roots)?, output)
+        }
         [mode, input, base, size, output] if mode == "--dol" => {
             let image = fs::read(input)?;
             let dol = Dol::parse(&image)?;
@@ -25,7 +31,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             (wii_ppc_rust::translate(dol.text_range(base, size)?, base)?, output)
         }
         [input, base, output] => (wii_ppc_rust::translate(&fs::read(input)?, address(base)?)?, output),
-        _ => return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs | --dol INPUT.dol <entry|HEX_ADDRESS> BYTES OUTPUT.rs".into()),
+        _ => return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs | --dol INPUT.dol <entry|HEX_ADDRESS> BYTES OUTPUT.rs | --dol-entry INPUT.dol OUTPUT.rs [HEX_ROOT ...]".into()),
     };
     fs::write(output, source)?;
     Ok(())

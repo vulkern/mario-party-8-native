@@ -99,6 +99,52 @@ fn generated_rust_executes_a_synthetic_region() {
     let fixture = Fixture(path);
     let rust = fixture.0.join("generated.rs");
     let harness = fixture.0.join("harness.rs");
+    let linked = fixture.0.join("linked.rs");
+    let linked_dol = fixture.0.join("linked.dol");
+    let mut image = vec![0u8; 0x100];
+    for (field, value) in [
+        (0x00, 0x100u32),
+        (0x04, 0x10c),
+        (0x48, BASE),
+        (0x4c, BASE + 0x100),
+        (0x90, 12),
+        (0x94, 12),
+        (0xe0, BASE),
+    ] {
+        image[field..field + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    image.extend_from_slice(&encode(&[
+        (18 << 26) | 0x101, // bl to the second text section
+        0x4400_0002,        // sc, must stop without executing later bytes
+        0x4e80_0420,        // bctr, reachable through an explicit root
+        d(14, 3, 0, 7),
+        0x4e80_0020, // blr
+        d(14, 3, 0, 11),
+    ]));
+    fs::write(&linked_dol, image).unwrap();
+    let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
+    let invalid = Command::new(compiler)
+        .arg("--dol-entry")
+        .arg(&linked_dol)
+        .arg(&linked)
+        .arg("80004080")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    assert!(!linked.exists());
+    let link = Command::new(compiler)
+        .arg("--dol-entry")
+        .arg(&linked_dol)
+        .arg(&linked)
+        .args(["80004008", "80004108"])
+        .output()
+        .unwrap();
+    assert!(
+        link.status.success(),
+        "{}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
     let executable = fixture
         .0
         .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
@@ -120,7 +166,6 @@ fn generated_rust_executes_a_synthetic_region() {
     let image = fixture.0.join("fixture.dol");
     fs::write(&image, dol).unwrap();
 
-    let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
     let rejected = Command::new(compiler)
         .arg("--dol")
         .arg(&image)
@@ -151,6 +196,7 @@ fn generated_rust_executes_a_synthetic_region() {
         &harness,
         r#"
 mod generated;
+mod linked;
 use generated::{Exit, State, run};
 
 fn main() {
@@ -215,6 +261,20 @@ fn main() {
     assert_eq!(state.r[13], 0x34567812);
     assert_eq!(state.cr >> 28, 4);
     assert_eq!(state.lr, 0x80004070);
+
+    let mut state = linked::State { pc: 0x80004000, ..Default::default() };
+    assert_eq!(linked::run(&mut state, &mut [], 0, 3), linked::Exit::Budget);
+    assert_eq!(state.r[3], 7);
+    assert_eq!(state.lr, 0x80004004);
+    assert_eq!(linked::run(&mut state, &mut [], 0, 1),
+        linked::Exit::Unsupported { pc: 0x80004004, word: 0x44000002 });
+    assert_eq!(state.pc, 0x80004004);
+
+    state.pc = 0x80004008;
+    state.ctr = 0x80004108;
+    assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Outside(0x8000410c));
+    assert_eq!(state.r[3], 11);
+
 }
 "#,
     )
@@ -245,7 +305,13 @@ struct Fixture(PathBuf);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for file in ["generated.rs", "harness.rs", "fixture.dol"] {
+        for file in [
+            "generated.rs",
+            "harness.rs",
+            "fixture.dol",
+            "linked.rs",
+            "linked.dol",
+        ] {
             let _ = fs::remove_file(self.0.join(file));
         }
         let _ = fs::remove_file(

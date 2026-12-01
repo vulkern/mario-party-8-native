@@ -8,10 +8,13 @@ pub struct State {
     pub summary_overflow: bool,
 }
 
+#[allow(dead_code)] // A generated module may only use some exit variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
     /// The next address is outside this module's translated code.
     Outside(u32),
+    /// An instruction at a discovered address is not modeled yet.
+    Unsupported { pc: u32, word: u32 },
     /// The instruction budget ended before the next instruction.
     Budget,
     /// A modeled load or store exceeds the supplied guest RAM.
