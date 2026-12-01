@@ -211,6 +211,12 @@ fn generated_rust_executes_a_synthetic_region() {
                 x(922, 27, 14, 0),           // extsh r14,r27
                 d(47, 30, 4, 4),             // stmw r30,4(r4)
                 d(46, 30, 4, 12),            // lmw r30,12(r4)
+                x(235 | 512, 24, 20, 21) | 1, // mullwo. r24,r20,r21
+                x(75, 25, 20, 22),           // mulhw r25,r20,r22
+                x(11, 26, 20, 22),           // mulhwu r26,r20,r22
+                x(491 | 512, 27, 20, 21),    // divwo r27,r20,r21
+                x(459 | 512, 28, 20, 23),    // divwuo r28,r20,r23
+                x(459 | 512, 29, 20, 22) | 1, // divwuo. r29,r20,r22
             ]),
             BASE,
         )
@@ -534,8 +540,17 @@ fn float_checks() {
     assert_eq!(floats::run(&mut state, &mut memory, base, 1),
         floats::Exit::Memory { pc: 0x800040ec, address: base + 13, bytes: 4 });
     state.r[4] = base;
-    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Outside(0x800040f0));
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
     assert_eq!(&state.r[30..], &[0x3ff0_0000, 0x3f80_0000]);
+    state.r[20..24].copy_from_slice(&[0x8000_0000, u32::MAX, 2, 0]);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 5), floats::Exit::Budget);
+    assert_eq!(&state.r[24..29], &[0x8000_0000, u32::MAX, 1, u32::MAX, 0]);
+    assert!(state.summary_overflow && state.overflow);
+    assert_eq!(state.cr >> 28, 9);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Outside(0x80004108));
+    assert_eq!(state.r[29], 0x4000_0000);
+    assert!(state.summary_overflow && !state.overflow);
+    assert_eq!(state.cr >> 28, 5);
 }
 
 fn main() {

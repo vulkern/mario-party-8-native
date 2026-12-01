@@ -32,7 +32,7 @@ out-of-range RAM access, or when it uses its budget. The CPU state keeps the
 next PC when execution can resume.
 
 The subset covers integer addition and subtraction with carry and overflow
-variants, `mulli`, XER transfers,
+variants, integer multiplication and division, XER transfers,
 `ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, integer register bit operations,
 `cmp`/`cmpl` and `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with immediate and indexed

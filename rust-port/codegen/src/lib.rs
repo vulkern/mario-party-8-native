@@ -338,6 +338,44 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 emit_compare(source, 0, "result as i32", "0");
             }
         }
+        31 if matches!(extended, 11 | 75) || matches!(arithmetic, 235 | 459 | 491) => {
+            match arithmetic {
+                11 => line!(
+                    "let result = ((u64::from(state.r[{ra}]) * u64::from(state.r[{rb}])) >> 32) as u32;"
+                ),
+                75 => line!(
+                    "let result = ((i64::from(state.r[{ra}] as i32) * i64::from(state.r[{rb}] as i32)) >> 32) as u32;"
+                ),
+                235 => {
+                    line!(
+                        "let (product, overflowed) = (state.r[{ra}] as i32).overflowing_mul(state.r[{rb}] as i32);"
+                    );
+                    line!("let result = product as u32;");
+                }
+                459 => {
+                    line!("let quotient = state.r[{ra}].checked_div(state.r[{rb}]);");
+                    line!("let overflowed = quotient.is_none();");
+                    line!("let result = quotient.unwrap_or(0);");
+                }
+                491 => {
+                    line!("let dividend = state.r[{ra}] as i32;");
+                    line!("let quotient = dividend.checked_div(state.r[{rb}] as i32);");
+                    line!("let overflowed = quotient.is_none();");
+                    line!(
+                        "let result = quotient.unwrap_or(if dividend < 0 {{ -1 }} else {{ 0 }}) as u32;"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            line!("state.r[{rs}] = result;");
+            if extended & 512 != 0 {
+                line!("state.overflow = overflowed;");
+                line!("state.summary_overflow |= overflowed;");
+            }
+            if word & 1 != 0 {
+                emit_compare(source, 0, "result as i32", "0");
+            }
+        }
         19 | 31 if matches!(word, 0x4c00_012c | 0x7c00_04ac | 0x7c00_06ac) => {
             let operation = match word {
                 0x4c00_012c => "SynchronizeInstructions",
