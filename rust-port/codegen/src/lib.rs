@@ -312,11 +312,19 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             };
             line!("bus.maintain_memory(Maintenance::{operation});");
         }
-        31 if matches!(extended, 54 | 278) && word & 1 == 0 && rs == 0 => {
-            let operation = if extended == 54 {
-                "StoreDataBlock"
-            } else {
-                "Prefetch"
+        31 if matches!(extended, 54 | 86 | 246 | 278 | 470 | 758 | 982)
+            && word & 1 == 0
+            && rs == 0 =>
+        {
+            let operation = match extended {
+                54 => "StoreDataBlock",
+                86 => "FlushDataBlock",
+                246 => "PrefetchForStore",
+                278 => "Prefetch",
+                470 => "InvalidateDataBlock",
+                758 => "AllocateDataBlock",
+                982 => "InvalidateInstructionBlock",
+                _ => unreachable!(),
             };
             line!(
                 "bus.maintain_memory(Maintenance::{operation}({base}.wrapping_add(state.r[{rb}])));"
@@ -396,6 +404,42 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 &format!("state.r[{ra}]{suffix}"),
                 &format!("state.r[{rb}]{suffix}"),
             );
+        }
+        31 if matches!(extended, 24 | 26 | 536 | 792 | 824 | 922 | 954) => {
+            if matches!(extended, 26 | 922 | 954) && rb != 0 {
+                return Err(Error::Unsupported { address, word });
+            }
+            line!("let value = state.r[{rs}];");
+            match extended {
+                24 | 536 => {
+                    let op = if extended == 24 {
+                        "checked_shl"
+                    } else {
+                        "checked_shr"
+                    };
+                    line!("let result = value.{op}(state.r[{rb}] & 63).unwrap_or(0);");
+                }
+                792 | 824 => {
+                    let amount = if extended == 824 {
+                        format!("{rb}u32")
+                    } else {
+                        format!("state.r[{rb}] & 63")
+                    };
+                    line!("let amount = {amount};");
+                    line!("let result = ((value as i32) >> amount.min(31)) as u32;");
+                    line!(
+                        "state.carry = (value as i32) < 0 && (amount >= 32 || result.wrapping_shl(amount) != value);"
+                    );
+                }
+                26 => line!("let result = value.leading_zeros();"),
+                922 => line!("let result = value as i16 as u32;"),
+                954 => line!("let result = value as i8 as u32;"),
+                _ => unreachable!(),
+            }
+            line!("state.r[{ra}] = result;");
+            if word & 1 != 0 {
+                emit_compare(source, 0, "result as i32", "0");
+            }
         }
         31 if matches!(extended, 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476) => {
             let left = format!("state.r[{rs}]");

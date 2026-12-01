@@ -107,6 +107,9 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     assert_eq!(machine.read_spr(921), None);
     assert!(machine.write_spr(1008, 0x8800));
     assert_eq!(machine.read_spr(1008), Some(0x8800));
+    assert!(machine.write_spr(1011, 0x8200_0000));
+    assert_eq!(machine.read_spr(1011), Some(0x8200_0000));
+    assert_eq!(machine.read_spr(1008), Some(0x8800));
     assert_eq!(machine.read_spr(1017), Some(0));
     assert!(machine.write_spr(1017, 0x0020_0001));
     assert_eq!(machine.read_spr(1017), Some(0x0020_0000));
@@ -116,6 +119,19 @@ fn dol_zeros_bss_then_loads_sections_including_mem2() {
     assert!(machine.write_spr(543, 0xe0000002));
     assert_eq!(machine.read_spr(542), Some(0xe00001fe));
     assert_eq!(machine.read_spr(543), Some(0xe0000002));
+    assert_eq!(machine.read_spr(575), Some(0));
+    assert!(machine.write_spr(575, 0x1000_0002));
+    assert_eq!(machine.read_spr(575), Some(0x1000_0002));
+    assert_eq!(machine.read_spr(543), Some(0xe0000002));
+    assert_eq!(machine.read_spr(544), None);
+    assert!(!machine.write_spr(559, 1));
+    for offset in [0, 1, 2, 4, 5, 6] {
+        let value = 0x8000_0000 | u32::from(offset);
+        assert!(machine.write_spr(952 + offset, value));
+        assert_eq!(machine.read_spr(952 + offset), Some(value));
+        assert_eq!(machine.read_spr(936 + offset), Some(value));
+        assert!(!machine.write_spr(936 + offset, 0));
+    }
     assert!(machine.write_spr(912, 7));
     assert!(machine.write_spr(919, 5));
     assert_eq!(machine.read_spr(912), Some(7));

@@ -23,7 +23,8 @@ variants, `mulli`, XER transfers,
 `cmp`/`cmpl` and `cmpi`/`cmpli` in 32-bit
 mode, integer byte, halfword and word loads and stores with immediate and indexed
 addressing, base updates and dedicated byte-reversed forms,
-rotates and masks, LR/CTR transfers, condition-register moves and bit operations,
+shifts, rotates, masks, sign extension, leading-zero counts, LR/CTR transfers,
+condition-register moves and bit operations,
 direct and indirect branches, scalar floating-point memory operations with
 immediate and indexed addressing, quantized paired-single
 loads and stores, paired-single merges, scalar and paired-single moves and
@@ -44,7 +45,9 @@ accesses other than LR and CTR, including both halves of the time base through
 returns `Exit::SpecialRegister` with the guest PC, register number and direction.
 
 The Rust `BootMachine` in the parent crate provides MEM1, MEM2 and locked-cache
-addressing plus HID0, HID2, L2CR, DBAT7 and GQR register state. L2 invalidation
+addressing plus HID0, HID2, HID4, L2CR, BAT and GQR register state. The performance
+monitor exposes its control and counter registers, including user read aliases.
+Event accumulation and performance interrupts are pending. L2 invalidation
 completes immediately in the coherent RAM model. Locked-cache block zeroing
 uses the aligned Wii cache bank and requires the HID2 enable bit. Device-ordering
 and cache maintenance instructions notify the bus. The boot probe uses a

@@ -134,6 +134,11 @@ fn generated_rust_executes_a_synthetic_region() {
                 spr(371, 12, 269),                               // mftbu r12
                 spr(371, 13, 268),                               // mftb r13
                 spr(339, 14, 268),                               // mfspr r14,TBL
+                x(86, 0, 6, 1),                                  // dcbf
+                x(246, 0, 6, 1),                                 // dcbtst
+                x(470, 0, 6, 1),                                 // dcbi
+                x(758, 0, 6, 1),                                 // dcba
+                x(982, 0, 6, 1),                                 // icbi
             ]),
             BASE,
         )
@@ -195,6 +200,14 @@ fn generated_rust_executes_a_synthetic_region() {
                 spr(339, 29, 1),             // mfxer r29
                 x(512, 8, 0, 0),             // mcrxr cr2
                 spr(339, 30, 1),             // mfxer r30
+                x(24, 4, 7, 6),              // slw r7,r4,r6
+                x(536, 4, 8, 31),            // srw r8,r4,r31
+                x(792, 3, 9, 6),             // sraw r9,r3,r6
+                x(824, 3, 10, 1) | 1,        // srawi. r10,r3,1
+                x(824, 4, 11, 1) | 1,        // srawi. r11,r4,1
+                x(26, 7, 12, 0),             // cntlzw r12,r7
+                x(954, 24, 13, 0),           // extsb r13,r24
+                x(922, 27, 14, 0),           // extsh r14,r27
             ]),
             BASE,
         )
@@ -488,13 +501,27 @@ fn float_checks() {
     state.r[25] = u32::MAX;
     state.r[26] = 1;
     state.r[27] = i32::MAX as u32;
-    assert_eq!(floats::run(&mut state, &mut memory, base, 9), floats::Exit::Outside(0x800040c8));
+    assert_eq!(floats::run(&mut state, &mut memory, base, 9), floats::Exit::Budget);
     assert_eq!(&state.r[21..25], &[0, 2, 0x8000_0000, u32::MAX]);
     assert_eq!(state.r[28], 0xc000_aa7f);
     assert_eq!(state.r[29], 0x8000_aa7f);
     assert_eq!(state.r[30], 0x0000_aa7f);
     assert_eq!(state.cr, 0x9185_5670);
     assert!(!state.carry && !state.overflow && !state.summary_overflow);
+
+    state.r[3] = 0x8000_0000;
+    state.r[4] = 0x8000_0001;
+    state.r[6] = 32;
+    state.r[31] = 64;
+    assert_eq!(floats::run(&mut state, &mut memory, base, 3), floats::Exit::Budget);
+    assert_eq!(&state.r[7..10], &[0, 0x8000_0001, u32::MAX]);
+    assert!(state.carry);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
+    assert_eq!(state.r[10], 0xc000_0000);
+    assert!(!state.carry);
+    assert_eq!(floats::run(&mut state, &mut memory, base, 4), floats::Exit::Outside(0x800040e8));
+    assert_eq!(&state.r[11..15], &[0xc000_0000, 32, u32::MAX, u32::MAX]);
+    assert!(state.carry);
 }
 
 fn main() {
@@ -603,8 +630,16 @@ fn main() {
     assert_eq!(bus.zeroed, [(0xe0000020, true)]);
     state.r[10] = 0x1234_5678;
     state.r[11] = 0x89ab_cdef;
-    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 5), devices::Exit::Outside(0x8000404c));
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 5), devices::Exit::Budget);
     assert_eq!(&state.r[12..15], &[0x1234_5678, 0x89ab_cdef, 0x89ab_cdef]);
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 5), devices::Exit::Outside(0x80004060));
+    assert_eq!(bus.maintenance[5..], [
+        devices::Maintenance::FlushDataBlock(0xe000002f),
+        devices::Maintenance::PrefetchForStore(0xe000002f),
+        devices::Maintenance::InvalidateDataBlock(0xe000002f),
+        devices::Maintenance::AllocateDataBlock(0xe000002f),
+        devices::Maintenance::InvalidateInstructionBlock(0xe000002f),
+    ]);
 
 
 

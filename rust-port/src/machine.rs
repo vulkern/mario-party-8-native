@@ -11,13 +11,12 @@ const TBU_READ: u16 = 269;
 const TBL_WRITE: u16 = 284;
 const TBU_WRITE: u16 = 285;
 const HID0: u16 = 1008;
+const HID4: u16 = 1011;
 const L2CR: u16 = 1017;
 const L2_INVALIDATE_IN_PROGRESS: u32 = 1;
 const GQR0: u16 = 912;
 const GQR7: u16 = 919;
 const HID2: u16 = 920;
-const DBAT7U: u16 = 542;
-const DBAT7L: u16 = 543;
 const HID2_LOCKED_CACHE_ENABLE: u32 = 1 << 28;
 
 #[derive(Default)]
@@ -25,10 +24,21 @@ pub struct BootMachine {
     pub ram: WiiRam,
     hid0: u32,
     hid2: u32,
+    hid4: u32,
     l2cr: u32,
-    dbat7: [u32; 2],
+    bat: [u32; 32],
     quantization: [u32; 8],
+    // MMCR0, PMC1, PMC2, SIA, MMCR1, PMC3, PMC4.
+    performance: [u32; 7],
     clock: TimeBase,
+}
+
+fn bat_slot(number: u16) -> Option<usize> {
+    match number {
+        528..=543 => Some(usize::from(number - 528)),
+        560..=575 => Some(usize::from(number - 560) + 16),
+        _ => None,
+    }
 }
 
 struct TimeBase {
@@ -78,11 +88,12 @@ impl BootMachine {
             TBU_READ => Some((self.clock.guest_ticks(self.host_time_base()) >> 32) as u32),
             HID0 => Some(self.hid0),
             HID2 => Some(self.hid2),
+            HID4 => Some(self.hid4),
             L2CR => Some(self.l2cr),
-            DBAT7U => Some(self.dbat7[0]),
-            DBAT7L => Some(self.dbat7[1]),
+            936..=942 => Some(self.performance[usize::from(number - 936)]),
+            952..=958 => Some(self.performance[usize::from(number - 952)]),
             GQR0..=GQR7 => Some(self.quantization[usize::from(number - GQR0)]),
-            _ => None,
+            _ => bat_slot(number).map(|slot| self.bat[slot]),
         }
     }
 
@@ -95,13 +106,20 @@ impl BootMachine {
             }
             HID0 => self.hid0 = value,
             HID2 => self.hid2 = value,
+            HID4 => self.hid4 = value,
             // RAM is coherent in the boot machine, so invalidation completes
             // immediately and the read-only busy bit stays clear.
             L2CR => self.l2cr = value & !L2_INVALIDATE_IN_PROGRESS,
-            DBAT7U => self.dbat7[0] = value,
-            DBAT7L => self.dbat7[1] = value,
+            952..=954 | 956..=958 => self.performance[usize::from(number - 952)] = value,
             GQR0..=GQR7 => self.quantization[usize::from(number - GQR0)] = value,
-            _ => return false,
+            _ => {
+                let Some(slot) = bat_slot(number) else {
+                    return false;
+                };
+                // Guests can initialize BAT registers before the fixed boot
+                // mappings are replaced with a full translation model.
+                self.bat[slot] = value;
+            }
         }
         true
     }

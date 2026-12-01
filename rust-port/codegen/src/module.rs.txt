@@ -84,7 +84,12 @@ pub enum Maintenance {
     SynchronizeInstructions,
     OrderDeviceAccess,
     Prefetch(u32),
+    PrefetchForStore(u32),
     StoreDataBlock(u32),
+    FlushDataBlock(u32),
+    InvalidateDataBlock(u32),
+    AllocateDataBlock(u32),
+    InvalidateInstructionBlock(u32),
 }
 
 /// The generated CPU accesses guest RAM and devices through this interface.
