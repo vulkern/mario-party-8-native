@@ -1,14 +1,19 @@
-# Rust disc reader
+# Rust runtime components
 
-This is the first component of a Rust runtime for Mario Party 8 Native. It reads
-WIIRDISC v1 files (`.wrd`) with 64-bit offsets, serves the Wii data partition and raw
-header, and locates native title libraries, tickets, title metadata, and shader recipes.
-It uses only the Rust standard library.
+These are the first Rust runtime components for Mario Party 8 Native. The disc
+reader opens WIIRDISC v1 files (`.wrd`) with 64-bit offsets, serves the Wii data
+partition and raw header, and locates native title libraries, tickets, title
+metadata, and shader recipes. The crate uses only the Rust standard library.
 
-The optional Windows hybrid build uses the Rust reader for disc images. The rest
-of the host and the title library remain the existing Wii Recomp C implementation.
-Extracted disc folders still use the existing C reader. The regular Windows
-launcher and Release ZIP continue to use the standard host.
+The optional Windows hybrid uses Rust for the disc image reader, DOL parsing and
+loading, Wii firmware low-memory initialization, and INI settings parsing. The DOL
+loader keeps the existing title verification and hardware hooks. These modules
+contain no Mario Party 8-specific addresses or identifiers.
+
+The hybrid shares the existing Wii Recomp title ABI and compiled title library.
+The C host still handles the extracted folder reader, memory mapping, IOS and
+saves, GPU, DSP, input and scheduling. The regular Windows launcher and Release
+ZIP use the standard host.
 
 ## Inspect an image
 
@@ -30,13 +35,10 @@ inside your existing disc image.
 ```powershell
 rustup target add x86_64-pc-windows-gnu
 py -3 rust-port/build-hybrid.py
-$msys = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { 'C:/msys64' }
-$env:Path = "$msys/clang64/bin;$env:Path"
-$image = (Resolve-Path play/games/RM8P01.wrd).Path
-& ./build/rust-port/hybrid/recomp/build/wii-recomp.exe $image
+.\Play-Rust.bat
 ```
 
-The hybrid log identifies the Rust reader when it opens the disc. Its default
+In the desktop launcher, **Diagnostics → Play Rust hybrid** starts the built runtime and captures its log. The hybrid identifies itself in the window title and its disc startup message. Its default
 saves, controller settings, and caches live beside the hybrid executable.
 
 ## Verification and remaining work
@@ -50,16 +52,29 @@ saves, controller settings, and caches live beside the hybrid executable.
 - Compared the Rust and C readers on 1,790 read requests covering all 893
   partition files and samples from the raw disc header. Both readers returned
   identical bytes. 653 files started at image offsets above 2 GiB.
-- Booted the hybrid host with `WII_RECOMP_NATIVE_ONLY=1`. The title screen
-  rendered and the native save-selection module loaded.
-- Replacing the rest of the host requires ports and cross-checks for CPU state
-  and the translated-code ABI, IOS and saves, GX Vulkan rendering, DSP audio,
-  controller input, interrupts, and timing. Disc extraction and PowerPC
-  translation are still provided by the existing tools. Performance and
-  full-game parity remain unmeasured.
+- The disc-reader-only hybrid rendered the title screen and loaded the native
+  save-selection module with `WII_RECOMP_NATIVE_ONLY=1`. The expanded hybrid
+  loaded the translated title and rendered Vulkan frames in the same mode,
+  then stopped at native dispatch address zero. The regular C host also
+  stalled in the corresponding scripted startup check. The cause remains open.
+- The DOL and firmware fixtures cover overlapping BSS and copied sections,
+  MEM1 and MEM2, malformed ranges, 64-bit disc offsets, PAL and NTSC setup,
+  IOS families, and aligned file table placement. Settings fixtures cover
+  comments, CRLF, byte strings, line errors and comma-separated lists.
+- Compared the Windows Rust and C boot paths on three synthetic PAL and NTSC
+  configurations with IOS 9, 28, and 53. Both paths produced the same MEM1 and
+  MEM2 checksums, hardware writes, verified DOL extent, and entry address.
+  The INI paths returned identical callback and error output for 12 parser
+  cases and two comma-separated list cases.
+- Replacing the rest of the host requires ports and cross-checks for CPU state,
+  IOS and saves, GX Vulkan rendering, DSP audio, controller input, interrupts
+  and timing. Disc extraction and PowerPC translation still use the existing
+  tools. Boot and full-game compatibility on other Wii titles, as well as
+  comparative performance, remain unmeasured.
 
 The WIIRDISC format and virtual disc behavior come from
 [Wii Recomp](https://github.com/SirWinstonChurchillTheFirst/wii-recomp),
-particularly `recomp/tools/make_disc.py` and `recomp/runtime/drive.c`. This work
+particularly `recomp/tools/make_disc.py` and `recomp/runtime/drive.c`. The boot
+and INI replacements follow `recomp/runtime/loader.c` and `recomp/runtime/settings_file.c`. This work
 uses the parent repository's GPL-3.0-or-later license. Images and compiled title
 libraries stay in the local `play` and `build` directories.
