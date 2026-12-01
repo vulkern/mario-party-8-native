@@ -9,6 +9,7 @@ mod dsp_control;
 mod dsp_mailbox;
 mod exi;
 mod ffi;
+mod ios;
 mod ipc;
 pub mod loader;
 pub mod machine;

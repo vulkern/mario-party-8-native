@@ -233,12 +233,15 @@ fn generated_rust_executes_a_synthetic_region() {
         (0x00, 0x100u32),
         (0x04, 0x10c),
         (0x08, 0x118),
+        (0x0c, 0x124),
         (0x48, BASE),
         (0x4c, BASE + 0x1000),
         (0x50, BASE + 0x2000),
+        (0x54, BASE + 0x3000),
         (0x90, 12),
         (0x94, 12),
         (0x98, 12),
+        (0x9c, 16),
         (0xe0, BASE),
     ] {
         image[field..field + 4].copy_from_slice(&value.to_be_bytes());
@@ -253,6 +256,10 @@ fn generated_rust_executes_a_synthetic_region() {
         0x4c00_0064,                       // rfi
         31 << 26 | (5 << 21) | (146 << 1), // mtmsr r5
         d(14, 4, 0, 5),                    // continue after mtmsr
+        d(15, 7, 0, 0x8000u16 as i16),     // lis r7,0x8000
+        d(24, 0, 0, 0),                    // nop can be scheduled between the halves
+        d(14, 7, 7, 0x6004),               // materialize the callback pointer
+        0x4e80_0020,                       // blr
     ]));
     fs::write(&linked_dol, image).unwrap();
     let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
@@ -269,7 +276,7 @@ fn generated_rust_executes_a_synthetic_region() {
         .arg("--dol-entry")
         .arg(&linked_dol)
         .arg(&linked)
-        .args(["80004008", "80005008", "80006000", "80006004"])
+        .args(["80004008", "80005008", "80006000", "80007000"])
         .output()
         .unwrap();
     assert!(

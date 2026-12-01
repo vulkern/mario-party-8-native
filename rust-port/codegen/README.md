@@ -84,12 +84,13 @@ abort translation and report the word and guest address.
 The boot machine routes RAM and the Processor Interface's interrupt, reset
 code, hardware revision and aligned graphics FIFO pointer registers through
 its bus methods. Graphics FIFO consumption and reset are pending.
-The Hollywood IPC mailbox exposes requests and
-queues completed replies, with acknowledge and reply interrupts routed through
-both controllers. An IOS host must consume requests and write results to RAM.
+The Hollywood IPC mailbox exposes requests and queues completed replies, with
+acknowledge and reply interrupts routed through both controllers. The probe
+enables the Rust IOS request dispatcher and its STM immediate and event-hook
+devices. Remaining IOS devices and filesystem services are pending.
 The CPU handles system calls and external interrupt entry, reads the SDK's
 installed exception vectors from guest RAM and supports return through
-`rfi`. Other exception sources, IOS services and device scheduling are pending.
+`rfi`. Other exception sources and device scheduling are pending.
 The Memory Interface exposes its 16-bit registers and aligned word pairs.
 Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.
@@ -118,7 +119,8 @@ address instead of `entry` to select a different range. `--dol-entry`
 follows supported control flow through all DOL text sections, starting at the
 DOL entry. It emits one dispatch function per 4 KiB guest address page to keep
 the generated functions bounded. The instruction budget carries across pages.
-The translator resolves bounded absolute switch tables backed by DOL data.
+The translator resolves bounded absolute switch tables backed by DOL data and
+follows text addresses loaded as constants, including callback targets.
 Additional hexadecimal roots allow other known indirect targets to be
 included. Execution reports an unimplemented instruction with its PC and word,
 and reports an undiscovered address separately. Whole-title translation, REL

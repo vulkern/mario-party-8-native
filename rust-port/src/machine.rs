@@ -11,6 +11,7 @@ pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
+use crate::ios::Ios;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
@@ -61,6 +62,7 @@ pub struct BootMachine {
     interrupt_mask: u32,
     processor: ProcessorInterface,
     ipc: Ipc,
+    ios: Option<Ios>,
     memory_interface: MemoryInterface,
     dsp: DspControl,
     aram: Aram,
@@ -220,7 +222,11 @@ impl BootMachine {
             (4, PI_MASK) => self.interrupt_mask = value,
             (4, physical) if self.processor.write_word(physical, value) => {}
             (2, DSP_CONTROL) => self.dsp.write(value as u16, self.host_time_base()),
-            (4, physical) if self.ipc.write(physical, value) => {}
+            (4, physical) if self.ipc.write(physical, value) => {
+                if let Some(ios) = &mut self.ios {
+                    ios.service(&mut self.ipc, &mut self.ram);
+                }
+            }
             (_, physical)
                 if self
                     .memory_interface
@@ -330,6 +336,11 @@ impl BootMachine {
     /// Transfer ownership of a pending shared-memory request to the IOS host.
     pub fn take_ipc_request(&mut self) -> Option<u32> {
         self.ipc.take_request()
+    }
+
+    /// Use the built-in Rust services to handle IPC requests.
+    pub fn enable_ios(&mut self) {
+        self.ios.get_or_insert_with(Ios::default);
     }
 
     /// Publish the request address after IOS has written its result into RAM.
@@ -830,6 +841,53 @@ mod tests {
         assert!(machine.write(mirror + 0x30, 4, ipc_flag));
         assert!(!machine.external_interrupt_pending());
         assert_eq!(machine.take_ipc_request(), Some(next + 0x40));
+    }
+
+    #[test]
+    fn rust_ios_opens_stm_and_holds_event_requests_until_released() {
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        let ipc = 0xcd00_0000;
+        let ipc_flag = 0x4000_0000;
+        let submit = |machine: &mut BootMachine, request, args: [u32; 8]| {
+            for (index, value) in args.into_iter().enumerate() {
+                assert!(machine.ram.write(request + index as u32 * 4, 4, value));
+            }
+            assert!(machine.write(ipc, 4, request));
+            assert!(machine.write(ipc + 4, 4, 0x31));
+            assert_eq!(machine.read(ipc + 4, 4), Some(0x32));
+            assert!(machine.write(ipc + 4, 4, 0x32));
+            assert!(machine.write(ipc + 0x30, 4, ipc_flag));
+        };
+        let receive = |machine: &mut BootMachine, request, command, result| {
+            assert_eq!(machine.read(ipc + 4, 4), Some(0x34));
+            assert_eq!(machine.read(ipc + 8, 4), Some(request));
+            assert_eq!(machine.ram.read(request, 4), Some(8));
+            assert_eq!(machine.ram.read(request + 4, 4), Some(result));
+            assert_eq!(machine.ram.read(request + 8, 4), Some(command));
+            assert!(machine.write(ipc + 4, 4, 0x34));
+            assert!(machine.write(ipc + 0x30, 4, ipc_flag));
+        };
+        for (path, name, fd) in [
+            (0x1000, b"/dev/stm/immediate\0".as_slice(), 3),
+            (0x1040, b"/dev/stm/eventhook\0".as_slice(), 4),
+        ] {
+            machine
+                .ram
+                .dma_bytes(path, name.len())
+                .unwrap()
+                .copy_from_slice(name);
+            submit(&mut machine, 0x1100, [1, 0, 0, path, 0, 0, 0, 0]);
+            receive(&mut machine, 0x1100, 1, fd);
+        }
+        assert!(machine.ram.write(0x1200, 4, u32::MAX));
+        submit(&mut machine, 0x1120, [6, 0, 4, 0x1000, 0, 0, 0x1200, 4]);
+        assert_eq!(machine.read(ipc + 4, 4), Some(0x30));
+        assert_eq!(machine.ram.read(0x1120, 4), Some(6));
+        submit(&mut machine, 0x1140, [6, 0, 3, 0x3002, 0, 0, 0, 0]);
+        receive(&mut machine, 0x1120, 6, 0);
+        assert_eq!(machine.ram.read(0x1200, 4), Some(0));
+        receive(&mut machine, 0x1140, 6, 0);
     }
 
     #[test]

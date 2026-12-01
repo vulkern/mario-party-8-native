@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
+    bus.0.enable_ios();
     let mut discovery = None;
     let mut boot_from_disc = false;
     for option in extra.chunks(2) {

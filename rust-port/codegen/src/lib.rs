@@ -5,6 +5,7 @@ use std::fmt::{self, Write};
 
 use mp8_disc::loader::Dol;
 
+mod code_pointer;
 mod jump_table;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +118,11 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                     19 if word & !1 == 0x4e80_0420 => {
                         if let Some(targets) = jump_table::targets(dol, address) {
                             pending.extend(targets);
+                        }
+                    }
+                    15 => {
+                        if let Some(target) = code_pointer::target(dol, address, word) {
+                            pending.insert(target);
                         }
                     }
                     _ => {}
