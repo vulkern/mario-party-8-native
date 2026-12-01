@@ -4,8 +4,12 @@
 use std::time::{Duration, Instant};
 
 use crate::TIME_BASE_HZ;
+use crate::audio_interface::AudioInterface;
+pub use crate::dsp_control::DspInterrupt;
+use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
 use crate::ipc::Ipc;
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
+use crate::memory_interface::MemoryInterface;
 
 const TBL_READ: u16 = 268;
 const TBU_READ: u16 = 269;
@@ -23,6 +27,8 @@ const PI_CAUSE: u32 = 0x0c00_3000;
 const PI_MASK: u32 = 0x0c00_3004;
 const PI_RESET_BUTTON_UP: u32 = 1 << 16;
 const PI_IPC: u32 = 1 << 14;
+const PI_DSP: u32 = 1 << 6;
+const PI_AUDIO: u32 = 1 << 5;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -39,6 +45,9 @@ pub struct BootMachine {
     interrupt_sources: u32,
     interrupt_mask: u32,
     ipc: Ipc,
+    memory_interface: MemoryInterface,
+    dsp: DspControl,
+    audio: AudioInterface,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -87,6 +96,14 @@ impl BootMachine {
     /// Route CPU reads to RAM or the implemented Wii device registers.
     pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
         let physical = address & 0x3fff_ffff;
+        if (bytes, physical) == (2, DSP_CONTROL) {
+            return Some(u32::from(self.dsp.read(self.host_time_base())));
+        }
+        if bytes == 4
+            && let Some(register) = AudioInterface::register(physical)
+        {
+            return Some(self.audio.read(register, self.host_time_base()));
+        }
         let value = match physical & !3 {
             PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
             PI_MASK => self.interrupt_mask,
@@ -96,7 +113,10 @@ impl BootMachine {
                 {
                     return Some(value);
                 }
-                return self.ram.read(address, bytes);
+                return self
+                    .memory_interface
+                    .read(physical, bytes)
+                    .or_else(|| self.ram.read(address, bytes));
             }
         };
         match (bytes, physical & 3) {
@@ -108,10 +128,23 @@ impl BootMachine {
     }
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
-        match (bytes, address & 0x3fff_ffff) {
+        let physical = address & 0x3fff_ffff;
+        if bytes == 4
+            && let Some(register) = AudioInterface::register(physical)
+        {
+            self.audio.write(register, value, self.host_time_base());
+            return true;
+        }
+        match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
             (4, PI_MASK) => self.interrupt_mask = value,
+            (2, DSP_CONTROL) => self.dsp.write(value as u16, self.host_time_base()),
             (4, physical) if self.ipc.write(physical, value) => {}
+            (_, physical)
+                if self
+                    .memory_interface
+                    .write(physical, bytes, value)
+                    .is_some() => {}
             _ => return self.ram.write(address, bytes, value),
         }
         true
@@ -147,12 +180,21 @@ impl BootMachine {
     }
 
     fn active_interrupt_sources(&self) -> u32 {
-        self.interrupt_sources
-            | if self.ipc.interrupt_pending() {
-                PI_IPC
-            } else {
-                0
-            }
+        let mut sources = self.interrupt_sources;
+        if self.ipc.interrupt_pending() {
+            sources |= PI_IPC;
+        }
+        if self.dsp.interrupt_pending() {
+            sources |= PI_DSP;
+        }
+        if self.audio.interrupt_pending(self.host_time_base()) {
+            sources |= PI_AUDIO;
+        }
+        sources
+    }
+
+    pub fn signal_dsp_interrupt(&mut self, source: DspInterrupt) {
+        self.dsp.signal(source);
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.
@@ -229,6 +271,51 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_interface_uses_the_same_registers_through_both_bus_mirrors() {
+        let mut machine = BootMachine::default();
+        assert_eq!(machine.read(0xcd00_6c00, 4), Some(0x40));
+        assert!(machine.write(0xcd00_6c04, 4, 0xabcd_2040));
+        assert_eq!(machine.read(0xcc00_6c04, 4), Some(0x2040));
+        assert!(machine.write(0xcc00_6c08, 4, 22));
+        assert_eq!(machine.read(0xcd00_6c08, 4), Some(22));
+        assert!(!machine.write(0xcd00_6c08, 2, 0));
+    }
+
+    #[test]
+    fn dsp_interrupt_flags_are_independent_of_enables_and_clear_on_write() {
+        let mut machine = BootMachine::default();
+        let dsp = 0xcc00_500a;
+        assert!(machine.write(PI_MASK, 4, PI_DSP));
+        machine.signal_dsp_interrupt(DspInterrupt::AudioDma);
+        machine.signal_dsp_interrupt(DspInterrupt::Mailbox);
+        assert!(!machine.external_interrupt_pending());
+        assert_eq!(machine.read(dsp, 2), Some(0x088c));
+        assert!(machine.write(dsp, 2, 0x0914));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(dsp, 2, 0x091c));
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(machine.read(dsp, 2), Some(0x0994));
+        assert!(machine.write(dsp, 2, 0x0994));
+        assert!(!machine.external_interrupt_pending());
+        assert_eq!(machine.read(dsp, 2), Some(0x0914));
+    }
+
+    #[test]
+    fn memory_interface_routes_halfwords_and_valid_word_pairs() {
+        let mut machine = BootMachine::default();
+        assert!(machine.write(0xcc00_401c, 2, 0xffff_001f));
+        assert_eq!(machine.read(0x0c00_401c, 4), Some(0x001f_0000));
+        assert!(machine.write(0xcc00_4004, 4, 0x1234_5678));
+        assert_eq!(machine.read(0xcc00_4004, 2), Some(0x1234));
+        assert_eq!(machine.read(0xcc00_4006, 2), Some(0x5678));
+        assert!(machine.write(0xcc00_4010, 2, 0xff));
+        assert!(!machine.write(0xcc00_4010, 4, 0));
+        assert_eq!(machine.read(0xcc00_4010, 2), Some(0xff));
+        assert_eq!(machine.read(0xcc00_4012, 2), None);
+        assert_eq!(machine.read(0xcc00_401d, 2), None);
+    }
 
     #[test]
     fn processor_interface_masks_and_acknowledges_interrupt_sources() {

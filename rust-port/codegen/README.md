@@ -73,6 +73,11 @@ mask through its bus methods. The Hollywood IPC mailbox exposes requests and
 queues completed replies, with acknowledge and reply interrupts routed through
 both controllers. An IOS host must consume requests and write results to RAM.
 CPU exception entry, IOS services and device scheduling are pending.
+The Memory Interface exposes its 16-bit registers and aligned word pairs.
+Protection enforcement and live memory counters are pending.
+The DSP control register provides initialization timing and interrupt flags.
+The Audio Interface exposes its sample counter, volume and timing interrupt.
+DSP program execution, audio DMA and sound output are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`

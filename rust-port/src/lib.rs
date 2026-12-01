@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! WIIRDISC v1 reader. The format and virtual drive behavior come from Wii Recomp.
 
+mod audio_interface;
 mod boot_ffi;
+mod dsp_control;
 mod ffi;
 mod ipc;
 pub mod loader;
 pub mod machine;
 pub mod memory;
+mod memory_interface;
 pub mod recipes;
 pub mod settings;
 pub mod video;
