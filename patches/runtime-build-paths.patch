@@ -1,0 +1,37 @@
+diff --git a/recomp/translate/build_file.py b/recomp/translate/build_file.py
+index 0eccb8c..4a5bee0 100644
+--- a/recomp/translate/build_file.py
++++ b/recomp/translate/build_file.py
+@@ -129,21 +129,26 @@ def main():
+     left_out |= {name for system, names in NETWORK_SOURCES.items() if system != sys.platform for name in names}
+     if sys.platform in NETWORK_SOURCES:
+         left_out |= set(POSIX_NETWORK_SOURCES)
+-    python = Path(sys.executable).as_posix()
+-    embed = Path(__file__).resolve().with_name("embed.py").as_posix()
++    def command_path(path):
++        # Ninja expands dollar signs before the shell sees the quoted path.
++        return '"' + Path(path).as_posix().replace("$", "$$") + '"'
++
++    compiler = command_path(CLANG)
++    python = command_path(sys.executable)
++    embed = command_path(Path(__file__).resolve().with_name("embed.py"))
+     runtime_flags = "-include ../runtime/win/win_compat.h" if WINDOWS else ""
+     title_inputs = ""  # The console is built first (add_game.py); its import library is in recomp/build.
+     console_outputs = " | libconsole.a" if WINDOWS else ""
+     lines = [f"cflags = {FLAGS}", "",
+-             "rule cc", f"  command = {CLANG} $cflags -c $in -o $out", "  description = $in", "",
++             "rule cc", f"  command = {compiler} $cflags -c $in -o $out", "  description = $in", "",
+              # The runtime's headers change, and files that include them must follow.
+-             "rule runtime_cc", f"  command = {CLANG} $cflags -MMD -MF $out.d -c $in -o $out", "  description = $in",
++             "rule runtime_cc", f"  command = {compiler} $cflags -MMD -MF $out.d -c $in -o $out", "  description = $in",
+              "  depfile = $out.d", "  deps = gcc", "",
+              # Data the console carries inside, such as the audio processor's ROM.
+              "rule embed", f"  command = {python} {embed} $in $out $symbol",
+              "  description = $in", "",
+-             "rule link", f"  command = {CLANG} $in -o $out {link_flags} {CONSOLE_LINK_FLAGS[sys.platform]}", "",
+-             "rule link_title", f"  command = {CLANG} $in -o $out {TITLE_LINK_FLAGS[sys.platform]}", ""]
++             "rule link", f"  command = {compiler} $in -o $out {link_flags} {CONSOLE_LINK_FLAGS[sys.platform]}", "",
++             "rule link_title", f"  command = {compiler} $in -o $out {TITLE_LINK_FLAGS[sys.platform]}", ""]
+     title_objects, objects = [], []
+     for source in generated:
+         target = f"obj/{source.stem}.o"

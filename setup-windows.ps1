@@ -1,76 +1,123 @@
-# Builds the native Windows version of this game from YOUR OWN disc image.
-# Usage (PowerShell):   .\setup-windows.ps1 -Disc "D:\path\to\your\game.rvz"
-# Nothing from the game is downloaded or stored in this repository: the disc's code is
-# translated and compiled on your PC, into .\build and .\play.
-param([Parameter(Mandatory = $true)][string]$Disc)
+# Build from a local copy of Mario Party 8 (PAL Rev 1).
+param(
+  [Parameter(Mandatory = $true)][string]$Disc,
+  [string]$DataRoot,
+  [ValidateRange(1, 256)][int]$Jobs = [Environment]::ProcessorCount
+)
 $ErrorActionPreference = "Stop"
-$here = $PSScriptRoot
-$game = Get-Content "$here\game.json" -Raw | ConvertFrom-Json
+$game = Get-Content "$PSScriptRoot\game.json" -Raw | ConvertFrom-Json
+$discItem = Get-Item -LiteralPath $Disc
+$Disc = $discItem.FullName
+if (-not $DataRoot) { $DataRoot = $PSScriptRoot }
+$DataRoot = [IO.Path]::GetFullPath($DataRoot)
+$runtime = Join-Path $DataRoot 'build\runtime'
+$play = Join-Path $DataRoot 'play'
 
-if (-not (Test-Path $Disc)) { throw "Can't find the disc image $Disc" }
+$python = $null
+foreach ($command in 'py', 'python') {
+  if (Get-Command $command -ErrorAction SilentlyContinue) {
+    $pythonArgs = @('-c', 'import sys; print(sys.executable)')
+    if ($command -eq 'py') { $pythonArgs = @('-3') + $pythonArgs }
+    $candidate = & $command @pythonArgs
+    if ($LASTEXITCODE -eq 0) { $python = $candidate; break }
+  }
+}
+if (-not $python) { throw 'Python 3 is required. Install it from python.org and run setup again.' }
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git is required. Install Git for Windows and run setup again.' }
 
-# 1. Tools: MSYS2's clang toolchain and libraries, Python 3, Git.
-$msys = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { "C:\msys64" }
-if (-not (Test-Path "$msys\usr\bin\bash.exe")) {
-  Write-Host "MSYS2 is missing. Installing it with winget (needs your OK in the installer)..."
+$msys = if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { 'C:\msys64' }
+$bash = Join-Path $msys 'usr\bin\bash.exe'
+if (-not (Test-Path -LiteralPath $bash)) {
   winget install --id MSYS2.MSYS2 -e --accept-package-agreements --accept-source-agreements
-  if (-not (Test-Path "$msys\usr\bin\bash.exe")) { throw "MSYS2 isn't in $msys. Install it from https://www.msys2.org and run this again." }
+  if (-not (Test-Path -LiteralPath $bash)) { throw "MSYS2 is required at $msys. Install it from msys2.org or set MSYS2_ROOT." }
 }
-Write-Host "Installing the build packages into MSYS2 (clang, ninja, GLFW, SDL3, Vulkan, shaderc)..."
-$env:MSYSTEM = "CLANG64"
-& "$msys\usr\bin\bash.exe" -lc "pacman -S --needed --noconfirm mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-glfw mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader mingw-w64-clang-x86_64-shaderc"
-if ($LASTEXITCODE) { throw "pacman failed" }
-$python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $python) { throw "Python 3 is missing: winget install Python.Python.3.12" }
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Git is missing: winget install Git.Git" }
+$env:MSYS2_ROOT = $msys
+$env:MSYSTEM = 'CLANG64'
+if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.05 Checking build tools' }
+Write-Host 'Installing build dependencies in MSYS2...'
+& $bash -lc 'pacman -S --needed --noconfirm mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-glfw mingw-w64-clang-x86_64-sdl3 mingw-w64-clang-x86_64-vulkan-headers mingw-w64-clang-x86_64-vulkan-loader mingw-w64-clang-x86_64-shaderc'
+if ($LASTEXITCODE) { throw 'MSYS2 could not install the dependencies. Run pacman -Syu in MSYS2, then retry setup.' }
 
-# 2. The runtime (the Wii rebuilt as native software), at the version this game was tested with.
-$runtime = "$here\build\runtime"
-if (-not (Test-Path "$runtime\.git")) { git clone --quiet $game.runtime.repository $runtime }
-git -C $runtime fetch --quiet origin
-git -C $runtime checkout --quiet $game.runtime.commit
-if ($LASTEXITCODE) { throw "Couldn't check out the runtime" }
+if (-not (Test-Path -LiteralPath "$runtime\.git")) {
+  git clone --quiet $game.runtime.repository $runtime
+  if ($LASTEXITCODE) { throw 'Could not clone the runtime.' }
+}
+if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
+  git -C $runtime fetch --quiet origin $game.runtime.commit
+  if ($LASTEXITCODE) { throw 'Could not fetch the pinned runtime.' }
+  git -C $runtime checkout --quiet $game.runtime.commit
+  if ($LASTEXITCODE) { throw 'Could not check out the pinned runtime.' }
+}
+$patch = Join-Path $PSScriptRoot 'patches\runtime-build-paths.patch'
+git -C $runtime diff --quiet HEAD -- recomp/translate/build_file.py
+if ($LASTEXITCODE -eq 0) {
+  git -C $runtime apply $patch
+  if ($LASTEXITCODE) { throw 'Could not apply the runtime patch.' }
+} else {
+  git -C $runtime apply --reverse --check $patch
+  if ($LASTEXITCODE) { throw 'The runtime build script has unexpected changes.' }
+}
 
-# 3. Translate and compile the game from the disc, and pack it as one image. The profile from
-#    testing says which code runs most, so that part is compiled for speed from the start.
-if ($game.title_folder -and (Test-Path "$here\profile.txt")) {
-  $data = "$runtime\recomp\build\title-data\$($game.title_folder)"
-  if (-not (Test-Path "$data\profile.txt")) {
-    New-Item -ItemType Directory -Force $data | Out-Null
-    Copy-Item "$here\profile.txt" $data
+if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.15 Checking the disc image' }
+if (-not $discItem.PSIsContainer) {
+  Write-Host 'Checking the disc image...'
+  $hash = (Get-FileHash -LiteralPath $Disc -Algorithm SHA256).Hash
+  $Disc = Join-Path $runtime "recomp\build-$($game.id)\disc-$hash"
+  & $python "$runtime\recomp\tools\extract_disc.py" $discItem.FullName --into $Disc
+  if ($LASTEXITCODE) { throw 'Could not extract the disc image.' }
+}
+# The outer Wii disc header holds the retail revision. The partition boot.bin can differ.
+$boot = [IO.File]::ReadAllBytes((Join-Path $Disc 'disc\header.bin'))
+if ($boot.Length -lt 8) { throw 'The Wii disc header is incomplete.' }
+$id = [Text.Encoding]::ASCII.GetString($boot, 0, 6)
+if ($id -ne $game.id -or $boot[7] -ne $game.revision) {
+  throw "Expected $($game.id) Rev $($game.revision), found $id Rev $($boot[7])."
+}
+
+# Prefer this player's profile, and use the upstream seed on the first build.
+$titleData = "$runtime\recomp\build\title-data\$($game.title_folder)"
+$playerData = "$play\title-data\$($game.title_folder)"
+New-Item -ItemType Directory -Force $titleData | Out-Null
+foreach ($file in 'profile.txt', 'discovered.txt', 'shaders.bin') {
+  if (Test-Path -LiteralPath "$playerData\$file") {
+    Copy-Item -LiteralPath "$playerData\$file" -Destination $titleData -Force
   }
 }
-$add =@("$runtime\recomp\tools\add_game.py", $Disc)
-if ($game.fifo_breakpoints) { $add += "--fifo-breakpoints" }
-& $python @add
-if ($LASTEXITCODE) { throw "Building the game failed; see the messages above" }
-
-$extracted = Get-ChildItem "$runtime\recomp" -Directory -Filter "build-*" | Where-Object { Test-Path "$($_.FullName)\disc\sys\boot.bin" } | Select-Object -First 1
-if ($extracted) {
-  $id = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$($extracted.FullName)\disc\sys\boot.bin")[0..5])
-  if ($id -ne $game.id) { Write-Warning "Your disc is $id; this repository was tested with $($game.id). It may still work." }
+if (-not (Test-Path -LiteralPath "$titleData\profile.txt")) {
+  Copy-Item -LiteralPath "$PSScriptRoot\profile.txt" -Destination $titleData
 }
+$arguments = @("$runtime\recomp\tools\add_game.py", $Disc, '--jobs', $Jobs)
+if ($game.fifo_breakpoints) { $arguments += '--fifo-breakpoints' }
+if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.35 Translating and compiling the game' }
+& $python @arguments
+if ($LASTEXITCODE) { throw 'Building the game failed. See the compiler output above.' }
 
-# 4. A folder you can play from: the console, the libraries it loads, the game and a starter.
-$play = "$here\play"
-New-Item -ItemType Directory -Force "$play\games" | Out-Null
-Copy-Item "$runtime\recomp\build\wii-recomp.exe" $play -Force
-$skip = "kernel32|user32|gdi32|shell32|advapi32|ole32|oleaut32|winmm|ws2_32|vulkan-1|setupapi|imm32|version|ntdll|msvcrt|hid|cfgmgr32|dwmapi|uxtheme|bcrypt|opengl32|api-ms-"
-$queue = [Collections.Generic.Queue[string]]::new(); $queue.Enqueue("$play\wii-recomp.exe"); $seen = @{}
+$bin = Join-Path $msys 'clang64\bin'
+$objdump = Join-Path $bin 'llvm-objdump.exe'
+if (-not (Test-Path -LiteralPath $objdump)) { $objdump = Join-Path $bin 'objdump.exe' }
+$exe = "$runtime\recomp\build\wii-recomp.exe"
+$queue = [Collections.Generic.Queue[string]]::new()
+$queue.Enqueue($exe)
+$queue.Enqueue("$runtime\recomp\build-$id\title.dll")
+$libraries = @{}
 while ($queue.Count) {
-  $file = $queue.Dequeue()
-  foreach ($line in (& "$msys\clang64\bin\objdump.exe" -p $file | Select-String "DLL Name: (.+)$")) {
+  $imports = & $objdump -p $queue.Dequeue()
+  if ($LASTEXITCODE) { throw 'Could not inspect native binaries for DLL dependencies.' }
+  foreach ($line in ($imports | Select-String 'DLL Name:\s*(.+)$')) {
     $dll = $line.Matches[0].Groups[1].Value.Trim()
-    if ($seen[$dll.ToLower()] -or $dll -match "^($skip)" -or -not (Test-Path "$msys\clang64\bin\$dll")) { continue }
-    $seen[$dll.ToLower()] = 1
-    Copy-Item "$msys\clang64\bin\$dll" $play -Force
-    $queue.Enqueue("$msys\clang64\bin\$dll")
+    $library = Join-Path $bin $dll
+    if ($dll -ieq 'vulkan-1.dll' -or $libraries.ContainsKey($dll) -or -not (Test-Path -LiteralPath $library)) { continue }
+    $libraries[$dll] = $library
+    $queue.Enqueue($library)
   }
 }
-Copy-Item "$runtime\games\$($game.id).wrd" "$play\games\" -Force -ErrorAction SilentlyContinue
-if (-not (Test-Path "$play\games\$($game.id).wrd")) { Copy-Item (Get-ChildItem "$runtime\games\*.wrd" | Select-Object -First 1).FullName "$play\games\" -Force }
-$image = (Get-ChildItem "$play\games\*.wrd" | Select-Object -First 1).Name
-Set-Content "$play\Play.bat" "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" wii-recomp.exe `"games\$image`"`r`n" -Encoding ASCII
-Write-Host ""
-Write-Host "Done. Start the game with $play\Play.bat"
-Write-Host "Controls are set in $play\controllers.ini (written on the first start)."
+
+New-Item -ItemType Directory -Force "$play\games" | Out-Null
+$image = "$play\games\$id.wrd"
+$source = Get-Item -LiteralPath "$runtime\games\$id.wrd"
+Copy-Item -LiteralPath $source.FullName -Destination "$image.partial" -Force
+Move-Item -LiteralPath "$image.partial" -Destination $image -Force
+Copy-Item -LiteralPath $exe -Destination $play -Force
+foreach ($library in $libraries.Values) { Copy-Item -LiteralPath $library -Destination $play -Force }
+if ($env:RECOMPLAUNCHER) { Write-Host 'progress 1 Build complete' }
+Write-Host "Build ready. Start with Play.bat from the project folder."

@@ -1,0 +1,163 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Mario Party 8 – Native PC Beta",
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "vulkan": "1.1"
+      }
+    }
+  },
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Mario Party 8 (Europe, Rev 1, RM8P01)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "rvz",
+            "iso",
+            "wbfs",
+            "wia",
+            "gcz",
+            "ciso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "RM8P01"
+        ]
+      }
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Setup-RecompLauncher.bat"
+    ],
+    "args": [
+      "{input:game}"
+    ],
+    "done": [
+      "{data}/play/wii-recomp.exe",
+      "{data}/play/games/RM8P01.wrd"
+    ]
+  },
+  "start": {
+    "program": [
+      "Play.bat"
+    ]
+  },
+  "saves": [
+    "{data}/play/saves",
+    "{data}/play/controllers.ini"
+  ],
+  "config": [
+    {
+      "format": "json",
+      "file": [
+        {
+          "path": "{data}/settings.json"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "render-scale",
+      "label": "Internal render scale",
+      "help": "Higher values sharpen 3D graphics and increase GPU load.",
+      "defaults": {
+        "renderScale": "\"2\""
+      },
+      "choices": [
+        {
+          "label": "1× (Wii)",
+          "set": {
+            "renderScale": "\"1\""
+          }
+        },
+        {
+          "label": "1.5×",
+          "set": {
+            "renderScale": "\"3/2\""
+          }
+        },
+        {
+          "label": "2×",
+          "set": {
+            "renderScale": "\"2\""
+          }
+        },
+        {
+          "label": "2.5×",
+          "set": {
+            "renderScale": "\"5/2\""
+          }
+        },
+        {
+          "label": "3×",
+          "set": {
+            "renderScale": "\"3\""
+          }
+        },
+        {
+          "label": "4×",
+          "set": {
+            "renderScale": "\"4\""
+          }
+        }
+      ]
+    },
+    {
+      "id": "display-mode",
+      "label": "Display mode",
+      "defaults": {
+        "displayMode": "\"windowed\""
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "displayMode": "\"windowed\""
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "displayMode": "\"fullscreen\""
+          }
+        }
+      ]
+    },
+    {
+      "id": "fps-log",
+      "label": "Frame rate logging",
+      "advanced": true,
+      "defaults": {
+        "logFrameRate": "false"
+      },
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "logFrameRate": "false"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "logFrameRate": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "looks": {
+    "graphics": "vulkan",
+    "lines": 480
+  }
+}

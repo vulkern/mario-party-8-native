@@ -8,3 +8,6 @@ play/
 *.gcz
 *.ciso
 *.wrd
+recompdata/
+settings.json
+dist/

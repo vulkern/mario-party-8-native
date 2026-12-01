@@ -1,13 +1,17 @@
 # Mario Party 8 – native PC version (Windows and Linux)
 
 A native build of **Mario Party 8** for Windows and Linux PCs, made by static recompilation:
-the game's PowerPC code is translated to C and compiled for your PC, so there is no emulator
-and no PowerPC interpreter at run time. The Wii's hardware (graphics on Vulkan, sound, disc,
+the game's PowerPC code is translated to C and compiled for your PC. The runtime
+can interpret PowerPC addresses that it has not yet translated. The Wii's hardware (graphics on Vulkan, sound, disc,
 storage, controllers) is provided by the [wii-recomp runtime](https://github.com/SirWinstonChurchillTheFirst/wii-recomp).
 
 > [!IMPORTANT]
 > **No game code or data is in this repository or anywhere it downloads.** You need your own
 > disc image of the game, dumped from your own disc. The translation runs on your PC.
+
+This fork adds a Windows setup for RecompLauncher, resolution presets, and local
+build fixes. The original Mario Party 8 port is maintained in
+[SirWinstonChurchillTheFirst/mario-party-8-native](https://github.com/SirWinstonChurchillTheFirst/mario-party-8-native).
 
 ## Status
 
@@ -50,11 +54,39 @@ takes a few minutes and needs about twice the disc image's size in free space.
 
 ```powershell
 .\setup-windows.ps1 -Disc "D:\path\to\your\game.rvz"
-.\play\Play.bat
+.\Play.bat
 ```
 
 It installs [MSYS2](https://www.msys2.org) with winget if it's missing (for the compiler), and
-needs Python 3 and Git.
+needs Python 3 and Git. Windows setup checks the disc ID and revision and currently accepts
+`RM8P01` (PAL, Rev 1). It reads RVZ directly. Allow around 12 GB of workspace for extraction,
+native code and the playable image. Subsequent builds reuse the extraction for the same image.
+
+### Windows graphics settings
+
+Create `settings.json` beside `Play.bat` to change settings locally:
+
+```json
+{
+  "renderScale": "2",
+  "displayMode": "windowed",
+  "logFrameRate": false
+}
+```
+
+Render scale is measured against the original Wii render size. Available values are
+`"1"`, `"3/2"`, `"2"`, `"5/2"`, `"3"`, and `"4"`. The runtime fits the scaled
+image to the window or monitor. Use `"fullscreen"` to start in full screen.
+PAL gameplay uses the original 50 Hz timing. FPS logging writes the actual presentation
+rate to the console. To diagnose paths that still require PowerPC interpretation, set
+`WII_RECOMP_NATIVE_ONLY=1` before launching. The session stops at the first missing native address.
+
+### RecompLauncher
+
+The Windows setup archive contains the scripts, runtime pin, and launcher manifest.
+It builds each player's game locally from their disc image. The manifest connects the
+disc picker, setup, graphics settings, and save paths. In RecompLauncher's Developer
+tools, use **Add a build** to test the extracted archive.
 
 **Linux (x86-64)** – Debian/Ubuntu and relatives:
 
@@ -85,8 +117,9 @@ Wii Remote pointer (the default): mouse points, Enter is A, Backspace is B.
 
 Disclosed openly: the Windows port of the runtime, the fixes this game needed and the scripts in
 this repository were written with an AI coding assistant (Claude, by Anthropic) under the
-author's direction, and tested by running the game on real hardware as described above. The
-runtime it builds on, wii-recomp, is itself developed with AI assistance.
+author's direction, and tested by running the game on real hardware as described above.
+The Windows setup and launcher integration use Codex assistance. The upstream runtime
+is itself developed with AI assistance.
 
 ## Support
 

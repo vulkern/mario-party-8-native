@@ -1,0 +1,37 @@
+param(
+  [string]$DataRoot
+)
+$ErrorActionPreference = 'Stop'
+if (-not $DataRoot) { $DataRoot = $env:RECOMPLAUNCHER_DATA }
+if (-not $DataRoot) { $DataRoot = $PSScriptRoot }
+$game = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'game.json') -Raw | ConvertFrom-Json
+$play = Join-Path $DataRoot 'play'
+$image = Join-Path $play "games\$($game.id).wrd"
+$exe = Join-Path $play 'wii-recomp.exe'
+if (-not ((Test-Path -LiteralPath $exe -PathType Leaf) -and (Test-Path -LiteralPath $image -PathType Leaf))) {
+  throw 'Run setup-windows.ps1 with your disc image before playing.'
+}
+
+$settingsPath = Join-Path $DataRoot 'settings.json'
+$settings = if (Test-Path -LiteralPath $settingsPath) {
+  Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json
+}
+if (-not $env:WII_RECOMP_SCALE) {
+  $scale = if ($null -ne $settings.renderScale) { [string]$settings.renderScale } else { '2' }
+  if ($scale -notin @('1', '3/2', '2', '5/2', '3', '4')) { throw "Unsupported render scale in settings.json: $scale" }
+  $env:WII_RECOMP_SCALE = $scale
+}
+if (-not $env:WII_RECOMP_FULLSCREEN -and
+    ($settings.displayMode -eq 'fullscreen' -or ($null -eq $settings.displayMode -and $env:RECOMPLAUNCHER_MODE -eq 'bigpicture'))) {
+  $env:WII_RECOMP_FULLSCREEN = '1'
+}
+if (-not $env:WII_RECOMP_FPS_LOG -and $settings.logFrameRate -eq $true) { $env:WII_RECOMP_FPS_LOG = '1' }
+
+Push-Location -LiteralPath $play
+try {
+  & $exe $image
+  $result = $LASTEXITCODE
+} finally {
+  Pop-Location
+}
+exit $result
