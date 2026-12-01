@@ -232,10 +232,13 @@ fn generated_rust_executes_a_synthetic_region() {
     for (field, value) in [
         (0x00, 0x100u32),
         (0x04, 0x10c),
+        (0x08, 0x118),
         (0x48, BASE),
         (0x4c, BASE + 0x1000),
+        (0x50, BASE + 0x2000),
         (0x90, 12),
         (0x94, 12),
+        (0x98, 12),
         (0xe0, BASE),
     ] {
         image[field..field + 4].copy_from_slice(&value.to_be_bytes());
@@ -247,6 +250,9 @@ fn generated_rust_executes_a_synthetic_region() {
         d(14, 3, 0, 7),
         0x4e80_0020, // blr
         d(14, 3, 0, 11),
+        0x4c00_0064,                       // rfi
+        31 << 26 | (5 << 21) | (146 << 1), // mtmsr r5
+        d(14, 4, 0, 5),                    // continue after mtmsr
     ]));
     fs::write(&linked_dol, image).unwrap();
     let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
@@ -263,7 +269,7 @@ fn generated_rust_executes_a_synthetic_region() {
         .arg("--dol-entry")
         .arg(&linked_dol)
         .arg(&linked)
-        .args(["80004008", "80005008"])
+        .args(["80004008", "80005008", "80006000", "80006004"])
         .output()
         .unwrap();
     assert!(
@@ -324,6 +330,17 @@ fn generated_rust_executes_a_synthetic_region() {
         r#"
 mod generated;
 mod linked;
+
+struct WiiCodeMap;
+
+impl linked::Bus for WiiCodeMap {
+    fn code_address(&self, pc: u32, relocation_enabled: bool) -> u32 {
+        if !relocation_enabled && pc < 0x01800000 { pc | 0x80000000 } else { pc }
+    }
+
+    fn read(&mut self, _: u32, _: u8) -> Option<u32> { None }
+    fn write(&mut self, _: u32, _: u8, _: u32) -> bool { false }
+}
 mod devices;
 mod floats;
 use generated::{Exit, State, run};
@@ -652,6 +669,31 @@ fn main() {
     state.ctr = 0x80005008;
     assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Outside(0x8000500c));
     assert_eq!(state.r[3], 11);
+
+    let mut state = linked::State {
+        pc: 0x80006000,
+        msr: 0x20,
+        srr0: 0x4000,
+        ..Default::default()
+    };
+    let mut map = WiiCodeMap;
+    assert_eq!(
+        linked::run_with_bus(&mut state, &mut map, 10),
+        linked::Exit::Unsupported { pc: 0x4004, word: 0x44000000 },
+    );
+    assert_eq!(state.lr, 0x4004);
+    assert_eq!(state.r[3], 7);
+
+    state.pc = 0x6000;
+    state.srr0 = 0x80006004;
+    state.srr1 = 0x20;
+    state.r[5] = 0x20;
+    assert_eq!(
+        linked::run_with_bus(&mut state, &mut map, 3),
+        linked::Exit::Outside(0x8000600c),
+    );
+    assert_eq!(state.r[4], 5);
+    assert!(state.instruction_relocation_enabled());
 
     let mut state = devices::State { pc: 0x80004000, msr: 0x20, ..Default::default() };
     state.r[5] = 0x12348000;

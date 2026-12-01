@@ -73,7 +73,10 @@ completes immediately in the coherent RAM model. Locked-cache block zeroing
 uses the aligned Wii cache bank and requires the HID2 enable bit. Device-ordering
 and cache maintenance instructions notify the bus. The boot probe uses a
 coherent RAM model with fixed aliases; general BAT translation and hardware
-cache timing are outside that model. The guest time base advances at 60.75 MHz
+cache timing are outside that model. With instruction relocation disabled,
+the probe looks up compiled code for physical MEM1 and MEM2 addresses under
+their cached aliases. PC, link addresses and relative branches keep the
+actual execution address through the switch. The guest time base advances at 60.75 MHz
 on a monotonic host clock. Guest writes change the guest counter without
 affecting device time. The production launcher still uses the hybrid host.
 Unsupported instructions

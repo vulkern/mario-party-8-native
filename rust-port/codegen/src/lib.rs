@@ -102,6 +102,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
             Ok(falls_through) => {
                 if falls_through
                     || word == 0x4400_0002
+                    || word & 0xfc1f_ffff == 0x7c00_0124
                     || word & 1 != 0 && matches!(word >> 26, 16 | 18 | 19)
                 {
                     pending.insert(address.wrapping_add(4));
@@ -140,7 +141,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                 dispatcher_end(&mut source);
             }
             pages.push(page);
-            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {{\n    loop {{\n        if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n        match state.pc {{").unwrap();
+            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {{\n    loop {{\n        if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n        match state.code_address(bus) {{").unwrap();
         }
         match instruction {
             Ok((body, falls_through)) => write_arm(&mut source, address, &body, falls_through),
@@ -154,7 +155,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
     write_exception_dispatch(&mut source);
     writeln!(
         source,
-        "        let page = state.pc >> {PAGE_SHIFT};\n        let result = match page {{"
+        "        let page = state.code_address(bus) >> {PAGE_SHIFT};\n        let result = match page {{"
     )
     .unwrap();
     for page in pages {
@@ -164,7 +165,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
         )
         .unwrap();
     }
-    writeln!(source, "            _ => return Exit::Outside(state.pc),\n        }};\n        match result {{\n            Exit::Outside(address) if address >> {PAGE_SHIFT} != page || state.at_exception_vector() => continue,\n            _ => return result,\n        }}\n    }}\n}}").unwrap();
+    writeln!(source, "            _ => return Exit::Outside(state.pc),\n        }};\n        match result {{\n            Exit::Outside(_) if state.code_address(bus) >> {PAGE_SHIFT} != page || state.at_exception_vector() => continue,\n            _ => return result,\n        }}\n    }}\n}}").unwrap();
     Ok(source)
 }
 
@@ -184,7 +185,7 @@ fn module_start() -> String {
         "    let budget = &mut budget;\n    loop {\n",
     ));
     write_exception_dispatch(&mut source);
-    source.push_str("        match state.pc {\n");
+    source.push_str("        match state.code_address(bus) {\n");
     source
 }
 
@@ -203,14 +204,13 @@ fn write_arm(source: &mut String, address: u32, body: &str, falls_through: bool)
     ).unwrap();
     source.push_str(body);
     if falls_through {
-        let next = address.wrapping_add(4);
-        writeln!(source, "                state.pc = {next:#010x};").unwrap();
+        source.push_str("                state.pc = state.pc.wrapping_add(4);\n");
     }
     source.push_str("            }\n");
 }
 
 fn dispatcher_end(source: &mut String) {
-    source.push_str("            address => return Exit::Outside(address),\n        }\n    }\n}\n");
+    source.push_str("            _ => return Exit::Outside(state.pc),\n        }\n    }\n}\n");
 }
 
 fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
@@ -227,7 +227,6 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
     } else {
         format!("state.r[{ra}]")
     };
-    let next = address.wrapping_add(4);
     let indexed_transfer = match extended & !32 {
         23 => Some(32),  // lwzx
         87 => Some(34),  // lbzx
@@ -254,7 +253,7 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
 
     match opcode {
         17 if word == 0x4400_0002 => {
-            line!("state.enter_system_call({next:#010x});");
+            line!("state.enter_system_call(state.pc.wrapping_add(4));");
             line!("continue;");
             return Ok(false);
         }
@@ -440,9 +439,10 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
         }
         31 if extended == 146 && word & 0x001f_f801 == 0 => {
             line!("state.msr = state.r[{rs}];");
-            line!("state.pc = {next:#010x};");
+            line!("state.pc = state.pc.wrapping_add(4);");
             line!("bus.machine_state_changed(state);");
-            line!("if state.pc != {next:#010x} {{ continue; }}");
+            line!("continue;");
+            return Ok(false);
         }
         31 if matches!(extended, 339 | 371 | 467) && word & 1 == 0 => {
             let number = (rb << 5) | ra;
@@ -776,23 +776,23 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             }
         }
         16 => {
-            let destination = branch_target(address, word, 0xfffc, 16);
+            let destination = branch_expression(word, 0xfffc, 16);
             if word & 1 != 0 {
-                line!("state.lr = {next:#010x};");
+                line!("state.lr = state.pc.wrapping_add(4);");
             }
             line!("if branch_taken(state, {rs}, {ra}) {{");
-            line!("    state.pc = {destination:#010x};");
+            line!("    state.pc = {destination};");
             line!("    continue;");
             line!("}}");
         }
         18 => {
-            let destination = branch_target(address, word, 0x03ff_fffc, 26);
+            let destination = branch_expression(word, 0x03ff_fffc, 26);
             if word & 1 != 0 {
-                line!("state.lr = {next:#010x};");
+                line!("state.lr = state.pc.wrapping_add(4);");
             }
             // This arm always transfers control. Leave the fall-through
             // assignment out so `rustc -D warnings` can compile the output.
-            line!("state.pc = {destination:#010x};");
+            line!("state.pc = {destination};");
             line!("continue;");
             return Ok(false);
         }
@@ -840,7 +840,7 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             let target = if extended == 16 { "lr" } else { "ctr" };
             line!("let destination = state.{target} & !3;");
             if word & 1 != 0 {
-                line!("state.lr = {next:#010x};");
+                line!("state.lr = state.pc.wrapping_add(4);");
             }
             if rs & 20 == 20 {
                 line!("state.pc = destination;");
@@ -858,13 +858,26 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
 }
 
 fn branch_target(address: u32, word: u32, mask: u32, bits: u32) -> u32 {
-    let shift = 32 - bits;
-    let displacement = ((((word & mask) << shift) as i32) >> shift) as u32;
+    let displacement = branch_displacement(word, mask, bits);
     if word & 2 != 0 {
         displacement
     } else {
         address.wrapping_add(displacement)
     }
+}
+
+fn branch_expression(word: u32, mask: u32, bits: u32) -> String {
+    let displacement = branch_displacement(word, mask, bits);
+    if word & 2 != 0 {
+        format!("{displacement:#010x}")
+    } else {
+        format!("state.pc.wrapping_add({displacement:#010x})")
+    }
+}
+
+fn branch_displacement(word: u32, mask: u32, bits: u32) -> u32 {
+    let shift = 32 - bits;
+    ((((word & mask) << shift) as i32) >> shift) as u32
 }
 
 fn emit_compare(source: &mut String, field: u32, lhs: &str, rhs: &str) {

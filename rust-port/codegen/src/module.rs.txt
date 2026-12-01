@@ -20,6 +20,15 @@ pub struct State {
 
 #[allow(dead_code)]
 impl State {
+    fn code_address(&self, bus: &impl Bus) -> u32 {
+        bus.code_address(self.pc, self.instruction_relocation_enabled())
+    }
+
+    pub fn instruction_relocation_enabled(&self) -> bool {
+        const MSR_IR: u32 = 0x20;
+        self.msr & MSR_IR != 0
+    }
+
     fn xer(&self) -> u32 {
         (u32::from(self.summary_overflow) << 31)
             | (u32::from(self.overflow) << 30)
@@ -99,6 +108,12 @@ pub enum Maintenance {
 /// Multi-byte values are presented in guest byte order as integers.
 #[allow(dead_code)] // A generated module may use only some bus operations.
 pub trait Bus {
+    /// Locate the compiled code for the current PC. A system can map an
+    /// executable alias while the CPU retains the original address in PC and LR.
+    fn code_address(&self, pc: u32, _relocation_enabled: bool) -> u32 {
+        pc
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
 

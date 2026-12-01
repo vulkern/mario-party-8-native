@@ -9,6 +9,13 @@ use mp8_disc::{loader::Dol, machine::BootMachine};
 struct System(BootMachine);
 
 impl Bus for System {
+    fn code_address(&self, pc: u32, relocation_enabled: bool) -> u32 {
+        match (relocation_enabled, pc) {
+            (false, 0x0000_0000..=0x017f_ffff | 0x1000_0000..=0x13ff_ffff) => pc | 0x8000_0000,
+            _ => pc,
+        }
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         self.0.read(address, bytes)
     }
@@ -85,17 +92,20 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for count in 0..limit {
         let start_pc = state.pc;
+        let start_code = bus.code_address(start_pc, state.instruction_relocation_enabled());
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
         let reason = match exit {
             Exit::Budget => continue,
             Exit::Outside(address) => {
+                let code_address =
+                    bus.code_address(address, state.instruction_relocation_enabled());
                 if let Some(file) = discovery
-                    && dol.text_range(address, 4).is_ok()
-                    && let Ok(bytes) = dol.text_range(start_pc, 4)
+                    && dol.text_range(code_address, 4).is_ok()
+                    && let Ok(bytes) = dol.text_range(start_code, 4)
                 {
                     let word = u32::from_be_bytes(bytes.try_into().unwrap());
-                    if word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 528) {
-                        std::fs::write(file, format!("{address:08x}\n"))?;
+                    if word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 50 | 528) {
+                        std::fs::write(file, format!("{code_address:08x}\n"))?;
                     }
                 }
                 format!("untranslated PC {address:#010x}")
