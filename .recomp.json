@@ -8,7 +8,7 @@
     "revision": "Rev 1",
     "serial": "RM8P01"
   },
-  "project": "Mario Party 8 native PC build",
+  "project": "Mario Party 8 Native PC",
   "status": "in-progress",
   "targets": [
     "Windows",
@@ -18,11 +18,15 @@
   "approach": "Static recompilation of the disc's own code on the player's PC; bring your own disc, no game files distributed.",
   "maintainers": [
     {
-      "name": "SirWinstonChurchillTheFirst",
-      "link": "https://github.com/SirWinstonChurchillTheFirst"
+      "name": "vulkern",
+      "link": "https://github.com/vulkern"
     }
   ],
   "links": [
+    {
+      "label": "Upstream port",
+      "url": "https://github.com/SirWinstonChurchillTheFirst/mario-party-8-native"
+    },
     {
       "label": "Runtime",
       "url": "https://github.com/SirWinstonChurchillTheFirst/wii-recomp"
@@ -32,5 +36,5 @@
       "url": "https://ko-fi.com/krogger"
     }
   ],
-  "notes": "Reaches the Minigame Tent and Free Play Arcade; the pointer follows the remote at once. The European disc runs at 50 Hz, as on a real Wii (it has no 60 Hz mode). Tested on Windows 11 by playing into the first real scene; on the Linux mini PC through the title to the file select. Known problem on the mini PC: after a save file was chosen the game once stopped responding (memory faults in the log); not yet reproduced or explained. Built with AI assistance (Claude)."
+  "notes": "Windows launcher and setup beta. Tested with PAL revision 1. The Windows build has reached the title screen and save selection. Full-game compatibility and higher native frame rates remain unverified."
 }

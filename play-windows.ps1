@@ -40,6 +40,12 @@ if (-not $env:WII_RECOMP_WINDOW_SIZE -and $settings.customWindow -eq $true -and
 if (-not $env:WII_RECOMP_WINDOW_FILTER -and $settings.windowFilter -eq 'nearest') {
   $env:WII_RECOMP_WINDOW_FILTER = 'nearest'
 }
+if (-not $env:WII_RECOMP_WINDOW_ASPECT -and $settings.windowAspect -eq 'stretch') {
+  $env:WII_RECOMP_WINDOW_ASPECT = 'stretch'
+}
+if (-not $env:WII_RECOMP_FULLSCREEN_MODE -and "$($settings.fullscreenMode)" -match '^[0-9]{3,4}x[0-9]{3,4}@[0-9]{2,3}$') {
+  $env:WII_RECOMP_FULLSCREEN_MODE = [string]$settings.fullscreenMode
+}
 if (-not $env:WII_RECOMP_DISPLAY_LIMIT -and $settings.capDisplay -eq $true -and
     "$($settings.displayLimit)" -match '^[0-9]{2,3}$' -and [int]$settings.displayLimit -ge 30 -and [int]$settings.displayLimit -le 240) {
   $env:WII_RECOMP_DISPLAY_LIMIT = [string]$settings.displayLimit

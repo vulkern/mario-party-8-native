@@ -1,0 +1,86 @@
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -29,11 +29,16 @@
+ static int frame_width, frame_height;
+ static int picture_aspect_width = 4, picture_aspect_height = 3;
+ static int custom_size;
++#ifdef _WIN32
++static int stretch_picture;
++#else
++static int stretch_picture = 1;
++#endif
+ 
+ void window_picture_rect(int width, int height, int *left, int *top, int *picture_width, int *picture_height) {
+   *picture_width = width;
+   *picture_height = height;
+-  if (custom_size) {
++  if (!stretch_picture) {
+     if (width * picture_aspect_height > height * picture_aspect_width)
+       *picture_width = height * picture_aspect_width / picture_aspect_height;
+     else
+@@ -76,14 +81,46 @@
+   return glfwGetPrimaryMonitor();
+ }
+ 
++// Only switch to a mode the monitor advertises. Moving to a different
++// display or changing drivers can make a previously saved mode unavailable.
++static const GLFWvidmode *fullscreen_mode(GLFWmonitor *monitor) {
++  const GLFWvidmode *desktop = glfwGetVideoMode(monitor);
++#ifdef _WIN32
++  const char *asked = getenv("WII_RECOMP_FULLSCREEN_MODE");
++  if (asked && *asked) {
++    unsigned width, height, refresh;
++    char tail;
++    if (sscanf(asked, "%4ux%4u@%3u%c", &width, &height, &refresh, &tail) == 3) {
++      int count = 0;
++      const GLFWvidmode *modes = glfwGetVideoModes(monitor, &count), *chosen = NULL;
++      int best_difference = 2;
++      for (int i = 0; i < count; ++i) {
++        const GLFWvidmode *mode = &modes[i];
++        if ((unsigned)mode->width != width || (unsigned)mode->height != height ||
++            (desktop && (mode->redBits != desktop->redBits || mode->greenBits != desktop->greenBits || mode->blueBits != desktop->blueBits))) continue;
++        int difference = abs(mode->refreshRate - (int)refresh);
++        if (difference < best_difference) {
++          chosen = mode;
++          best_difference = difference;
++        }
++      }
++      if (chosen) return chosen;
++    }
++    fprintf(stderr, "window: fullscreen mode %s unavailable, using desktop\n", asked);
++  }
++#endif
++  return desktop;
++}
++
+ static void set_fullscreen(int on) {
+   if (on == fullscreen) return;
+   if (on) {
+     glfwGetWindowPos(window, &windowed_x, &windowed_y);
+     glfwGetWindowSize(window, &windowed_width, &windowed_height);
+     GLFWmonitor *monitor = monitor_of_window();
+-    const GLFWvidmode *mode = monitor ? glfwGetVideoMode(monitor) : 0;
++    const GLFWvidmode *mode = monitor ? fullscreen_mode(monitor) : 0;
+     if (!mode) return;
++    fprintf(stderr, "window: fullscreen %dx%d at %d Hz\n", mode->width, mode->height, mode->refreshRate);
+     glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height, mode->refreshRate);
+     glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_HIDDEN);
+   } else {
+@@ -198,6 +235,8 @@
+   picture_aspect_height = widescreen ? 9 : 3;
+   int width = WINDOW_HEIGHT * picture_aspect_width / picture_aspect_height, height = WINDOW_HEIGHT;
+ #ifdef _WIN32
++  const char *aspect = getenv("WII_RECOMP_WINDOW_ASPECT");
++  stretch_picture = aspect && aspect[0] == 's';
+   const char *size = getenv("WII_RECOMP_WINDOW_SIZE");
+   unsigned requested_width, requested_height;
+   char tail;
+@@ -211,7 +250,7 @@
+ #endif
+   window = glfwCreateWindow(width, height, "Wii Recomp", 0, 0);
+   if (!window) { fprintf(stderr, "stop: no window\n"); exit(10); }
+-  if (!custom_size) glfwSetWindowAspectRatio(window, picture_aspect_width, picture_aspect_height);
++  if (!custom_size && !stretch_picture) glfwSetWindowAspectRatio(window, picture_aspect_width, picture_aspect_height);
+   glfwSetKeyCallback(window, on_key);
+   glfwSetCursorPosCallback(window, on_mouse_move);
+   glfwSetMouseButtonCallback(window, on_mouse_button);

@@ -137,7 +137,7 @@
       "id": "window-size",
       "group": "Display",
       "label": "Window size",
-      "help": "The Wii picture keeps its aspect ratio. Fullscreen uses the desktop resolution.",
+      "help": "Window dimensions in pixels. To select a fullscreen video mode, use the desktop launcher.",
       "defaults": {
         "customWindow": "false"
       },
@@ -202,6 +202,29 @@
             "customWindow": "true",
             "windowWidth": "3840",
             "windowHeight": "2160"
+          }
+        }
+      ]
+    },
+    {
+      "id": "window-aspect",
+      "group": "Display",
+      "label": "Aspect ratio",
+      "help": "Keep the original Wii proportions or stretch the picture to fill the screen.",
+      "defaults": {
+        "windowAspect": "\"original\""
+      },
+      "choices": [
+        {
+          "label": "Original Wii aspect",
+          "set": {
+            "windowAspect": "\"original\""
+          }
+        },
+        {
+          "label": "Stretch to fill",
+          "set": {
+            "windowAspect": "\"stretch\""
           }
         }
       ]
