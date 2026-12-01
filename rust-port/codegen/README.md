@@ -22,7 +22,10 @@ The subset covers `addi`, `addis`, `add` without overflow update,
 mode, integer byte, halfword and word loads and stores with base-update forms,
 rotates and masks, LR/CTR and condition-register transfers, and both direct
 and indirect branches. Loads and stores use big-endian guest data and a bounded
-RAM slice. The caller owns all guest memory mappings. Unsupported instructions
+RAM slice with `run`, or a caller-provided `Bus` with `run_with_bus`.
+The bus can route accesses to guest devices and receives an instruction-boundary
+callback after a machine-state register write. Its interrupt and address
+translation behavior belongs to the caller. Unsupported instructions
 abort translation and report the word and guest address.
 
 DOL input accepts a byte range from one executable text section. Use a guest

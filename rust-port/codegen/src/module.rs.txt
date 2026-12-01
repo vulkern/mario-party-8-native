@@ -5,6 +5,7 @@ pub struct State {
     pub lr: u32,
     pub ctr: u32,
     pub cr: u32,
+    pub msr: u32,
     pub summary_overflow: bool,
 }
 
@@ -34,9 +35,53 @@ fn branch_taken(state: &mut State, options: u32, bit: u32) -> bool {
     count_matches && condition_matches
 }
 
+/// The generated CPU accesses guest RAM and devices through this interface.
+/// Multi-byte values are presented in guest byte order as integers.
+#[allow(dead_code)] // A generated module may use only some bus operations.
+pub trait Bus {
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
+
+    /// Called after `mtmsr`. PC points to the next instruction. A system
+    /// implementing interrupts can update registers and redirect execution.
+    fn machine_state_changed(&mut self, _state: &mut State) {}
+}
+
 #[allow(dead_code)]
-fn memory_index(address: u32, base: u32, bytes: usize, length: usize) -> Option<usize> {
+pub fn run(state: &mut State, memory: &mut [u8], memory_base: u32, budget: usize) -> Exit {
+    run_with_bus(state, &mut FlatRam { memory, base: memory_base }, budget)
+}
+
+#[allow(dead_code)]
+struct FlatRam<'a> {
+    memory: &'a mut [u8],
+    base: u32,
+}
+
+impl Bus for FlatRam<'_> {
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        let (start, width) = memory_range(address, self.base, bytes, self.memory.len())?;
+        let mut word = [0; 4];
+        word[4 - width..].copy_from_slice(&self.memory[start..start + width]);
+        Some(u32::from_be_bytes(word))
+    }
+
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        let Some((start, width)) = memory_range(address, self.base, bytes, self.memory.len()) else {
+            return false;
+        };
+        self.memory[start..start + width].copy_from_slice(&value.to_be_bytes()[4 - width..]);
+        true
+    }
+}
+
+#[allow(dead_code)]
+fn memory_range(address: u32, base: u32, bytes: u8, length: usize) -> Option<(usize, usize)> {
+    let width = match bytes {
+        1 | 2 | 4 => usize::from(bytes),
+        _ => return None,
+    };
     let start = usize::try_from(address.checked_sub(base)?).ok()?;
-    address.checked_add((bytes - 1) as u32)?;
-    (start.checked_add(bytes)? <= length).then_some(start)
+    address.checked_add(u32::from(bytes - 1))?;
+    (start.checked_add(width)? <= length).then_some((start, width))
 }

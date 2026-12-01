@@ -99,6 +99,22 @@ fn generated_rust_executes_a_synthetic_region() {
     let fixture = Fixture(path);
     let rust = fixture.0.join("generated.rs");
     let harness = fixture.0.join("harness.rs");
+    fs::write(
+        fixture.0.join("devices.rs"),
+        translate(
+            &encode(&[
+                (31 << 26) | (3 << 21) | (83 << 1),  // mfmsr r3
+                (31 << 26) | (5 << 21) | (146 << 1), // mtmsr r5
+                d(36, 3, 6, 0),                      // skipped by interrupt entry
+                d(44, 5, 6, 2),                      // sth r5,2(r6)
+                d(42, 7, 6, 4),                      // lha r7,4(r6)
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
     let linked = fixture.0.join("linked.rs");
     let linked_dol = fixture.0.join("linked.dol");
     let mut image = vec![0u8; 0x100];
@@ -197,7 +213,34 @@ fn generated_rust_executes_a_synthetic_region() {
         r#"
 mod generated;
 mod linked;
+mod devices;
 use generated::{Exit, State, run};
+
+#[derive(Default)]
+struct DeviceBus {
+    writes: Vec<(u32, u8, u32)>,
+    interrupt_checks: u32,
+}
+
+impl devices::Bus for DeviceBus {
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        assert_eq!((address, bytes), (0xcc000004, 2));
+        Some(0x8002)
+    }
+
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        self.writes.push((address, bytes, value));
+        true
+    }
+
+    fn machine_state_changed(&mut self, state: &mut devices::State) {
+        assert_eq!(state.msr, 0x12348000);
+        assert_eq!(state.pc, 0x80004008);
+        self.interrupt_checks += 1;
+        state.pc = 0x8000400c;
+    }
+}
+
 
 fn main() {
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
@@ -275,6 +318,17 @@ fn main() {
     assert_eq!(linked::run(&mut state, &mut [], 0, 2), linked::Exit::Outside(0x8000410c));
     assert_eq!(state.r[3], 11);
 
+    let mut state = devices::State { pc: 0x80004000, msr: 0x20, ..Default::default() };
+    state.r[5] = 0x12348000;
+    state.r[6] = 0xcc000000;
+    let mut bus = DeviceBus::default();
+    assert_eq!(devices::run_with_bus(&mut state, &mut bus, 4), devices::Exit::Outside(0x80004014));
+    assert_eq!(state.r[3], 0x20);
+    assert_eq!(state.r[7], 0xffff8002);
+    assert_eq!(bus.interrupt_checks, 1);
+    assert_eq!(bus.writes, [(0xcc000002, 2, 0x8000)]);
+
+
 }
 "#,
     )
@@ -311,6 +365,7 @@ impl Drop for Fixture {
             "fixture.dol",
             "linked.rs",
             "linked.dol",
+            "devices.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }

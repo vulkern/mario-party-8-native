@@ -134,7 +134,7 @@ fn module_start() -> String {
     source.push_str(include_str!("module.rs.txt"));
     source.push_str(concat!(
         "\n#[allow(dead_code, unused_variables, unused_mut)]\n",
-        "pub fn run(state: &mut State, memory: &mut [u8], memory_base: u32, mut budget: usize) -> Exit {\n",
+        "pub fn run_with_bus(state: &mut State, bus: &mut impl Bus, mut budget: usize) -> Exit {\n",
         "    loop {\n        match state.pc {\n",
     ));
     source
@@ -241,6 +241,15 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 emit_compare(source, 0, &format!("state.r[{rs}] as i32"), "0");
             }
         }
+        31 if extended == 83 && word & 0x001f_f801 == 0 => {
+            line!("state.r[{rs}] = state.msr;");
+        }
+        31 if extended == 146 && word & 0x001f_f801 == 0 => {
+            line!("state.msr = state.r[{rs}];");
+            line!("state.pc = {next:#010x};");
+            line!("bus.machine_state_changed(state);");
+            line!("if state.pc != {next:#010x} {{ continue; }}");
+        }
         31 if matches!(extended, 339 | 467) && word & 1 == 0 => {
             let register = match (rb << 5) | ra {
                 8 => "lr",
@@ -289,30 +298,27 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 _ => 2,
             };
             line!("let address = {base}.wrapping_add({signed:#010x});");
-            line!(
-                "let Some(index) = memory_index(address, memory_base, {bytes}, memory.len()) else {{"
-            );
-            line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
-            line!("}};");
-            match operation {
-                32 => line!(
-                    "state.r[{rs}] = u32::from_be_bytes(memory[index..index + 4].try_into().unwrap());"
-                ),
-                34 => line!("state.r[{rs}] = u32::from(memory[index]);"),
-                36 => {
-                    line!("memory[index..index + 4].copy_from_slice(&state.r[{rs}].to_be_bytes());")
-                }
-                38 => line!("memory[index] = state.r[{rs}] as u8;"),
-                40 => line!(
-                    "state.r[{rs}] = u16::from_be_bytes(memory[index..index + 2].try_into().unwrap()) as u32;"
-                ),
-                42 => line!(
-                    "state.r[{rs}] = i16::from_be_bytes(memory[index..index + 2].try_into().unwrap()) as u32;"
-                ),
-                44 => line!(
-                    "memory[index..index + 2].copy_from_slice(&(state.r[{rs}] as u16).to_be_bytes());"
-                ),
-                _ => unreachable!(),
+            if load {
+                line!("let Some(value) = bus.read(address, {bytes}) else {{");
+                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
+                line!("}};");
+                let conversion = match operation {
+                    32 => "value",
+                    34 => "u32::from(value as u8)",
+                    40 => "u32::from(value as u16)",
+                    42 => "value as i16 as u32",
+                    _ => unreachable!(),
+                };
+                line!("state.r[{rs}] = {conversion};");
+            } else {
+                let mask = match bytes {
+                    1 => " & 0xff",
+                    2 => " & 0xffff",
+                    _ => "",
+                };
+                line!("if !bus.write(address, {bytes}, state.r[{rs}]{mask}) {{");
+                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
+                line!("}}");
             }
             if update {
                 line!("state.r[{ra}] = address;");
