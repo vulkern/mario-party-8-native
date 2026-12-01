@@ -1,0 +1,39 @@
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct State {
+    pub r: [u32; 32],
+    pub pc: u32,
+    pub lr: u32,
+    pub ctr: u32,
+    pub cr: u32,
+    pub summary_overflow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// The next address is outside this module's translated code.
+    Outside(u32),
+    /// The instruction budget ended before the next instruction.
+    Budget,
+    /// A modeled load or store exceeds the supplied guest RAM.
+    Memory { pc: u32, address: u32, bytes: u8 },
+}
+
+#[allow(dead_code)]
+fn branch_taken(state: &mut State, options: u32, bit: u32) -> bool {
+    let count_matches = if options & 4 != 0 {
+        true
+    } else {
+        state.ctr = state.ctr.wrapping_sub(1);
+        (state.ctr == 0) == (options & 2 != 0)
+    };
+    let condition_matches =
+        options & 16 != 0 || ((state.cr >> (31 - bit)) & 1 != 0) == (options & 8 != 0);
+    count_matches && condition_matches
+}
+
+#[allow(dead_code)]
+fn memory_index(address: u32, base: u32, bytes: usize, length: usize) -> Option<usize> {
+    let start = usize::try_from(address.checked_sub(base)?).ok()?;
+    address.checked_add((bytes - 1) as u32)?;
+    (start.checked_add(bytes)? <= length).then_some(start)
+}

@@ -12,6 +12,11 @@ loading, Wii firmware low-memory initialization, INI settings parsing, and Wii v
 loader keeps the existing title verification and hardware hooks. These modules
 contain no Mario Party 8-specific addresses or identifiers.
 
+Rust also reads and writes the shader recipe cache header and validates complete
+recipe records before Vulkan warmup. Compatible recipe files can still be shared
+between hosts. The C graphics backend deduplicates the keys and compiles the
+shaders and pipelines on the active GPU.
+
 The hybrid shares the existing Wii Recomp title ABI and compiled title library.
 The C host still handles the extracted folder reader, memory mapping, IOS and
 saves, GX rendering, DSP, input and CPU scheduling. The regular Windows launcher and Release

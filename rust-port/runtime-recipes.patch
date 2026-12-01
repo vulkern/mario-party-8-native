@@ -1,0 +1,57 @@
+--- a/recomp/runtime/gx_recipes.c
++++ b/recomp/runtime/gx_recipes.c
+@@ -17,11 +17,9 @@
+ #include "gx_backend.h"
+ #include "profile.h"
+ #include "title.h"
++#include "wii_shader_recipes.h"
+
+-// A new version when a key's meaning changes. Old recipes would only build shaders
+-// nothing draws with, so that's a waste rather than a fault.
+-enum { RECIPE_VERSION = 1, FIRST_SLOTS = 256 };
+-typedef struct { char magic[4]; uint32_t version, record_bytes, title_high, title_low, unused[3]; } RecipeHeader;
++enum { FIRST_SLOTS = 256 };
+
+ static GxRecipe *recipes;
+ static unsigned recipe_count, recipe_capacity;
+@@ -61,23 +59,14 @@
+   return 1;
+ }
+
+-static RecipeHeader own_header(void) {
+-  RecipeHeader header = {{'W', 'R', 'S', 'R'}, RECIPE_VERSION, sizeof(GxRecipe), title->title_high, title->title_low, {0}};
+-  return header;
++static int keep_record(const uint8_t *record) {
++  GxRecipe recipe;
++  memcpy(&recipe, record, sizeof recipe);
++  return keep(&recipe);
+ }
+
+-// Returns how many were new, or -1 if they're for something else. A torn last record
+-// counts as something else too, so the file is written again without it.
+ static int keep_all(const uint8_t *data, size_t bytes) {
+-  RecipeHeader header = own_header();
+-  if (bytes < sizeof header || memcmp(data, &header, sizeof header)) return -1;
+-  int added = (bytes - sizeof header) % sizeof(GxRecipe) ? -1 : 0;
+-  for (size_t at = sizeof header; at + sizeof(GxRecipe) <= bytes; at += sizeof(GxRecipe)) {
+-    GxRecipe recipe;
+-    memcpy(&recipe, data + at, sizeof recipe);
+-    if (keep(&recipe) && added >= 0) added++;
+-  }
+-  return added;
++  return wii_shader_recipes_read(data, bytes, sizeof(GxRecipe), title->title_high, title->title_low, keep_record);
+ }
+
+ static uint8_t *read_file(const char *path, size_t *bytes) {
+@@ -97,8 +86,9 @@
+   char partial[4200];
+   snprintf(partial, sizeof partial, "%s.partial", path);
+   FILE *out = fopen(partial, "wb");
+-  RecipeHeader header = own_header();
+-  int ok = out && fwrite(&header, sizeof header, 1, out) == 1 && fwrite(recipes, sizeof *recipes, recipe_count, out) == recipe_count;
++  uint8_t header[WII_SHADER_RECIPE_HEADER_SIZE];
++  int ok = out && wii_shader_recipes_header(header, sizeof(GxRecipe), title->title_high, title->title_low)
++           && fwrite(header, sizeof header, 1, out) == 1 && fwrite(recipes, sizeof *recipes, recipe_count, out) == recipe_count;
+   if (out && fclose(out)) ok = 0;
+   if (!ok || rename(partial, path)) {
+     fprintf(stderr, "shader recipes: can't write %s\n", path);

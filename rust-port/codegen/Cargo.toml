@@ -1,0 +1,6 @@
+[package]
+name = "wii-ppc-rust"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Experimental ahead-of-time PowerPC to Rust block translator"

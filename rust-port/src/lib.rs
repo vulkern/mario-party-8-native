@@ -4,6 +4,7 @@
 mod boot_ffi;
 mod ffi;
 pub mod loader;
+pub mod recipes;
 pub mod settings;
 pub mod video;
 

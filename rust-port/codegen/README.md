@@ -1,0 +1,28 @@
+# PowerPC to Rust code generator
+
+This experimental translator accepts a contiguous, big-endian PowerPC 750
+instruction region and emits standalone Rust source with one compiled body per
+guest instruction. It is independent of the existing game build and title ABI.
+
+```powershell
+cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- fragment.bin 0x80004000 fragment.rs
+cargo test --locked --manifest-path rust-port/codegen/Cargo.toml
+```
+
+Give the emitted `run` function the initial guest PC, registers, a mutable RAM
+slice and its guest base address, and an instruction budget. The function
+returns at a branch or fall-through outside the translated region, on an
+out-of-range RAM access, or when it uses its budget. The CPU state keeps the
+next PC when execution can resume.
+
+The subset covers `addi`, `addis`, `add` without overflow update,
+`ori`/`oris`, `xori`/`xoris`, `andi.`/`andis.`, `cmpi`/`cmpli` in 32-bit
+mode, `lwz`, `lbz`, `stw`, `stb`, direct conditional and unconditional
+branches, and `blr`. Loads and stores use big-endian guest data and a bounded
+RAM slice. The caller owns all guest memory mappings. Unsupported instructions
+abort translation and report the word and guest address.
+
+The crate has no DOL/REL loader or game-runtime integration yet. CPU exceptions,
+floating point, paired singles, hardware registers, and dynamic title modules
+remain outside this subset. The tests use original synthetic instructions and
+compile generated Rust with `rustc` before exercising the modeled behavior.
