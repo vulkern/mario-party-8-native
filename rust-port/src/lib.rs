@@ -4,6 +4,7 @@
 mod audio_interface;
 mod boot_ffi;
 mod dsp_control;
+mod exi;
 mod ffi;
 mod ipc;
 pub mod loader;

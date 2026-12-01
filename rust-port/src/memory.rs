@@ -46,6 +46,11 @@ impl Default for WiiRam {
 }
 
 impl WiiRam {
+    pub(crate) fn dma_bytes(&mut self, address: u32, bytes: usize) -> Option<&mut [u8]> {
+        let (bank, range) = locate(address, bytes)?;
+        Some(&mut self.banks[bank][range])
+    }
+
     pub(crate) fn zero_cache_block(&mut self, address: u32) -> bool {
         let Some((bank, range)) = locate(address & !31, 32) else {
             return false;

@@ -7,6 +7,7 @@ use crate::TIME_BASE_HZ;
 use crate::audio_interface::AudioInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
+use crate::exi::Exi;
 use crate::ipc::Ipc;
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
@@ -29,6 +30,7 @@ const PI_RESET_BUTTON_UP: u32 = 1 << 16;
 const PI_IPC: u32 = 1 << 14;
 const PI_DSP: u32 = 1 << 6;
 const PI_AUDIO: u32 = 1 << 5;
+const PI_EXI: u32 = 1 << 4;
 
 #[derive(Default)]
 pub struct BootMachine {
@@ -48,6 +50,7 @@ pub struct BootMachine {
     memory_interface: MemoryInterface,
     dsp: DspControl,
     audio: AudioInterface,
+    exi: Exi,
 }
 
 fn bat_slot(number: u16) -> Option<usize> {
@@ -104,6 +107,11 @@ impl BootMachine {
         {
             return Some(self.audio.read(register, self.host_time_base()));
         }
+        if bytes == 4
+            && let Some(register) = Exi::address(physical)
+        {
+            return Some(self.exi.read(register));
+        }
         let value = match physical & !3 {
             PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
             PI_MASK => self.interrupt_mask,
@@ -134,6 +142,13 @@ impl BootMachine {
         {
             self.audio.write(register, value, self.host_time_base());
             return true;
+        }
+        if bytes == 4
+            && let Some(register) = Exi::address(physical)
+        {
+            return self
+                .exi
+                .write(register, value, self.host_time_base(), &mut self.ram);
         }
         match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
@@ -190,11 +205,19 @@ impl BootMachine {
         if self.audio.interrupt_pending(self.host_time_base()) {
             sources |= PI_AUDIO;
         }
+        if self.exi.interrupt_pending() {
+            sources |= PI_EXI;
+        }
         sources
     }
 
     pub fn signal_dsp_interrupt(&mut self, source: DspInterrupt) {
         self.dsp.signal(source);
+    }
+
+    /// Install locally provided, encoded fonts for the Wii firmware's EXI address ranges.
+    pub fn install_exi_fonts(&mut self, japanese: Vec<u8>, western: Vec<u8>) -> bool {
+        self.exi.install_fonts(japanese, western)
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.
@@ -271,6 +294,54 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exi_routes_rtc_transactions_and_transfer_interrupts() {
+        let mut machine = BootMachine::default();
+        let channel = 0xcd00_6800;
+        let control = channel + 0x0c;
+        let data = channel + 0x10;
+        assert_eq!(machine.read(channel, 4), Some(0));
+        assert!(machine.write(PI_MASK, 4, PI_EXI));
+
+        assert!(machine.write(channel, 4, 0x104));
+        assert!(machine.write(data, 4, 0xa000_0000)); // RTC write command
+        assert!(machine.write(control, 4, 0x35));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(data, 4, 0x1234_5678));
+        assert!(machine.write(control, 4, 0x35));
+        assert!(machine.write(channel, 4, 0x00c));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(channel, 4, 0x104));
+        assert!(machine.write(data, 4, 0x2000_0000)); // RTC read command
+        assert!(machine.write(control, 4, 0x35));
+        assert!(machine.write(control, 4, 0x31));
+        let clock = machine.read(0xcc00_6810, 4).unwrap();
+        assert!(clock.wrapping_sub(0x1234_5678) < 60);
+        assert_eq!(machine.read(control, 4), Some(0x30));
+        assert_eq!(machine.read(channel, 4), Some(0x10c));
+        assert!(machine.write(channel, 4, 0x10c));
+        assert!(!machine.external_interrupt_pending());
+
+        assert!(machine.write(channel + 4, 4, 0x9000_1003));
+        assert!(machine.write(channel + 8, 4, 0x3f));
+        assert_eq!(machine.read(channel + 4, 4), Some(0x1000_1000));
+        assert!(machine.write(control, 4, 0x03));
+        assert_eq!(machine.ram.read(0x9000_1013, 1), Some(0x2c));
+        assert!(machine.write(channel + 4, 4, 0x13ff_ffe0));
+        assert!(machine.write(channel + 8, 4, 0x40));
+        assert!(!machine.write(control, 4, 0x03));
+        assert_eq!(machine.read(control, 4), Some(0x02));
+
+        assert!(machine.write(channel, 4, 0));
+        assert!(machine.write(channel, 4, 0x100));
+        assert!(machine.write(data, 4, 0x1fcf00 << 6));
+        assert!(machine.write(control, 4, 0x35));
+        assert!(!machine.write(control, 4, 0x31));
+        assert!(machine.install_exi_fonts(vec![0x42], b"Yay0".to_vec()));
+        assert!(machine.write(control, 4, 0x31));
+        assert_eq!(machine.read(data, 4), Some(u32::from_be_bytes(*b"Yay0")));
+    }
 
     #[test]
     fn audio_interface_uses_the_same_registers_through_both_bus_mirrors() {

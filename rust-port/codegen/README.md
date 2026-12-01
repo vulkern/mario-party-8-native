@@ -18,6 +18,8 @@ Run the CPU boot probe against a local DOL from any Wii title:
 ```
 
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
+Pass `-FontDirectory` to load local `font_japanese.bin` and `font_western.bin`
+resources for firmware font reads over EXI.
 The probe translates, compiles and executes a bounded number of single-step
 calls, then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.
@@ -78,6 +80,9 @@ Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.
 The Audio Interface exposes its sample counter, volume and timing interrupt.
 DSP program execution, audio DMA and sound output are pending.
+The EXI controller executes immediate and RAM DMA transfers for the RTC and
+in-memory SRAM and signals transfer completion. The probe can serve locally
+provided fonts. Other firmware ROM reads and memory card devices are pending.
 
 DOL input accepts a byte range from one executable text section. Use a guest
 address instead of `entry` to select a different range. `--dol-entry`
