@@ -9,6 +9,7 @@ use crate::audio_interface::AudioInterface;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
+pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
@@ -109,13 +110,16 @@ impl TimeBase {
 
 impl BootMachine {
     /// Route CPU reads to RAM or the implemented Wii device registers.
-    pub fn read(&self, address: u32, bytes: u8) -> Option<u32> {
+    pub fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         let physical = address & 0x3fff_ffff;
         if let Some(register) = VideoInterface::offset(physical) {
             return self.video.read(register, bytes, self.host_time_base());
         }
         if (bytes, physical) == (2, DSP_CONTROL) {
             return Some(u32::from(self.dsp.read(self.host_time_base())));
+        }
+        if let Some(value) = self.dsp.mailbox.read(physical, bytes, self.dsp.halted()) {
+            return Some(value);
         }
         if let Some(register) = Aram::offset(physical) {
             return self.aram.read(register, bytes);
@@ -165,6 +169,9 @@ impl BootMachine {
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
+        if self.dsp.mailbox.write(physical, bytes, value) {
+            return true;
+        }
         if let Some(register) = Aram::offset(physical) {
             let Some(completed) = self.aram.write(register, bytes, value, &mut self.ram) else {
                 return false;
@@ -217,7 +224,7 @@ impl BootMachine {
         true
     }
 
-    pub fn read_wide(&self, address: u32, bytes: u8) -> Option<u64> {
+    pub fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
         if bytes <= 4 {
             self.read(address, bytes).map(u64::from)
         } else {
@@ -274,6 +281,11 @@ impl BootMachine {
 
     pub fn signal_dsp_interrupt(&mut self, source: DspInterrupt) {
         self.dsp.signal(source);
+    }
+
+    /// The DSP ROM accepted a program upload and is waiting for the DSP core to run it.
+    pub fn pending_dsp_upload(&self) -> Option<DspProgramUpload> {
+        self.dsp.mailbox.pending_upload()
     }
 
     /// Install locally provided, encoded fonts for the Wii firmware's EXI address ranges.
@@ -412,6 +424,56 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsp_reads_boot_and_init_mail_and_records_rom_upload() {
+        let mut machine = BootMachine::default();
+        let to_dsp = 0xcc00_5000;
+        let from_dsp = to_dsp + 4;
+        let control = to_dsp + 0xa;
+
+        assert_eq!(machine.read(from_dsp, 4), Some(0));
+        assert!(machine.write(control, 2, 0x0800));
+        assert_eq!(machine.read(from_dsp, 2), Some(0x8071));
+        assert_eq!(machine.read(from_dsp, 2), Some(0x8071));
+        assert_eq!(machine.read(from_dsp + 2, 2), Some(0xfeed));
+        assert_eq!(machine.read(from_dsp, 2), Some(0x0071));
+        assert!(machine.write(control, 2, 0));
+        assert!(machine.write(from_dsp, 4, 0xffff_ffff));
+        assert_eq!(machine.read(from_dsp, 4), Some(0x8054_4348));
+        assert_eq!(machine.read(from_dsp, 4), Some(0x0054_4348));
+        assert!(machine.write(control, 2, 0x0801));
+        assert_eq!(machine.read(from_dsp, 4), Some(0x8071_feed));
+
+        assert!(machine.write(to_dsp, 2, 0x80f3));
+        assert!(machine.write(to_dsp + 2, 2, 0xa001));
+        assert_eq!(machine.read(to_dsp, 4), Some(0x00f3_a001));
+        for mail in [
+            0x8000_4000,
+            0x80f3_a002,
+            0x0040,
+            0x80f3_c002,
+            0x0100,
+            0x80f3_d001,
+            0x0104,
+        ] {
+            assert!(machine.write(to_dsp, 4, mail));
+        }
+        assert_eq!(
+            machine.pending_dsp_upload(),
+            Some(DspProgramUpload {
+                source: 0x8000_4000,
+                length: 0x40,
+                destination: 0x100,
+                entry: 0x104,
+            })
+        );
+        assert!(machine.write(to_dsp, 4, 0x0123_4567));
+        assert_eq!(machine.read(to_dsp, 4), Some(0x8123_4567));
+        assert!(machine.write(control, 2, 0x0801));
+        assert_eq!(machine.pending_dsp_upload(), None);
+        assert_eq!(machine.read(from_dsp, 4), Some(0x8071_feed));
+    }
 
     #[test]
     fn aram_dma_copies_between_memory_banks_and_signals_completion() {

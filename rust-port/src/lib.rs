@@ -6,6 +6,7 @@ mod audio_interface;
 mod boot_ffi;
 mod disc_interface;
 mod dsp_control;
+mod dsp_mailbox;
 mod exi;
 mod ffi;
 mod ipc;

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::dsp_mailbox::DspMailbox;
+
 const RESET: u16 = 0x0001;
 const ASSERT_INTERRUPT: u16 = 0x0002;
 const HALT: u16 = 0x0004;
@@ -19,6 +21,7 @@ pub enum DspInterrupt {
 }
 
 pub(crate) struct DspControl {
+    pub(crate) mailbox: DspMailbox,
     configuration: u16,
     flags: u16,
     init_started: Option<u64>,
@@ -27,6 +30,7 @@ pub(crate) struct DspControl {
 impl Default for DspControl {
     fn default() -> Self {
         Self {
+            mailbox: DspMailbox::default(),
             configuration: HALT | INIT,
             flags: 0,
             init_started: None,
@@ -45,13 +49,19 @@ impl DspControl {
     pub(crate) fn write(&mut self, value: u16, now: u64) {
         let start_init = self.configuration & INIT != 0 && value & INIT == 0;
         if value & RESET != 0 {
+            self.mailbox = DspMailbox::default();
             self.init_started = None;
         }
         if start_init {
+            self.mailbox.start_init();
             self.init_started = Some(now);
         }
         self.configuration = value & (ASSERT_INTERRUPT | HALT | INIT | ENABLES);
         self.flags &= !value;
+    }
+
+    pub(crate) fn halted(&self) -> bool {
+        self.configuration & HALT != 0
     }
 
     pub(crate) fn signal(&mut self, source: DspInterrupt) {

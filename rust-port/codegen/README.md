@@ -88,10 +88,12 @@ sources, IOS services and device scheduling are pending.
 The Memory Interface exposes its 16-bit registers and aligned word pairs.
 Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.
+The DSP mailboxes expose the boot ROM and initialization replies, consume
+mail on low-half reads, and record a program upload for the DSP core.
 The DSP accelerator can transfer aligned buffers between MEM1 and MEM2
 and raises its completion interrupt after the copy.
 The Audio Interface exposes its sample counter, volume and timing interrupt.
-DSP program execution, audio DMA and sound output are pending.
+Execution of uploaded DSP programs, audio DMA and sound output are pending.
 The EXI controller executes immediate and RAM DMA transfers for the RTC and
 in-memory SRAM and signals transfer completion. It implements the Wii debug
 UART initialization and captures up to 4096 recent guest serial bytes. The probe can serve locally
