@@ -1,0 +1,39 @@
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -186,7 +186,22 @@
+     if (width < 1 || height < 1) return;
+     int left, top, picture_width, picture_height;
+     window_picture_rect(width, height, &left, &top, &picture_width, &picture_height);
+-    input_pointer(player, (float)((x - left) / picture_width * 2 - 1), (float)((y - top) / picture_height * 2 - 1));
++    static int calibrated;
++    static float offset_x, offset_y;
++    if (!calibrated) {
++      const char *x_offset = getenv("WII_RECOMP_MOUSE_OFFSET_X"), *y_offset = getenv("WII_RECOMP_MOUSE_OFFSET_Y");
++      int x_percent = x_offset ? atoi(x_offset) : 0, y_percent = y_offset ? atoi(y_offset) : 0;
++      if (x_percent >= -20 && x_percent <= 20) offset_x = x_percent * 0.02f;
++      if (y_percent >= -20 && y_percent <= 20) offset_y = y_percent * 0.02f;
++      if (offset_x != 0 || offset_y != 0) fprintf(stderr, "window: mouse offsets %d%% X, %d%% Y\n", x_percent, y_percent);
++      calibrated = 1;
++    }
++    if (x < left || x >= left + picture_width || y < top || y >= top + picture_height) {
++      input_pointer(player, 3.0f, 3.0f);
++      return;
++    }
++    input_pointer(player, (float)((x - left) / picture_width * 2 - 1) + offset_x,
++                          (float)((y - top) / picture_height * 2 - 1) + offset_y);
+   }
+ }
+ 
+--- a/recomp/runtime/debug.c
++++ b/recomp/runtime/debug.c
+@@ -295,7 +295,9 @@
+   static long switches_before;
+   struct rusage usage;
+   getrusage(RUSAGE_SELF, &usage);
+-  if (gap_ms > 20) {
++  // Ordinary PAL frames take 20 ms. Keep routine timing jitter out of
++  // the default session log while retaining traces for meaningful stalls.
++  if (gap_ms >= 25 || (frame_log && gap_ms > 20)) {
+     double ms = 1 / 60750.0;
+     fprintf(stderr, "slow frame %.1f ms: stream %.1f, present %.1f, disc %.1f, audio %.1f, idle %.1f (longest %.1f), preempted %ld, "
+             "waited for graphics %.1f (%u peeks, %u pokes, %u box reads, %u copies touched)\n",

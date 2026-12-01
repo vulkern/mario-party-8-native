@@ -1,0 +1,11 @@
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -269,6 +269,8 @@
+   glfwSetKeyCallback(window, on_key);
+   glfwSetCursorPosCallback(window, on_mouse_move);
+   glfwSetMouseButtonCallback(window, on_mouse_button);
++  const char *title = getenv("WII_RECOMP_WINDOW_TITLE");
++  if (title && *title) glfwSetWindowTitle(window, title);
+   gx_backend->window_ready(window);
+   const char *wanted = getenv("WII_RECOMP_FULLSCREEN");
+   if (wanted && wanted[0] && wanted[0] != '0') set_fullscreen(1);

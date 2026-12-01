@@ -212,8 +212,12 @@ struct Launcher {
     std::streamoff buildLogOffset{};
     uint64_t nextLogRead{};
     uint64_t buildStarted{};
+    uint64_t gameStarted{};
     bool buildFailed{};
     bool observingBuild{};
+    bool repairRequested{};
+    bool gameHasPicture{};
+    bool usingRust{};
 
     explicit Launcher(fs::path path) : root(std::move(path)) {
         if (std::ifstream in(root / "settings.json", std::ios::binary); in) {
@@ -224,7 +228,8 @@ struct Launcher {
                                         "windowAspect", "primaryPointer", "presentMode", "controllerAttachment"}) {
                     if (settings.contains(key) && !settings[key].is_string()) settings.erase(key);
                 }
-                for (const char* key : {"windowWidth", "windowHeight", "displayLimit", "audioVolume"}) {
+                for (const char* key : {"windowWidth", "windowHeight", "displayLimit", "audioVolume",
+                                        "mouseOffsetX", "mouseOffsetY"}) {
                     if (settings.contains(key) && !settings[key].is_number_integer()) settings.erase(key);
                 }
                 for (const char* key : {"customWindow", "capDisplay", "showFps", "muteAudio", "logFrameRate",
@@ -251,7 +256,9 @@ struct Launcher {
     }
 
     fs::path buildLog() const { return root / "build/launcher-setup.log"; }
-    fs::path runtimeLog() const { return root / "build/launcher-game.log"; }
+    fs::path runtimeLog() const {
+        return root / (usingRust ? "build/launcher-rust-game.log" : "build/launcher-game.log");
+    }
 
     bool prepareLog(const fs::path& log) {
         std::error_code error;
@@ -313,6 +320,19 @@ struct Launcher {
     }
 
     void poll() {
+        if (child.process && !child.building && !gameHasPicture && SDL_GetTicks() >= nextLogRead) {
+            std::ifstream log(runtimeLog(), std::ios::binary);
+            std::array<char, 65536> output;
+            log.read(output.data(), output.size());
+            gameHasPicture = std::string_view(output.data(), static_cast<std::size_t>(log.gcount())).find("\nframe 1: ") != std::string_view::npos;
+            if (gameHasPicture) {
+                status = "Game running.";
+                std::ofstream timing(root / "build/launcher-startup.log", std::ios::app);
+                timing << (usingRust ? "Rust hybrid" : "C runtime") << ": first rendered frame after "
+                       << (SDL_GetTicks() - gameStarted) << " ms\n";
+            }
+            nextLogRead = SDL_GetTicks() + 250;
+        }
         if ((observingBuild || (child.process && child.building)) && SDL_GetTicks() >= nextLogRead) {
             readBuildProgress();
             nextLogRead = SDL_GetTicks() + 250;
@@ -334,18 +354,26 @@ struct Launcher {
             if (!buildFailed) step = static_cast<int>(buildSteps.size());
             status = buildFailed ? "Build stopped. Check the build log." : "Build complete.";
         }
-        else status = exitCode == 0 ? "Ready to play." : "Game stopped with code " + std::to_string(exitCode) + ". Open the game log.";
+        else {
+            gameHasPicture = false;
+            status = exitCode == 0 ? "Ready to play." : "Game stopped with code " + std::to_string(exitCode) + ". Open the game log.";
+        }
     }
 
-    void play() {
+    void play(bool rust = false) {
+        usingRust = rust;
         if (!save() || !prepareLog(runtimeLog())) return;
         child.building = false;
-        status = start(root, L"-File " + quoted(root / "play-windows.ps1"),
-                       CREATE_NO_WINDOW, child, runtimeLog()) ? "Game running." : "Could not start the game.";
+        gameHasPicture = false;
+        gameStarted = SDL_GetTicks();
+        nextLogRead = 0;
+        status = start(root, L"-File " + quoted(root / "play-windows.ps1") + (rust ? L" -Rust" : L""),
+                       CREATE_NO_WINDOW, child, runtimeLog()) ? "Starting the game. Waiting for the first picture." : "Could not start the game.";
     }
 
     void build() {
         if (!save() || !prepareLog(buildLog())) return;
+        repairRequested = false;
         child.building = true;
         step = 0;
         stepProgress = 0;
@@ -401,16 +429,22 @@ struct Launcher {
         }
         if (page == 1) {
             ui::PageHeader("Game files", "Mario Party 8 · Europe · Revision 1 · RM8P01");
-            ui::BeginCard("disc", "Disc image", ready() ? "Native game package ready" : "Choose a PAL Rev 1 image to build", Icon::Disc);
-            ImGui::TextWrapped("%s", disc.empty() ? "No image selected" : utf8(disc).c_str());
-            if (ui::SecondaryButton("browse", "Choose image", Dp(159, 40), idle, Icon::Folder)) {
-                if (auto file = pickDisc(owner); !file.empty()) {
-                    disc = std::move(file);
-                    settings["discImage"] = utf8(disc);
+            const bool installed = ready();
+            ui::BeginCard("disc", "Disc image", installed ? "Native game package ready" : "Choose a PAL Rev 1 image to build", Icon::Disc);
+            if (installed && !repairRequested) {
+                if (ui::SecondaryButton("repair", "Repair or rebuild", Dp(159, 40), idle, Icon::Refresh)) repairRequested = true;
+            } else {
+                ImGui::TextWrapped("%s", disc.empty() ? "No image selected" : utf8(disc).c_str());
+                if (ui::SecondaryButton("browse", "Choose image", Dp(159, 40), idle, Icon::Folder)) {
+                    if (auto file = pickDisc(owner); !file.empty()) {
+                        disc = std::move(file);
+                        settings["discImage"] = utf8(disc);
+                    }
                 }
+                ImGui::SameLine();
+                if (ui::PrimaryButton("compile", installed ? "Rebuild game" : "Build game", Dp(159, 40),
+                                      idle && fs::is_regular_file(disc), Icon::Play)) build();
             }
-            ImGui::SameLine();
-            if (ui::PrimaryButton("compile", "Build game", Dp(159, 40), idle && fs::is_regular_file(disc), Icon::Play)) build();
             ImGui::SameLine();
             if (ui::GhostButton("build-log", "Build log", Dp(118, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
             ui::EndCard();
@@ -523,6 +557,14 @@ struct Launcher {
                 choice("##pointer", "primaryPointer", settings, pointerValues, pointerLabels);
                 ui::Row("Attachment", "Override the expansion attached to the Wii Remote.");
                 choice("##attachment", "controllerAttachment", settings, attachments, attachmentLabels);
+                ui::Row("Mouse cursor horizontal offset", "Positive moves the Wii pointer to the right.");
+                int x = std::clamp(settings.value("mouseOffsetX", 0), -20, 20);
+                ImGui::SetNextItemWidth(Dp(245));
+                if (ImGui::SliderInt("##mouse-x", &x, -20, 20, "%d%%", ImGuiSliderFlags_AlwaysClamp)) settings["mouseOffsetX"] = x;
+                ui::Row("Mouse cursor vertical offset", "Positive moves the Wii pointer down.");
+                int y = std::clamp(settings.value("mouseOffsetY", 0), -20, 20);
+                ImGui::SetNextItemWidth(Dp(245));
+                if (ImGui::SliderInt("##mouse-y", &y, -20, 20, "%d%%", ImGuiSliderFlags_AlwaysClamp)) settings["mouseOffsetY"] = y;
                 ui::EndRows();
             }
             ImGui::TextWrapped("A: Left click / Enter     B: Right click / Backspace     D-pad: Arrow keys");
@@ -549,9 +591,18 @@ struct Launcher {
         }
         ui::PageHeader("Diagnostics", "Options for testing the Windows build.");
         ui::BeginCard("logs", "Session logs", nullptr, Icon::Clipboard);
-        if (ui::SecondaryButton("game-log", "Open game log", Dp(150, 40), fs::is_regular_file(runtimeLog()), Icon::Clipboard)) open(runtimeLog());
+        const auto gameLog = root / "build/launcher-game.log";
+        const auto rustLog = root / "build/launcher-rust-game.log";
+        if (ui::SecondaryButton("game-log", "Open game log", Dp(150, 40), fs::is_regular_file(gameLog), Icon::Clipboard)) open(gameLog);
         ImGui::SameLine();
         if (ui::SecondaryButton("setup-log", "Open build log", Dp(150, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
+        ImGui::SameLine();
+        if (ui::SecondaryButton("rust-log", "Open Rust log", Dp(150, 40), fs::is_regular_file(rustLog), Icon::Clipboard)) open(rustLog);
+        ui::EndCard();
+        ui::BeginCard("rust", "Experimental Rust hybrid", "Uses a separate save and cache directory.", Icon::Sliders);
+        const auto rustExe = root / "build/rust-port/hybrid/recomp/build/wii-recomp.exe";
+        if (ui::SecondaryButton("play-rust", "Play Rust hybrid", Dp(178, 40),
+                                idle && ready() && fs::is_regular_file(rustExe), Icon::Play)) play(true);
         ui::EndCard();
         ui::BeginCard("diag", "Runtime logging", nullptr, Icon::Sliders);
         if (ui::BeginRows("diagrows")) {
@@ -615,6 +666,7 @@ int main(int argc, char** argv) {
     const std::array pages{"Play", "Game files", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;
+    bool launcherHidden = false;
     int result = 0;
     int smokeFrames = 0;
     while (running) {
@@ -624,6 +676,15 @@ int main(int argc, char** argv) {
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
         }
         app.poll();
+        if (!smoke && app.gameHasPicture != launcherHidden) {
+            launcherHidden = app.gameHasPicture;
+            if (launcherHidden) SDL_HideWindow(window);
+            else SDL_ShowWindow(window);
+        }
+        if (launcherHidden) {
+            SDL_Delay(100);
+            continue;
+        }
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
