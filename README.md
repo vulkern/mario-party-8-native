@@ -46,7 +46,7 @@ The mouse points the virtual Wii Remote. Left click or Enter presses **A**. Righ
 
 Use **Diagnostics** to open the build, game, or Rust log. The files are `build/launcher-setup.log`, `build/launcher-game.log`, and `build/launcher-rust-game.log`. The previous session's log is kept beside each one. The launcher writes measured time to first frame to `build/launcher-startup.log`.
 
-Vulkan caches shader stages and pipelines locally. Cache files are written in the background, and a partial final record is repaired on the next run. **Diagnostics → Log shader compilation** records compile durations for new stages and pipelines. First-time shader compilation can still delay a cold start.
+Vulkan caches shader stages and pipelines locally. Cache files are written in the background, and a partial final record is repaired on the next run. **Diagnostics → Log shader compilation** records compile durations for new stages and pipelines. The Windows Vulkan runtime also embeds its two clear shaders. Other shaders may still need compiling the first time the game uses them.
 
 ## RecompLauncher
 

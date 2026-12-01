@@ -1,0 +1,267 @@
+--- /dev/null
++++ b/recomp/runtime/gx_clear_spirv.h
+@@ -0,0 +1,93 @@
++// Built-in clear shaders from gx_vulkan.c, compiled for Vulkan 1.1 with glslc.
++static const uint64_t clear_vertex_hashes[2] = {0x63ed204d8ea27e6eull, 0xfa88428ec319a618ull};
++static const uint32_t clear_vertex_spirv[] = {
++  0x07230203, 0x00010300, 0x000d000b, 0x00000030, 0x00000000, 0x00020011,
++  0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
++  0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000000,
++  0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x0000001d, 0x00030003,
++  0x00000002, 0x000001c2, 0x000a0004, 0x475f4c47, 0x4c474f4f, 0x70635f45,
++  0x74735f70, 0x5f656c79, 0x656e696c, 0x7269645f, 0x69746365, 0x00006576,
++  0x00080004, 0x475f4c47, 0x4c474f4f, 0x6e695f45, 0x64756c63, 0x69645f65,
++  0x74636572, 0x00657669, 0x00040005, 0x00000004, 0x6e69616d, 0x00000000,
++  0x00040005, 0x00000009, 0x6e726f63, 0x00007265, 0x00060005, 0x0000000c,
++  0x565f6c67, 0x65747265, 0x646e4978, 0x00007865, 0x00060005, 0x0000001b,
++  0x505f6c67, 0x65567265, 0x78657472, 0x00000000, 0x00060006, 0x0000001b,
++  0x00000000, 0x505f6c67, 0x7469736f, 0x006e6f69, 0x00070006, 0x0000001b,
++  0x00000001, 0x505f6c67, 0x746e696f, 0x657a6953, 0x00000000, 0x00070006,
++  0x0000001b, 0x00000002, 0x435f6c67, 0x4470696c, 0x61747369, 0x0065636e,
++  0x00070006, 0x0000001b, 0x00000003, 0x435f6c67, 0x446c6c75, 0x61747369,
++  0x0065636e, 0x00030005, 0x0000001d, 0x00000000, 0x00040005, 0x00000025,
++  0x61656c43, 0x00000072, 0x00050006, 0x00000025, 0x00000000, 0x6f6c6f63,
++  0x00000072, 0x00050006, 0x00000025, 0x00000001, 0x74706564, 0x00000068,
++  0x00030005, 0x00000027, 0x00000000, 0x00040047, 0x0000000c, 0x0000000b,
++  0x0000002a, 0x00030047, 0x0000001b, 0x00000002, 0x00050048, 0x0000001b,
++  0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x0000001b, 0x00000001,
++  0x0000000b, 0x00000001, 0x00050048, 0x0000001b, 0x00000002, 0x0000000b,
++  0x00000003, 0x00050048, 0x0000001b, 0x00000003, 0x0000000b, 0x00000004,
++  0x00030047, 0x00000025, 0x00000002, 0x00050048, 0x00000025, 0x00000000,
++  0x00000023, 0x00000000, 0x00050048, 0x00000025, 0x00000001, 0x00000023,
++  0x00000010, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
++  0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
++  0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040015,
++  0x0000000a, 0x00000020, 0x00000001, 0x00040020, 0x0000000b, 0x00000001,
++  0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b,
++  0x0000000a, 0x0000000e, 0x00000001, 0x0004002b, 0x0000000a, 0x00000010,
++  0x00000002, 0x00040017, 0x00000017, 0x00000006, 0x00000004, 0x00040015,
++  0x00000018, 0x00000020, 0x00000000, 0x0004002b, 0x00000018, 0x00000019,
++  0x00000001, 0x0004001c, 0x0000001a, 0x00000006, 0x00000019, 0x0006001e,
++  0x0000001b, 0x00000017, 0x00000006, 0x0000001a, 0x0000001a, 0x00040020,
++  0x0000001c, 0x00000003, 0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d,
++  0x00000003, 0x0004002b, 0x0000000a, 0x0000001e, 0x00000000, 0x0004002b,
++  0x00000006, 0x00000020, 0x40000000, 0x0004002b, 0x00000006, 0x00000022,
++  0x3f800000, 0x0004001e, 0x00000025, 0x00000017, 0x00000006, 0x00040020,
++  0x00000026, 0x00000009, 0x00000025, 0x0004003b, 0x00000026, 0x00000027,
++  0x00000009, 0x00040020, 0x00000028, 0x00000009, 0x00000006, 0x00040020,
++  0x0000002e, 0x00000003, 0x00000017, 0x00050036, 0x00000002, 0x00000004,
++  0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003b, 0x00000008,
++  0x00000009, 0x00000007, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c,
++  0x000500c4, 0x0000000a, 0x0000000f, 0x0000000d, 0x0000000e, 0x000500c7,
++  0x0000000a, 0x00000011, 0x0000000f, 0x00000010, 0x0004006f, 0x00000006,
++  0x00000012, 0x00000011, 0x0004003d, 0x0000000a, 0x00000013, 0x0000000c,
++  0x000500c7, 0x0000000a, 0x00000014, 0x00000013, 0x00000010, 0x0004006f,
++  0x00000006, 0x00000015, 0x00000014, 0x00050050, 0x00000007, 0x00000016,
++  0x00000012, 0x00000015, 0x0003003e, 0x00000009, 0x00000016, 0x0004003d,
++  0x00000007, 0x0000001f, 0x00000009, 0x0005008e, 0x00000007, 0x00000021,
++  0x0000001f, 0x00000020, 0x00050050, 0x00000007, 0x00000023, 0x00000022,
++  0x00000022, 0x00050083, 0x00000007, 0x00000024, 0x00000021, 0x00000023,
++  0x00050041, 0x00000028, 0x00000029, 0x00000027, 0x0000000e, 0x0004003d,
++  0x00000006, 0x0000002a, 0x00000029, 0x00050051, 0x00000006, 0x0000002b,
++  0x00000024, 0x00000000, 0x00050051, 0x00000006, 0x0000002c, 0x00000024,
++  0x00000001, 0x00070050, 0x00000017, 0x0000002d, 0x0000002b, 0x0000002c,
++  0x0000002a, 0x00000022, 0x00050041, 0x0000002e, 0x0000002f, 0x0000001d,
++  0x0000001e, 0x0003003e, 0x0000002f, 0x0000002d, 0x000100fd, 0x00010038,
++};
++
++static const uint64_t clear_fragment_hashes[2] = {0xe0357964297c63e1ull, 0xa81ca4f4abf601afull};
++static const uint32_t clear_fragment_spirv[] = {
++  0x07230203, 0x00010300, 0x000d000b, 0x00000012, 0x00000000, 0x00020011,
++  0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
++  0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0006000f, 0x00000004,
++  0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00030010, 0x00000004,
++  0x00000007, 0x00030003, 0x00000002, 0x000001c2, 0x000a0004, 0x475f4c47,
++  0x4c474f4f, 0x70635f45, 0x74735f70, 0x5f656c79, 0x656e696c, 0x7269645f,
++  0x69746365, 0x00006576, 0x00080004, 0x475f4c47, 0x4c474f4f, 0x6e695f45,
++  0x64756c63, 0x69645f65, 0x74636572, 0x00657669, 0x00040005, 0x00000004,
++  0x6e69616d, 0x00000000, 0x00050005, 0x00000009, 0x5f74756f, 0x6f6c6f63,
++  0x00000072, 0x00040005, 0x0000000a, 0x61656c43, 0x00000072, 0x00050006,
++  0x0000000a, 0x00000000, 0x6f6c6f63, 0x00000072, 0x00050006, 0x0000000a,
++  0x00000001, 0x74706564, 0x00000068, 0x00030005, 0x0000000c, 0x00000000,
++  0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00030047, 0x0000000a,
++  0x00000002, 0x00050048, 0x0000000a, 0x00000000, 0x00000023, 0x00000000,
++  0x00050048, 0x0000000a, 0x00000001, 0x00000023, 0x00000010, 0x00020013,
++  0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006,
++  0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020,
++  0x00000008, 0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009,
++  0x00000003, 0x0004001e, 0x0000000a, 0x00000007, 0x00000006, 0x00040020,
++  0x0000000b, 0x00000009, 0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c,
++  0x00000009, 0x00040015, 0x0000000d, 0x00000020, 0x00000001, 0x0004002b,
++  0x0000000d, 0x0000000e, 0x00000000, 0x00040020, 0x0000000f, 0x00000009,
++  0x00000007, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
++  0x000200f8, 0x00000005, 0x00050041, 0x0000000f, 0x00000010, 0x0000000c,
++  0x0000000e, 0x0004003d, 0x00000007, 0x00000011, 0x00000010, 0x0003003e,
++  0x00000009, 0x00000011, 0x000100fd, 0x00010038,
++};
+--- a/recomp/runtime/gx_vulkan.c
++++ b/recomp/runtime/gx_vulkan.c
+@@ -11,6 +11,7 @@
+ #include <time.h>
+ 
+ #include "gx_vulkan.h"
++#include "gx_clear_spirv.h"
+ #include "debug.h"
+ #include "timeline.h"
+ #include "vi.h"
+@@ -138,7 +139,10 @@
+ 
+ static void window_prepare(void) { glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API); }
+ 
+-static void window_ready(struct GLFWwindow *window) { vk_create_instance_and_surface(window); }
++static void window_ready(struct GLFWwindow *window) {
++  vk_create_instance_and_surface(window);
++  vk_warm_shader_compiler();
++}
+ 
+ static void barrier(VkCommandBuffer commands, VkImage image, VkImageAspectFlags aspect, uint32_t level, uint32_t levels, VkImageLayout from, VkImageLayout to,
+                     VkPipelineStageFlags from_stage, VkAccessFlags from_access, VkPipelineStageFlags to_stage, VkAccessFlags to_access) {
+@@ -729,17 +733,35 @@
+ static void start(const GxAttribute *attributes, int attribute_count, size_t bytes) {
+   (void)bytes;  // Each program packs its own (vk_shader_packing).
+   viewport_wanted = (VkViewport){0, EFB_PIXEL_HEIGHT, EFB_PIXEL_WIDTH, -(float)EFB_PIXEL_HEIGHT, 0, 1};
++  TIMELINE_BEGIN("Vulkan device initialization");
+   vk_create_device();
+   create_render_pass();
++  TIMELINE_END("Vulkan device initialization");
++  TIMELINE_BEGIN("shader and pipeline cache load");
+   vk_pipelines_start(attributes, attribute_count, bytes);
++  TIMELINE_END("shader and pipeline cache load");
++  TIMELINE_BEGIN("initial frame resources");
++  TIMELINE_BEGIN("frame command buffers");
+   vk_create_frames();
++  TIMELINE_END("frame command buffers");
++  TIMELINE_BEGIN("Wii framebuffer allocation");
+   create_efb();
++  TIMELINE_END("Wii framebuffer allocation");
++  TIMELINE_BEGIN("window swapchain creation");
+   if (vk.surface) vk_create_swapchain();
++  TIMELINE_END("window swapchain creation");
+   vk_window_start(EFB_PIXEL_WIDTH, EFB_PIXEL_HEIGHT);
+   write_shape_indices();
+   begin_frame(&vk.frames[0]);
+   blank_efb(vk.frame->draw);
+-  clear_shader = vk_shader_link(vk_stage_compile(GX_STAGE_VERTEX, clear_vertex_source), vk_stage_compile(GX_STAGE_FRAGMENT, clear_fragment_source));
++  TIMELINE_END("initial frame resources");
++  TIMELINE_BEGIN("clear shader setup");
++  GxStage vertex = vk_stage_builtin(GX_STAGE_VERTEX, clear_vertex_source, clear_vertex_hashes,
++                                    clear_vertex_spirv, sizeof clear_vertex_spirv);
++  GxStage fragment = vk_stage_builtin(GX_STAGE_FRAGMENT, clear_fragment_source, clear_fragment_hashes,
++                                      clear_fragment_spirv, sizeof clear_fragment_spirv);
++  clear_shader = vk_shader_link(vertex, fragment);
++  TIMELINE_END("clear shader setup");
+   if (vk.bounding_box) {
+     box.ring = vk_create_ring(4 * sizeof(int32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+     VkDescriptorSetAllocateInfo allocate = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = vk.descriptor_pool,
+--- a/recomp/runtime/gx_vulkan.h
++++ b/recomp/runtime/gx_vulkan.h
+@@ -132,7 +132,10 @@
+ 
+ // gx_vulkan_pipeline.c
+ void vk_pipelines_start(const GxAttribute *attributes, int attribute_count, size_t vertex_bytes);
++void vk_warm_shader_compiler(void);
+ GxStage vk_stage_compile(int kind, const char *text);
++GxStage vk_stage_builtin(int kind, const char *text, const uint64_t hashes[2],
++                         const uint32_t *code, size_t bytes);
+ GxShader vk_shader_link(GxStage vertex, GxStage fragment);
+ // A program's vertices hold only what its vertex shader reads of a Vertex, packed in the
+ // order of their locations: each run copies `words` words from word `from` of a Vertex.
+--- a/recomp/runtime/gx_vulkan_pipeline.c
++++ b/recomp/runtime/gx_vulkan_pipeline.c
+@@ -417,9 +417,6 @@
+ void vk_pipelines_start(const GxAttribute *attributes, int attribute_count, size_t vertex_bytes) {
+   create_set_layouts();
+   create_pipeline_layout();
+-  compiler = shaderc_compiler_initialize();
+-  options = shaderc_compile_options_initialize();
+-  shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
+   open_cache();
+   size_t driver_bytes = 0;
+   void *driver_data = cache_folder[0] ? read_whole("driver.bin", &driver_bytes) : 0;
+@@ -462,6 +459,46 @@
+ static uint64_t text_hash(int kind, const char *source, size_t bytes) {
+   uint64_t hash = hash_text(source, bytes) ^ (uint64_t)(kind + 1);
+   return hash ? hash : 1;
++}
++
++static pthread_t warmup_thread;
++static int warmup_started;
++
++static void create_compiler(void) {
++  compiler = shaderc_compiler_initialize();
++  options = shaderc_compile_options_initialize();
++  if (!compiler || !options) {
++    fprintf(stderr, "shader: could not initialize shaderc\n");
++    exit(9);
++  }
++  shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_1);
++}
++
++static void *warm_compiler(void *unused) {
++  (void)unused;
++  double start = seconds_now();
++  create_compiler();
++  // shaderc parses its built-in GLSL declarations on the first compilation.
++  // Warm that process-wide state while the guest is still starting.
++  static const char starter[] = "#version 450\nvoid main() { gl_Position = vec4(0.0); }\n";
++  shaderc_compilation_result_t result = shaderc_compile_into_spv(compiler, starter, sizeof starter - 1,
++      shaderc_vertex_shader, "wii-recomp-warmup", "main", options);
++  if (result) shaderc_result_release(result);
++  if (getenv("WII_RECOMP_SHADER_LOG"))
++    fprintf(stderr, "shader: compiler warmup finished in %.2f ms\n", (seconds_now() - start) * 1000);
++  return 0;
++}
++
++void vk_warm_shader_compiler(void) {
++  warmup_started = !pthread_create(&warmup_thread, 0, warm_compiler, 0);
++}
++
++static void ensure_compiler(void) {
++  if (warmup_started) {
++    pthread_join(warmup_thread, 0);
++    warmup_started = 0;
++  }
++  if (!compiler) create_compiler();
+ }
+ 
+ static shaderc_compilation_result_t compile_text(shaderc_compiler_t with, int kind, const char *source, size_t bytes) {
+@@ -487,6 +524,7 @@
+ }
+ 
+ GxStage vk_stage_compile(int kind, const char *text) {
++  ensure_compiler();
+   static char source[TEXT_BYTES];
+   size_t bytes = full_text(source, sizeof source, text);
+   uint64_t hash = text_hash(kind, source, bytes);
+@@ -542,6 +580,7 @@
+   }
+   long cores = sysconf(_SC_NPROCESSORS_ONLN);
+   int workers = cores < 1 ? 1 : cores > MOST_WORKERS ? MOST_WORKERS : (int)cores;
++  if (job_count) ensure_compiler();
+   if (workers > job_count) workers = job_count;
+   pthread_t threads[MOST_WORKERS];
+   for (int i = 0; i < workers; i++) pthread_create(&threads[i], 0, compile_jobs, 0);
+@@ -745,6 +784,23 @@
+   return slot->pipeline;
+ }
+ 
++GxStage vk_stage_builtin(int kind, const char *text, const uint64_t hashes[2],
++                         const uint32_t *code, size_t bytes) {
++  char source[TEXT_BYTES];
++  uint64_t hash = text_hash(kind, source, full_text(source, sizeof source, text));
++  if (hash != hashes[!!vk.dual_source]) return vk_stage_compile(kind, text);
++  GxStage found = stage_find(hash);
++  if (found) return found;
++  GxStage stage = stage_keep(hash, code, bytes);
++  uint32_t code_bytes = (uint32_t)bytes;
++  uint8_t header[sizeof hash + sizeof code_bytes];
++  memcpy(header, &hash, sizeof hash);
++  memcpy(header + sizeof hash, &code_bytes, sizeof code_bytes);
++  queue_record(stages_file, header, sizeof header, code, bytes);
++  if (cache_trace) fprintf(stderr, "shader: built-in stage %016llx loaded\n", (unsigned long long)hash);
++  return stage;
++}
++
+ void vk_pipeline_prepare(GxShader shader, const GxRenderState *state) { vk_pipeline_find(shader, state); }
+ 
+ // Many pipelines at once, on as many workers as there are cores, up to 8, for the start.
