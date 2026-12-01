@@ -1,0 +1,21 @@
+--- a/recomp/runtime/modules.c
++++ b/recomp/runtime/modules.c
+@@ -51,14 +51,13 @@
+   return 0;
+ }
+
+-// A REL's header keeps its number while it's linked, and an RSO's its section table with
+-// the code's place and size; another module loaded over it changes that (RSOs have no
+-// number, and Mario Sports Mix loads each sport's where the menu's was). Then its
+-// functions are let go, and the next call there finds whichever module is there now.
++// Different RELs can use the same module ID and be linked into the same heap
++// block. The ID alone then leaves old dispatch slots active. Check the linked
++// section table as well, for both RELs and RSOs.
+ int modules_still_bound(int number) {
+   const Module *module = title->modules[number];
+   uint32_t header = headers[number], found;
+-  if (header && (module->id ? rd32(header) == module->id : looks_linked(module, *module->code, &found) && found == header)) return 1;
++  if (header && looks_linked(module, *module->code, &found) && found == header) return 1;
+   if (header) {
+     uint32_t code = *module->code;
+     for (int i = 0; i < module->function_count; i++) dispatch_forget_module(code + module->functions[i].offset, number);
