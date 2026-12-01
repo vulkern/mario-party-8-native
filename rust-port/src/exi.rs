@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{TIME_BASE_HZ, memory::WiiRam};
@@ -15,6 +16,10 @@ const DMA: u32 = 2;
 const SRAM_START: u32 = 0x800000;
 const SRAM_END: u32 = 0x800400;
 const RTC_FLAGS: u32 = 0x840020;
+const LEGACY_UART_DATA: u32 = 0x800400;
+const UART_MODE: u32 = 0xc00000;
+const UART_DATA: u32 = 0xc00004;
+const UART_LOG_CAPACITY: usize = 4096;
 const JAPANESE_FONT: u32 = 0x1aff00;
 const WESTERN_FONT: u32 = 0x1fcf00;
 const FIRMWARE_END: u32 = 0x200000;
@@ -54,6 +59,10 @@ impl Fonts {
 }
 
 impl Exi {
+    pub(crate) fn take_uart_output(&mut self) -> Vec<u8> {
+        self.rtc.uart_output.drain(..).collect()
+    }
+
     pub(crate) fn install_fonts(&mut self, japanese: Vec<u8>, western: Vec<u8>) -> bool {
         if japanese.is_empty()
             || western.is_empty()
@@ -190,6 +199,8 @@ struct Rtc {
     adjustment: u32,
     flags: [u8; 4],
     sram: [u8; 0x44],
+    uart_mode: u8,
+    uart_output: VecDeque<u8>,
 }
 
 impl Default for Rtc {
@@ -209,6 +220,8 @@ impl Default for Rtc {
             adjustment: 0,
             flags: [0; 4],
             sram,
+            uart_mode: 0,
+            uart_output: VecDeque::new(),
         }
     }
 }
@@ -227,8 +240,10 @@ impl Rtc {
     fn can_read(&self, fonts: &Fonts) -> Option<()> {
         let address = self.address();
         (self.command_bytes == 4
-            && (matches!(address, SRAM_START..SRAM_END | RTC_FLAGS)
-                || self.command & (1 << 31) == 0 && fonts.locate(address).is_some()))
+            && (matches!(
+                address,
+                SRAM_START..SRAM_END | RTC_FLAGS | UART_MODE | UART_DATA | LEGACY_UART_DATA
+            ) || self.command & (1 << 31) == 0 && fonts.locate(address).is_some()))
         .then_some(())
     }
 
@@ -283,6 +298,22 @@ impl Rtc {
                     return Some(self.flags[slot]);
                 }
                 self.flags[slot] = input;
+            }
+            UART_MODE => {
+                if !write {
+                    return Some(self.uart_mode);
+                }
+                if position == 0 {
+                    self.uart_mode = input;
+                }
+            }
+            UART_DATA | LEGACY_UART_DATA => {
+                if write && input != 0 {
+                    if self.uart_output.len() == UART_LOG_CAPACITY {
+                        self.uart_output.pop_front();
+                    }
+                    self.uart_output.push_back(input);
+                }
             }
             _ if !write => {
                 let (font, start) = fonts.locate(address)?;

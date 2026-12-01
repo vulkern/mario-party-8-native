@@ -87,7 +87,8 @@ The DSP control register provides initialization timing and interrupt flags.
 The Audio Interface exposes its sample counter, volume and timing interrupt.
 DSP program execution, audio DMA and sound output are pending.
 The EXI controller executes immediate and RAM DMA transfers for the RTC and
-in-memory SRAM and signals transfer completion. The probe can serve locally
+in-memory SRAM and signals transfer completion. It implements the Wii debug
+UART initialization and captures up to 4096 recent guest serial bytes. The probe can serve locally
 provided fonts. Other firmware ROM reads and memory card devices are pending.
 The disc interface supports register access, inquiry, disc ID, raw DMA reads
 and completion/error interrupts. Command timing, encrypted partitions and IOS

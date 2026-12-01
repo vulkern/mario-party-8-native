@@ -108,11 +108,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!(
             "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {reason}"
         );
+        report_uart(&mut bus);
         return Ok(());
     }
     println!(
         "Completed {limit} step calls; budget reached at PC {:#010x}",
         state.pc
     );
+    report_uart(&mut bus);
     Ok(())
+}
+
+fn report_uart(bus: &mut System) {
+    let output = bus.0.take_debug_uart_output();
+    if !output.is_empty() {
+        println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
+    }
 }

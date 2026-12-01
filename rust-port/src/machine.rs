@@ -236,6 +236,11 @@ impl BootMachine {
         self.exi.install_fonts(japanese, western)
     }
 
+    /// Drain the most recent guest debug UART bytes received over EXI.
+    pub fn take_debug_uart_output(&mut self) -> Vec<u8> {
+        self.exi.take_uart_output()
+    }
+
     /// Attach a local read-only WIIRDISC image to the disc interface.
     pub fn mount_disc(&mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         self.disc.mount(crate::Disc::open(path)?);
@@ -316,6 +321,29 @@ impl BootMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exi_uart_accepts_wii_initialization_and_serial_output() {
+        let mut machine = BootMachine::default();
+        let status = 0xcd00_6800;
+        let control = status + 12;
+        let data = status + 16;
+        for (command, payload) in [
+            (0xb000_0000, 0xf200_0000),
+            (0xb000_0000, 0xf300_0000),
+            (0xb000_0100, 0x6869_0d00),
+            (0xa001_0000, 0x2e00_0000),
+        ] {
+            assert!(machine.write(status, 4, 0));
+            assert!(machine.write(status, 4, 0x140));
+            assert!(machine.write(data, 4, command));
+            assert!(machine.write(control, 4, 0x35));
+            assert!(machine.write(data, 4, payload));
+            assert!(machine.write(control, 4, 0x35));
+        }
+        assert_eq!(machine.take_debug_uart_output(), b"hi\r.");
+        assert!(machine.take_debug_uart_output().is_empty());
+    }
 
     #[test]
     fn disc_interface_routes_inquiry_dma_and_reports_drive_errors() {
