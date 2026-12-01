@@ -5,7 +5,9 @@ param(
     [int] $InstructionLimit = 1000000,
     [string[]] $Root = @(),
     [string] $FontDirectory,
-    [string] $DiscPath
+    [string] $DiscPath,
+    [ValidateRange(0, 32)]
+    [int] $DiscoveryPasses = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,9 +24,6 @@ Write-Host "Local Rust boot probe: $work"
 
 $codegen = Join-Path $PSScriptRoot 'Cargo.toml'
 $codegenTarget = Join-Path $probeRoot 'codegen-target'
-cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- --dol-entry $dol $generated @Root
-if ($LASTEXITCODE -ne 0) { throw "DOL translation failed ($LASTEXITCODE)." }
-
 $manifest = Join-Path $work 'Cargo.toml'
 @'
 [package]
@@ -40,5 +39,22 @@ path = "probe.rs"
 mp8-disc = { path = "../../../rust-port" }
 '@ | Set-Content -LiteralPath $manifest -Encoding Ascii
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'probe.rs.txt') -Destination (Join-Path $work 'probe.rs')
-cargo run --offline --manifest-path $manifest -- $dol $InstructionLimit @probeArgs
-if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
+$roots = @($Root)
+for ($pass = 0; $pass -le $DiscoveryPasses; $pass++) {
+    cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- --dol-entry $dol $generated @roots
+    if ($LASTEXITCODE -ne 0) { throw "DOL translation failed ($LASTEXITCODE)." }
+
+    $observed = Join-Path $work "indirect-target-$pass.txt"
+    $argsForPass = @($probeArgs)
+    if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
+    cargo run --offline --manifest-path $manifest -- $dol $InstructionLimit @argsForPass
+    if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
+    if (!(Test-Path -LiteralPath $observed -PathType Leaf)) { break }
+
+    $target = (Get-Content -LiteralPath $observed -Raw).Trim()
+    if ($target -notmatch '^[0-9a-f]{8}$') { throw "Invalid observed indirect target." }
+    if ($roots -contains $target) { break }
+    $roots += $target
+    Set-Content -LiteralPath (Join-Path $work 'roots.txt') -Value $roots -Encoding Ascii
+    Write-Host "Retranslating with observed indirect target 0x$target."
+}

@@ -18,6 +18,11 @@ Run the CPU boot probe against a local DOL from any Wii title:
 ```
 
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
+Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
+targets. The probe accepts a target only when a link-register or count-register
+branch reaches an untranslated instruction in the same DOL's text. Each replay
+starts from fresh guest state. The combined roots are saved locally as
+`roots.txt` beside that run's generated source.
 Pass `-FontDirectory` to load local `font_japanese.bin` and `font_western.bin`
 resources for firmware font reads over EXI.
 Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive.

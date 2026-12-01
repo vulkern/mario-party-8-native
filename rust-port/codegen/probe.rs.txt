@@ -50,6 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
+    let mut discovery = None;
     for option in extra.chunks(2) {
         match option {
             [flag, directory] if flag == "--fonts" => {
@@ -61,7 +62,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             [flag, path] if flag == "--disc" => bus.0.mount_disc(path)?,
-            _ => return Err("expected --fonts DIRECTORY or --disc IMAGE".into()),
+            [flag, path] if flag == "--discovery-file" => discovery = Some(path),
+            _ => {
+                return Err(
+                    "expected --fonts DIRECTORY, --disc IMAGE or --discovery-file PATH".into(),
+                );
+            }
         }
     }
     dol.load(&mut bus.0.ram);
@@ -75,7 +81,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
         let reason = match exit {
             Exit::Budget => continue,
-            Exit::Outside(address) => format!("untranslated PC {address:#010x}"),
+            Exit::Outside(address) => {
+                if let Some(file) = discovery
+                    && dol.text_range(address, 4).is_ok()
+                    && let Ok(bytes) = dol.text_range(start_pc, 4)
+                {
+                    let word = u32::from_be_bytes(bytes.try_into().unwrap());
+                    if word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 528) {
+                        std::fs::write(file, format!("{address:08x}\n"))?;
+                    }
+                }
+                format!("untranslated PC {address:#010x}")
+            }
             Exit::Unsupported { word, .. } => format!("unsupported opcode {word:#010x}"),
             Exit::Memory { address, bytes, .. } => {
                 format!("unhandled memory access at {address:#010x} ({bytes} bytes)")
