@@ -15,6 +15,7 @@ use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
+use crate::processor_interface::ProcessorInterface;
 use crate::serial_interface::SerialInterface;
 use crate::video_interface::VideoInterface;
 
@@ -55,6 +56,7 @@ pub struct BootMachine {
     clock: TimeBase,
     interrupt_sources: u32,
     interrupt_mask: u32,
+    processor: ProcessorInterface,
     ipc: Ipc,
     memory_interface: MemoryInterface,
     dsp: DspControl,
@@ -144,20 +146,21 @@ impl BootMachine {
         {
             return Some(self.serial.read(register));
         }
-        let value = match physical & !3 {
-            PI_CAUSE => self.active_interrupt_sources() | PI_RESET_BUTTON_UP,
-            PI_MASK => self.interrupt_mask,
-            _ => {
-                if bytes == 4
-                    && let Some(value) = self.ipc.read(physical)
-                {
-                    return Some(value);
-                }
-                return self
-                    .memory_interface
-                    .read(physical, bytes)
-                    .or_else(|| self.ram.read(address, bytes));
+        let word = match physical & !3 {
+            PI_CAUSE => Some(self.active_interrupt_sources() | PI_RESET_BUTTON_UP),
+            PI_MASK => Some(self.interrupt_mask),
+            register => self.processor.read_word(register),
+        };
+        let Some(value) = word else {
+            if bytes == 4
+                && let Some(value) = self.ipc.read(physical)
+            {
+                return Some(value);
             }
+            return self
+                .memory_interface
+                .read(physical, bytes)
+                .or_else(|| self.ram.read(address, bytes));
         };
         match (bytes, physical & 3) {
             (4, 0) => Some(value),
@@ -212,6 +215,7 @@ impl BootMachine {
         match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
             (4, PI_MASK) => self.interrupt_mask = value,
+            (4, physical) if self.processor.write_word(physical, value) => {}
             (2, DSP_CONTROL) => self.dsp.write(value as u16, self.host_time_base()),
             (4, physical) if self.ipc.write(physical, value) => {}
             (_, physical)
@@ -713,6 +717,27 @@ mod tests {
         assert_eq!(machine.read(0xcc00_4010, 2), Some(0xff));
         assert_eq!(machine.read(0xcc00_4012, 2), None);
         assert_eq!(machine.read(0xcc00_401d, 2), None);
+    }
+
+    #[test]
+    fn processor_interface_reset_code_and_fifo_registers_follow_bus_width() {
+        let mut machine = BootMachine::default();
+        let pi = 0xcc00_3000;
+        assert_eq!(machine.read(pi + 0x24, 4), Some(0));
+        assert!(machine.write(pi + 0x24, 4, 0x1234_5678));
+        assert_eq!(machine.read(pi + 0x24, 2), Some(0x1234));
+        assert_eq!(machine.read(pi + 0x26, 2), Some(0x5678));
+        assert!(!machine.write(pi + 0x26, 2, 0x1234));
+        assert_eq!(machine.read(0x0c00_3024, 4), Some(0x1234_5678));
+
+        for offset in [0x0c, 0x10, 0x14] {
+            assert!(machine.write(pi + offset, 4, 0xf000_123f));
+            assert_eq!(machine.read(pi + offset, 4), Some(0x1000_1220));
+        }
+        assert_eq!(machine.read(pi + 0x2c, 4), Some(0x2465_00b1));
+        assert!(!machine.write(pi + 0x2c, 4, 0));
+        assert!(machine.write(pi + 0x30, 4, u32::MAX));
+        assert_eq!(machine.read(pi + 0x30, 4), Some(0x07ff_ffff));
     }
 
     #[test]

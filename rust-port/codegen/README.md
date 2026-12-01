@@ -81,8 +81,10 @@ on a monotonic host clock. Guest writes change the guest counter without
 affecting device time. The production launcher still uses the hybrid host.
 Unsupported instructions
 abort translation and report the word and guest address.
-The boot machine routes RAM and the Processor Interface's interrupt cause and
-mask through its bus methods. The Hollywood IPC mailbox exposes requests and
+The boot machine routes RAM and the Processor Interface's interrupt, reset
+code, hardware revision and aligned graphics FIFO pointer registers through
+its bus methods. Graphics FIFO consumption and reset are pending.
+The Hollywood IPC mailbox exposes requests and
 queues completed replies, with acknowledge and reply interrupts routed through
 both controllers. An IOS host must consume requests and write results to RAM.
 The CPU handles system-call exception entry, the SDK synchronization
