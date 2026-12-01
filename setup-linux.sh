@@ -28,6 +28,12 @@ RUNTIME=$HERE/build/runtime
 [ -d "$RUNTIME/.git" ] || git clone --quiet "$REPO" "$RUNTIME"
 git -C "$RUNTIME" fetch --quiet origin
 git -C "$RUNTIME" checkout --quiet "$COMMIT"
+for name in runtime-module-fallback.patch runtime-module-reuse.patch runtime-title-debug.patch; do
+  patch="$HERE/patches/$name"
+  if ! git -C "$RUNTIME" apply --reverse --check "$patch" >/dev/null 2>&1; then
+    git -C "$RUNTIME" apply "$patch"
+  fi
+done
 if ! ls "$HOME"/.local/lib*/libSDL3.so* >/dev/null 2>&1 && ! pkg-config --exists sdl3 2>/dev/null; then
   "$RUNTIME/recomp/tools/sdl3_setup.sh" --prefix "$HOME/.local"
 fi

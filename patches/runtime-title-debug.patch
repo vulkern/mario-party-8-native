@@ -1,0 +1,55 @@
+--- a/recomp/runtime/main.c
++++ b/recomp/runtime/main.c
+@@ -109,6 +109,12 @@
+
+ // A disc image carries its own native code, which is written out once to the cache.
+ static void load_title_from_disc(void) {
++  const char *override = getenv("WII_RECOMP_NATIVE");
++  if (override && *override) {
++    fprintf(stderr, "title: loading explicitly selected native library\n");
++    title_load(override);  // The disc boot still verifies the program hash and title interface.
++    return;
++  }
+   char path[PATH_MAX];
+   if (!drive_native(getenv("WII_RECOMP_CACHE"), path, sizeof path)) {
+     fprintf(stderr, "stop: this disc has no native code for %s\n", drive_platform());
+--- a/recomp/runtime/debug.c
++++ b/recomp/runtime/debug.c
+@@ -96,12 +96,37 @@
+ // A function built with WII_RECOMP_EMIT_TRACE calls this as it starts: who called it, with
+ // what, on which of the game's threads, and when (milliseconds). The first 4,000 calls
+ // from the count in WII_RECOMP_TRACE_FROM on are printed.
++// An optional bounded memory sample from r3 at one instrumented call site.
++static void debug_trace_memory(unsigned address) {
++  static unsigned site, offset, bytes;
++  static int initialized;
++  if (!initialized) {
++    const char *spec = getenv("WII_RECOMP_TRACE_MEMORY");
++    char extra;
++    initialized = 1;
++    if (spec && (sscanf(spec, "%x:%x:%u%c", &site, &offset, &bytes, &extra) != 3 || bytes > 64)) {
++      bytes = 0;
++      fprintf(stderr, "trace memory: expected hex call address:hex r3 offset:decimal bytes (1-64)\n");
++    }
++  }
++  if (address != site || !bytes) return;
++  if (offset > UINT32_MAX - cpu.r[3]) return;
++  uint32_t start = cpu.r[3] + offset;
++  // Debugger reads must stay within Wii RAM, including at region boundaries.
++  if (bytes - 1 > UINT32_MAX - start || !is_guest(start) || !is_guest(start + bytes - 1) ||
++      ((start ^ (start + bytes - 1)) & 0x10000000u)) return;
++  fprintf(stderr, "trace memory %08x at %08x:", address, start);
++  for (unsigned i = 0; i < bytes; i++) fprintf(stderr, " %02x", rd8(start + i));
++  fputc('\n', stderr);
++}
++
+ void debug_trace_call(unsigned address) {
+   static long seen, from = -1;
+   if (from < 0) from = getenv("WII_RECOMP_TRACE_FROM") ? atol(getenv("WII_RECOMP_TRACE_FROM")) : 0;
+   if (seen++ < from || seen > from + 4000) return;
+   fprintf(stderr, "call %08x from %08x r3 %08x r4 %08x thread %08x at %.2f\n", address, cpu.lr, cpu.r[3], cpu.r[4], rd32(0x800000e4),
+           (double)time_base() / 60750.0);
++  debug_trace_memory(address);
+ }
+
+ // With the frame log on, the time since the last picture reached the window: what the

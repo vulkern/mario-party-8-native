@@ -56,6 +56,14 @@ are under `build/rust-port/benchmarks`. `--image` selects a different Wii Recomp
 image to run through the same harness. The first frame can be part of startup.
 With `--native-library`, both hosts load the same existing title DLL for the
 selected image. This allows a comparison without the disc-to-cache copy.
+For debugging a translated function, build the title locally with
+`WII_RECOMP_EMIT_TRACE` set to its hexadecimal address. Set
+`WII_RECOMP_NATIVE` to that title library when testing the existing disc image.
+The runtime checks the title interface and disc program hash. For a bounded
+memory sample, set `WII_RECOMP_TRACE_MEMORY` to the call address, an offset from
+guest register r3, and a byte count (1?64). Use hexadecimal for the first two
+fields and decimal for the count, as in `80123456:100:32`.
+
 Reports also include new shader stage and pipeline timings. Add
 `--trace-frames 100` to write a Chrome trace for each host and list the longest
 Vulkan and host operations in the report. The startup trace separates Vulkan device
