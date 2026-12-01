@@ -57,13 +57,13 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
             })
         );
     }
-    let system_call = 0x4400_0002;
-    let instructions = encode(&[d(14, 3, 0, 1), system_call]);
+    let invalid = 0x4400_0000;
+    let instructions = encode(&[d(14, 3, 0, 1), invalid]);
     assert_eq!(
         translate(&instructions, BASE),
         Err(Error::Unsupported {
             address: BASE + 4,
-            word: system_call
+            word: invalid
         }),
     );
 }
@@ -217,6 +217,8 @@ fn generated_rust_executes_a_synthetic_region() {
                 x(491 | 512, 27, 20, 21),    // divwo r27,r20,r21
                 x(459 | 512, 28, 20, 23),    // divwuo r28,r20,r23
                 x(459 | 512, 29, 20, 22) | 1, // divwuo. r29,r20,r22
+                0x4400_0002,                 // sc, resume after the installed handler
+                d(14, 3, 0, 12),             // addi r3,0,12
             ]),
             BASE,
         )
@@ -240,7 +242,7 @@ fn generated_rust_executes_a_synthetic_region() {
     }
     image.extend_from_slice(&encode(&[
         (18 << 26) | 0x1001, // bl to the second text section on another page
-        0x4400_0002,         // sc, must stop without executing later bytes
+        0x4400_0000,         // reserved encoding, stop without executing later bytes
         0x4e80_0420,         // bctr, reachable through an explicit root
         d(14, 3, 0, 7),
         0x4e80_0020, // blr
@@ -547,10 +549,29 @@ fn float_checks() {
     assert_eq!(&state.r[24..29], &[0x8000_0000, u32::MAX, 1, u32::MAX, 0]);
     assert!(state.summary_overflow && state.overflow);
     assert_eq!(state.cr >> 28, 9);
-    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Outside(0x80004108));
+    assert_eq!(floats::run(&mut state, &mut memory, base, 1), floats::Exit::Budget);
     assert_eq!(state.r[29], 0x4000_0000);
     assert!(state.summary_overflow && !state.overflow);
     assert_eq!(state.cr >> 28, 5);
+
+    let mut vector = [0u8; 12];
+    state.msr = 0x0000_a032;
+    state.r[4] = 1;
+    assert_eq!(floats::run(&mut state, &mut vector, 0xc00, 1), floats::Exit::Budget);
+    assert_eq!(state.pc, 0xc00);
+    assert_eq!(state.srr0, 0x8000410c);
+    assert_eq!(state.srr1, 0x0000_a032);
+    assert_eq!(state.msr, 0);
+    assert_eq!(floats::run(&mut state, &mut vector, 0xc00, 1),
+        floats::Exit::Unsupported { pc: 0xc00, word: 0 });
+    vector[..4].copy_from_slice(&0x60840008_u32.to_be_bytes());
+    vector[4..8].copy_from_slice(&0x7c0004ac_u32.to_be_bytes());
+    vector[8..].copy_from_slice(&0x4c000064_u32.to_be_bytes());
+    assert_eq!(floats::run(&mut state, &mut vector, 0xc00, 4), floats::Exit::Outside(0x80004110));
+    assert_eq!(state.r[4], 9);
+    assert_eq!(state.r[3], 12);
+    assert_eq!(state.msr, 0x0000_a032);
+    assert_eq!(state.exception_vector, None);
 }
 
 fn main() {
@@ -624,7 +645,7 @@ fn main() {
     assert_eq!(state.r[3], 7);
     assert_eq!(state.lr, 0x80004004);
     assert_eq!(linked::run(&mut state, &mut [], 0, 1),
-        linked::Exit::Unsupported { pc: 0x80004004, word: 0x44000002 });
+        linked::Exit::Unsupported { pc: 0x80004004, word: 0x44000000 });
     assert_eq!(state.pc, 0x80004004);
 
     state.pc = 0x80004008;

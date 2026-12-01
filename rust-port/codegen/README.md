@@ -82,7 +82,9 @@ The boot machine routes RAM and the Processor Interface's interrupt cause and
 mask through its bus methods. The Hollywood IPC mailbox exposes requests and
 queues completed replies, with acknowledge and reply interrupts routed through
 both controllers. An IOS host must consume requests and write results to RAM.
-CPU exception entry, IOS services and device scheduling are pending.
+The CPU handles system-call exception entry, the SDK synchronization
+handler installed in guest RAM, and return through `rfi`. Other exception
+sources, IOS services and device scheduling are pending.
 The Memory Interface exposes its 16-bit registers and aligned word pairs.
 Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.

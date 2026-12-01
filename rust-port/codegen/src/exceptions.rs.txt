@@ -1,0 +1,102 @@
+const SAVED_MSR: u32 = 0x87c0_ffff;
+const EXCEPTION_CLEARED_MSR: u32 = 0x0004_ef36;
+const EXCEPTION_PREFIX: u32 = 1 << 6;
+const INTERRUPT_LITTLE_ENDIAN: u32 = 1 << 16;
+const POWER_MANAGEMENT: u32 = 1 << 18;
+const USER_MODE: u32 = 1 << 14;
+
+impl State {
+    #[allow(dead_code)]
+    fn enter_system_call(&mut self, return_pc: u32) {
+        self.srr0 = return_pc;
+        self.srr1 = self.msr & SAVED_MSR;
+        let prefix = if self.msr & EXCEPTION_PREFIX != 0 {
+            0xfff0_0000
+        } else {
+            0
+        };
+        let little_endian = u32::from(self.msr & INTERRUPT_LITTLE_ENDIAN != 0);
+        self.msr = (self.msr & !(EXCEPTION_CLEARED_MSR | 1)) | little_endian;
+        self.pc = prefix | 0xc00;
+        self.exception_vector = Some(self.pc);
+    }
+
+    fn return_from_interrupt(&mut self, bus: &mut impl Bus) -> Result<(), Exit> {
+        if self.msr & USER_MODE != 0 {
+            return Err(Exit::Unsupported {
+                pc: self.pc,
+                word: 0x4c00_0064,
+            });
+        }
+        self.msr = ((self.msr & !SAVED_MSR) | (self.srr1 & SAVED_MSR)) & !POWER_MANAGEMENT;
+        self.pc = self.srr0 & !3;
+        self.exception_vector = None;
+        bus.machine_state_changed(self);
+        Ok(())
+    }
+
+    fn at_exception_vector(&self) -> bool {
+        self.exception_vector
+            .is_some_and(|vector| self.pc.wrapping_sub(vector) < 0x100)
+    }
+}
+
+// The SDK copies its synchronization vector into RAM at startup. Fetch the
+// actual installed words so it can be changed without rebuilding the DOL.
+fn step_exception_vector(
+    state: &mut State,
+    bus: &mut impl Bus,
+    budget: &mut usize,
+) -> Result<(), Exit> {
+    if *budget == 0 {
+        return Err(Exit::Budget);
+    }
+    let pc = state.pc;
+    let word = bus.read(pc, 4).ok_or(Exit::Memory {
+        pc,
+        address: pc,
+        bytes: 4,
+    })?;
+    let source = ((word >> 21) & 31) as usize;
+    let destination = ((word >> 16) & 31) as usize;
+    match word {
+        0x4c00_0064 => {
+            state.return_from_interrupt(bus)?;
+            *budget -= 1;
+            return Ok(());
+        }
+        0x4c00_012c => bus.maintain_memory(Maintenance::SynchronizeInstructions),
+        0x7c00_04ac => bus.maintain_memory(Maintenance::Synchronize),
+        _ if word >> 26 == 24 => state.r[destination] = state.r[source] | u32::from(word as u16),
+        _ if word >> 26 == 31 && word & 1 == 0 => {
+            let number = (((word >> 11) & 31) << 5 | ((word >> 16) & 31)) as u16;
+            match ((word >> 1) & 1023, number) {
+                (339, 26) => state.r[source] = state.srr0,
+                (339, 27) => state.r[source] = state.srr1,
+                (467, 26) => state.srr0 = state.r[source],
+                (467, 27) => state.srr1 = state.r[source],
+                (339, _) => {
+                    state.r[source] = bus.read_spr(number).ok_or(Exit::SpecialRegister {
+                        pc,
+                        number,
+                        write: false,
+                    })?;
+                }
+                (467, _) => {
+                    if !bus.write_spr(number, state.r[source]) {
+                        return Err(Exit::SpecialRegister {
+                            pc,
+                            number,
+                            write: true,
+                        });
+                    }
+                }
+                _ => return Err(Exit::Unsupported { pc, word }),
+            }
+        }
+        _ => return Err(Exit::Unsupported { pc, word }),
+    }
+    state.pc = pc.wrapping_add(4);
+    *budget -= 1;
+    Ok(())
+}
