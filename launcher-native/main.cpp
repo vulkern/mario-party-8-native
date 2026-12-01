@@ -217,6 +217,7 @@ struct Launcher {
     std::deque<std::string> recentBuildLines;
     std::string status = "Settings loaded.";
     int page{};
+    int displaySection{};
     int step = -1;
     float stepProgress{};
     std::streamoff buildLogOffset{};
@@ -517,35 +518,50 @@ struct Launcher {
         }
         if (page == 2) {
             ui::PageHeader("Display", "Changes apply the next time you play.");
-            ui::BeginCard("display", "Resolution and scaling", nullptr, Icon::Display);
-            if (ui::BeginRows("resolution")) {
-                ui::Row("Internal render scale", "Higher scales sharpen 3D graphics and increase GPU load.");
-                choice("##scale", "renderScale", settings, scaleValues, scaleLabels, 2);
-                ui::Row("Upscaling filter", "Choose smooth scaling or preserve hard pixel edges.");
-                choice("##filter", "windowFilter", settings, windowFilters, windowFilterLabels);
-                ui::Row("Start in fullscreen", "F11 switches while playing.");
-                auto mode = settings.value("displayMode", "windowed") == "fullscreen";
-                if (ui::Toggle("fullscreen", &mode)) settings["displayMode"] = mode ? "fullscreen" : "windowed";
-                ui::Row("Fullscreen mode", "Modes are listed for the primary monitor. Unavailable modes use the desktop.");
-                fullscreenChoice(settings, videoModes);
-                ui::Row("Aspect ratio", "Keep the Wii picture's original proportions or fill the window.");
-                choice("##aspect", "windowAspect", settings, windowAspects, windowAspectLabels);
-                ui::Row("Custom window size");
-                toggle("customWindow", settings);
-                if (settings.value("customWindow", false)) {
-                    ui::Row("Window width and height", "Enter dimensions in pixels.");
-                    int size[]{settings.value("windowWidth", 1280), settings.value("windowHeight", 720)};
-                    ImGui::SetNextItemWidth(Dp(245));
-                    if (ImGui::InputInt2("##size", size)) {
-                        settings["windowWidth"] = std::clamp(size[0], 320, 8192);
-                        settings["windowHeight"] = std::clamp(size[1], 240, 8192);
-                    }
-                    if (!settings.contains("windowWidth")) settings["windowWidth"] = 1280;
-                    if (!settings.contains("windowHeight")) settings["windowHeight"] = 720;
+            if (ImGui::BeginTabBar("display-sections")) {
+                if (ImGui::BeginTabItem("Resolution")) {
+                    displaySection = 0;
+                    ImGui::EndTabItem();
                 }
-                ui::EndRows();
+                if (ImGui::BeginTabItem("Frame pacing")) {
+                    displaySection = 1;
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
             }
-            ui::EndCard();
+            ImGui::Spacing();
+            if (displaySection == 0) {
+                ui::BeginCard("display", "Resolution and scaling", nullptr, Icon::Display);
+                if (ui::BeginRows("resolution")) {
+                    ui::Row("Internal render scale", "Higher scales sharpen 3D graphics and increase GPU load.");
+                    choice("##scale", "renderScale", settings, scaleValues, scaleLabels, 2);
+                    ui::Row("Upscaling filter", "Choose smooth scaling or preserve hard pixel edges.");
+                    choice("##filter", "windowFilter", settings, windowFilters, windowFilterLabels);
+                    ui::Row("Start in fullscreen", "F11 switches while playing.");
+                    auto mode = settings.value("displayMode", "windowed") == "fullscreen";
+                    if (ui::Toggle("fullscreen", &mode)) settings["displayMode"] = mode ? "fullscreen" : "windowed";
+                    ui::Row("Fullscreen mode", "Modes are listed for the primary monitor. Unavailable modes use the desktop.");
+                    fullscreenChoice(settings, videoModes);
+                    ui::Row("Aspect ratio", "Keep the Wii picture's original proportions or fill the window.");
+                    choice("##aspect", "windowAspect", settings, windowAspects, windowAspectLabels);
+                    ui::Row("Custom window size");
+                    toggle("customWindow", settings);
+                    if (settings.value("customWindow", false)) {
+                        ui::Row("Window width and height", "Enter dimensions in pixels.");
+                        int size[]{settings.value("windowWidth", 1280), settings.value("windowHeight", 720)};
+                        ImGui::SetNextItemWidth(Dp(245));
+                        if (ImGui::InputInt2("##size", size)) {
+                            settings["windowWidth"] = std::clamp(size[0], 320, 8192);
+                            settings["windowHeight"] = std::clamp(size[1], 240, 8192);
+                        }
+                        if (!settings.contains("windowWidth")) settings["windowWidth"] = 1280;
+                        if (!settings.contains("windowHeight")) settings["windowHeight"] = 720;
+                    }
+                    ui::EndRows();
+                }
+                ui::EndCard();
+                return;
+            }
             ui::BeginCard("frames", "Frame pacing", nullptr, Icon::Display);
             if (ui::BeginRows("pacing")) {
                 ui::Row("Vulkan presentation", "Available modes depend on your graphics driver.");
@@ -706,7 +722,13 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
-    ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
+    auto& style = ImGui::GetStyle();
+    style.TabBarBorderSize = 0.0f;
+    style.Colors[ImGuiCol_Tab] = style.Colors[ImGuiCol_TabDimmed] = ui::color::card;
+    style.Colors[ImGuiCol_TabHovered] = ui::color::card_hover;
+    style.Colors[ImGuiCol_TabSelected] = style.Colors[ImGuiCol_TabDimmedSelected] = ui::color::accent_dark;
+    style.Colors[ImGuiCol_TabSelectedOverline] = style.Colors[ImGuiCol_TabDimmedSelectedOverline] = ui::color::accent;
+    style.Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
     const std::array pages{"Play", "Build", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;

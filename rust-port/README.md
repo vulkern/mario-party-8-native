@@ -52,6 +52,8 @@ and save directories. It records the first rendered frame, presentation
 intervals, the worst logged frame and premature exits. The logs and JSON report
 are under `build/rust-port/benchmarks`. `--image` selects a different Wii Recomp
 image to run through the same harness. The first frame can be part of startup.
+With `--native-library`, both hosts load the same existing title DLL for the
+selected image. This allows a comparison without the disc-to-cache copy.
 
 For isolating regressions, build the same hybrid with C video timing and pass its
 executable to the harness:

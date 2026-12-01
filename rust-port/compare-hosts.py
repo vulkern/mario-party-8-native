@@ -14,14 +14,14 @@ PRESENT = re.compile(r"^shown ([0-9.]+)")
 SLOW = re.compile(r"^slow frame ([0-9.]+) ms: stream ([0-9.]+), present ([0-9.]+), disc ([0-9.]+)")
 
 
-def measure(executable, image, folder, seconds, mode):
+def measure(executable, image, folder, args):
     folder.mkdir()
     msys = Path(os.environ.get("MSYS2_ROOT", "C:/msys64"))
     env = {
         **{key: value for key, value in os.environ.items() if not key.startswith("WII_RECOMP_")},
         "PATH": os.pathsep.join((str(ROOT / "play"), str(msys / "clang64" / "bin"), os.environ["PATH"])),
         "WII_RECOMP_SCALE": "2",
-        "WII_RECOMP_PRESENT": mode,
+        "WII_RECOMP_PRESENT": args.present,
         "WII_RECOMP_FULLSCREEN": "0",
         "WII_RECOMP_FPS_LOG": "1",
         "WII_RECOMP_FRAME_LOG": "1",
@@ -37,6 +37,8 @@ def measure(executable, image, folder, seconds, mode):
         "WII_RECOMP_REMOTE_SLOTS": str(folder / "remotes.txt"),
         "WII_RECOMP_CERTIFICATES": str(folder / "certificates"),
     }
+    if args.native_library:
+        env["WII_RECOMP_NATIVE"] = str(args.native_library)
     log_path = folder / "runtime.log"
     first_picture = None
     began = time.monotonic()
@@ -44,7 +46,7 @@ def measure(executable, image, folder, seconds, mode):
         process = subprocess.Popen([executable, image], cwd=folder, env=env,
                                    stdout=output, stderr=subprocess.STDOUT)
         try:
-            while process.poll() is None and time.monotonic() - began < seconds:
+            while process.poll() is None and time.monotonic() - began < args.seconds:
                 if first_picture is None and b"frame 1:" in reader.read():
                     first_picture = round(time.monotonic() - began, 2)
                 elif first_picture is None:
@@ -89,6 +91,8 @@ def main():
     parser.add_argument("--present", choices=("fifo", "immediate", "mailbox"), default="fifo")
     parser.add_argument("--rust-host", type=Path,
                         default=ROOT / "build" / "rust-port" / "hybrid" / "recomp" / "build" / "wii-recomp.exe")
+    parser.add_argument("--native-library", type=Path,
+                        help="Use the same existing native title DLL for both hosts, bypassing disc extraction")
     args = parser.parse_args()
     if args.seconds < 5:
         parser.error("--seconds must be at least 5")
@@ -97,7 +101,11 @@ def main():
         "rust": args.rust_host.resolve(),
     }
     image = args.image.resolve()
-    for path in (image, *hosts.values()):
+    if args.native_library:
+        args.native_library = args.native_library.resolve()
+    for path in (image, *hosts.values(), args.native_library):
+        if path is None:
+            continue
         if not path.is_file():
             parser.error(f"Required file missing: {path}")
     folder = ROOT / "build" / "rust-port" / "benchmarks" / f"{time.time_ns()}"
@@ -105,7 +113,7 @@ def main():
     report = {}
     for name, executable in hosts.items():
         print(f"Measuring {name} for up to {args.seconds} seconds", flush=True)
-        report[name] = measure(executable, image, folder / name, args.seconds, args.present)
+        report[name] = measure(executable, image, folder / name, args)
     result = json.dumps(report, indent=2)
     (folder / "report.json").write_text(result + "\n", encoding="utf-8")
     print(result)
