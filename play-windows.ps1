@@ -1,6 +1,7 @@
 param(
   [string]$DataRoot,
-  [switch]$Rust
+  [switch]$Rust,
+  [switch]$Pal60
 )
 $ErrorActionPreference = 'Stop'
 if (-not $DataRoot) { $DataRoot = $env:RECOMPLAUNCHER_DATA }
@@ -9,6 +10,7 @@ $game = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'game.json') -Raw | Co
 $play = Join-Path $DataRoot 'play'
 $image = Join-Path $play "games\$($game.id).wrd"
 $exe = Join-Path $play 'wii-recomp.exe'
+if ($Pal60) { $Rust = $true }
 if ($Rust) {
   $exe = Join-Path $PSScriptRoot 'build\rust-port\hybrid\recomp\build\wii-recomp.exe'
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
@@ -19,6 +21,17 @@ if ($Rust) {
 }
 if (-not ((Test-Path -LiteralPath $exe -PathType Leaf) -and (Test-Path -LiteralPath $image -PathType Leaf))) {
   throw 'Run setup-windows.ps1 with your disc image before playing.'
+}
+if ($Pal60) {
+  $palLibrary = Join-Path $DataRoot 'build\runtime\recomp\build-RM8P01\title-pal60.dll'
+  if (-not (Test-Path -LiteralPath $palLibrary -PathType Leaf)) {
+    throw 'Build the experimental PAL60 library first with py -3 tools/build-pal60.py.'
+  }
+  $env:WII_RECOMP_NATIVE = $palLibrary
+  $palData = Join-Path $DataRoot 'build\rust-port\pal60-data'
+  if (-not $env:WII_RECOMP_SAVES) { $env:WII_RECOMP_SAVES = Join-Path $palData 'saves' }
+  if (-not $env:WII_RECOMP_TITLE_DATA) { $env:WII_RECOMP_TITLE_DATA = Join-Path $palData 'title-data' }
+  if (-not $env:WII_RECOMP_WINDOW_TITLE) { $env:WII_RECOMP_WINDOW_TITLE = "$($game.title) - Rust Hybrid PAL60 (Experimental)" }
 }
 if (-not $env:WII_RECOMP_WINDOW_TITLE) {
   $env:WII_RECOMP_WINDOW_TITLE = if ($Rust) { "$($game.title) - Rust Hybrid (Experimental)" } else { "$($game.title) - Native PC" }

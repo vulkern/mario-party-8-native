@@ -278,9 +278,14 @@ struct Launcher {
     bool observingBuild{};
     bool repairRequested{};
     bool gameHasPicture{};
-    bool usingRust{};
+    enum class Runtime { Standard, Rust, Pal60 };
+    Runtime runtime = Runtime::Standard;
     bool rustReady() const {
         return fs::is_regular_file(root / "build/rust-port/hybrid/recomp/build/wii-recomp.exe");
+    }
+
+    bool pal60Ready() const {
+        return rustReady() && fs::is_regular_file(root / "build/runtime/recomp/build-RM8P01/title-pal60.dll");
     }
 
     explicit Launcher(fs::path path) : root(std::move(path)) {
@@ -321,7 +326,14 @@ struct Launcher {
 
     fs::path buildLog() const { return root / "build/launcher-setup.log"; }
     fs::path runtimeLog() const {
-        return root / (usingRust ? "build/launcher-rust-game.log" : "build/launcher-game.log");
+        return root / (runtime == Runtime::Pal60 ? "build/launcher-pal60-game.log" :
+                       runtime == Runtime::Rust ? "build/launcher-rust-game.log" : "build/launcher-game.log");
+    }
+
+    const char* runtimeName() const {
+        if (runtime == Runtime::Pal60) return "Rust hybrid PAL60";
+        if (runtime == Runtime::Rust) return "Rust hybrid";
+        return "C runtime";
     }
 
     bool prepareLog(const fs::path& log) {
@@ -398,7 +410,7 @@ struct Launcher {
             if (gameHasPicture) {
                 status = "Game running.";
                 std::ofstream timing(root / "build/launcher-startup.log", std::ios::app);
-                timing << (usingRust ? "Rust hybrid" : "C runtime") << ": first rendered frame after "
+                timing << runtimeName() << ": first rendered frame after "
                        << (SDL_GetTicks() - gameStarted) << " ms\n";
             }
             nextLogRead = SDL_GetTicks() + 250;
@@ -432,8 +444,8 @@ struct Launcher {
         }
     }
 
-    void play(bool rust = false) {
-        usingRust = rust;
+    void play(Runtime selected = Runtime::Standard) {
+        runtime = selected;
         if (!save() || !prepareLog(runtimeLog())) return;
         child.building = false;
         gameHasPicture = false;
@@ -441,7 +453,8 @@ struct Launcher {
         runtimeLogOffset = 0;
         gameStarted = SDL_GetTicks();
         nextLogRead = 0;
-        const bool launched = start(root, L"-File " + quoted(root / "play-windows.ps1") + (rust ? L" -Rust" : L""),
+        const wchar_t* args = selected == Runtime::Pal60 ? L" -Rust -Pal60" : selected == Runtime::Rust ? L" -Rust" : L"";
+        const bool launched = start(root, L"-File " + quoted(root / "play-windows.ps1") + args,
                                     CREATE_NO_WINDOW, child, runtimeLog());
         if (launched) page = 0;
         status = launched ? "Starting the game." : "Could not start the game.";
@@ -485,7 +498,7 @@ struct Launcher {
         const bool idle = !child.process && !observingBuild;
         if (page == 0) {
             if (child.process && !child.building && !gameHasPicture) {
-                ui::PageHeader("Starting Mario Party 8", usingRust ? "Rust hybrid runtime" : "C runtime");
+                ui::PageHeader("Starting Mario Party 8", runtimeName());
                 ui::BeginCard("startup", "Game startup", nullptr, Icon::Play);
                 checklist("startup-steps", startupSteps, startupStep);
                 if (ui::GhostButton("startup-log", "Open game log", Dp(134, 38),
@@ -501,7 +514,8 @@ struct Launcher {
             if (run.segment) ImGui::OpenPopup("runtime-picker");
             if (ImGui::BeginPopup("runtime-picker")) {
                 if (ImGui::MenuItem("Play with the C runtime", nullptr, false, idle && installed)) play();
-                if (ImGui::MenuItem("Play Rust hybrid (experimental)", nullptr, false, idle && installed && rustReady())) play(true);
+                if (ImGui::MenuItem("Play Rust hybrid (experimental)", nullptr, false, idle && installed && rustReady())) play(Runtime::Rust);
+                if (pal60Ready() && ImGui::MenuItem("Play Rust hybrid PAL60 (experimental)", nullptr, false, idle && installed)) play(Runtime::Pal60);
                 ImGui::EndPopup();
             }
             ImGui::SameLine();
@@ -731,7 +745,7 @@ struct Launcher {
         ui::EndCard();
         ui::BeginCard("rust", "Experimental Rust hybrid", "Uses a separate save and cache directory.", Icon::Sliders);
         if (ui::SecondaryButton("play-rust", "Play Rust hybrid", Dp(178, 40),
-                                idle && ready() && rustReady(), Icon::Play)) play(true);
+                                idle && ready() && rustReady(), Icon::Play)) play(Runtime::Rust);
         ui::EndCard();
         ui::BeginCard("diag", "Runtime logging", nullptr, Icon::Sliders);
         if (ui::BeginRows("diagrows")) {

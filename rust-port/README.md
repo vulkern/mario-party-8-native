@@ -48,6 +48,22 @@ py -3 rust-port/build-hybrid.py
 In the desktop launcher, **Diagnostics → Play Rust hybrid** starts the built runtime and captures its log. The hybrid identifies itself in the window title and its disc startup message. Its default
 saves, controller settings, and caches live beside the hybrid executable.
 
+## Try experimental PAL60
+
+Build the regular title and Windows Rust hybrid first, then run:
+
+```powershell
+py -3 tools/build-pal60.py
+.\play-windows.ps1 -Rust -Pal60
+```
+
+For the supported PAL Rev 1 DOL, this builds a separate local title library.
+It selects the game's EuRGB60 mode and sets its frame-based timer rate to 60.
+Once the library exists, the launcher lists it in the Play menu and keeps test
+saves in `build/rust-port/pal60-data`. The test reached Play Choices while
+Vulkan was presenting at 60 FPS. Board pacing, motion inputs, and individual
+minigames still need verification.
+
 ## Compare startup and frame pacing
 
 ```powershell
