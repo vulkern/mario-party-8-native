@@ -1,0 +1,244 @@
+diff --git a/recomp/runtime/gx.h b/recomp/runtime/gx.h
+index 0b96ef5..ae1876b 100644
+--- a/recomp/runtime/gx.h
++++ b/recomp/runtime/gx.h
+@@ -308,4 +308,5 @@ void window_create(void);
+ struct GLFWwindow *window_handle(void);
+ void window_refresh_size(void);
+ void window_size(int *width, int *height);
++void window_picture_rect(int width, int height, int *left, int *top, int *picture_width, int *picture_height);
+ void window_run(void);
+diff --git a/recomp/runtime/gx_vulkan.c b/recomp/runtime/gx_vulkan.c
+index 418907f..0f041db 100644
+--- a/recomp/runtime/gx_vulkan.c
++++ b/recomp/runtime/gx_vulkan.c
+@@ -1630,14 +1630,79 @@ static void copy_depth_requested(GxTexture *to, const GxRectangle *from, int wid
+   }
+ }
+ 
++static int fps_overlay = -1;
++static unsigned fps_frames, fps_last;
++static uint64_t fps_began;
++
++static void draw_fps_overlay(VkCommandBuffer commands, VkImage image) {
++  if (fps_overlay < 0) {
++    fps_overlay = getenv("WII_RECOMP_FPS_OVERLAY") != 0;
++    if (fps_overlay) fprintf(stderr, "vulkan: FPS overlay enabled\n");
++  }
++  enum { PAD = 5, PIXEL = 3, WIDTH = 92, HEIGHT = 25, MARGIN = 12, TEXTURE_BYTES = WIDTH * HEIGHT * 4 };
++  if (!fps_overlay || vk.swap_extent.width < WIDTH + MARGIN || vk.swap_extent.height < HEIGHT + MARGIN) return;
++  if (vk.swap_format != VK_FORMAT_B8G8R8A8_UNORM && vk.swap_format != VK_FORMAT_R8G8B8A8_UNORM) return;
++  static const uint16_t glyphs[] = {
++    0x7b6f, 0x2492, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249,
++    0x7bef, 0x7bcf, 0x79e4, 0x7be4, 0x79cf,
++  };
++  static const char characters[] = "0123456789FPS";
++  char label[8];
++  snprintf(label, sizeof label, "%u FPS", fps_last > 999 ? 999 : fps_last);
++  Ring *staging = &vk.frame->staging;
++  VkDeviceSize at = vk_ring_take(staging, TEXTURE_BYTES, 4);
++  if (at == (VkDeviceSize)-1) return;
++  uint32_t *pixels = (uint32_t *)(staging->mapped + at);
++  for (unsigned i = 0; i < WIDTH * HEIGHT; i++) pixels[i] = 0xff141414;
++  for (unsigned i = 0; label[i]; i++) {
++    const char *character = strchr(characters, label[i]);
++    if (!character) continue;
++    uint16_t mask = glyphs[character - characters];
++    for (unsigned cell = 0; cell < 15; cell++) {
++      if (!(mask & (1u << (14 - cell)))) continue;
++      unsigned x = PAD + (i * 4 + cell % 3) * PIXEL, y = PAD + (cell / 3) * PIXEL;
++      for (unsigned row = 0; row < PIXEL; row++) {
++        for (unsigned col = 0; col < PIXEL; col++) pixels[(y + row) * WIDTH + x + col] = 0xfff2f2f2;
++      }
++    }
++  }
++  barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++  VkBufferImageCopy copy = {.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
++                            .imageOffset = {MARGIN, MARGIN, 0}, .imageExtent = {WIDTH, HEIGHT, 1}};
++  vkCmdCopyBufferToImage(commands, staging->buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++}
++
+ static void blit_to_window(VkCommandBuffer commands, uint32_t image_index, const GxRectangle *from) {
+   VkImage image = vk.swap_images[image_index];
+   barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+   efb_color_to_source(commands);
+   VkImageBlit blit = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+-  blit_areas(from, (int)vk.swap_extent.width, (int)vk.swap_extent.height, blit.srcOffsets, blit.dstOffsets);
+-  vkCmdBlitImage(commands, vk.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
++  int width = (int)vk.swap_extent.width, height = (int)vk.swap_extent.height;
++  int left, top, picture_width, picture_height;
++  window_picture_rect(width, height, &left, &top, &picture_width, &picture_height);
++  if (picture_width != width || picture_height != height) {
++    VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
++    VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    vkCmdClearColorImage(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
++    barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
++  }
++  blit_areas(from, picture_width, picture_height, blit.srcOffsets, blit.dstOffsets);
++  for (int i = 0; i < 2; i++) {
++    blit.dstOffsets[i].x += left;
++    blit.dstOffsets[i].y += top;
++  }
++  static int nearest = -1;
++  if (nearest < 0) {
++    const char *filter = getenv("WII_RECOMP_WINDOW_FILTER");
++    nearest = filter && !strcmp(filter, "nearest");
++    if (nearest) fprintf(stderr, "vulkan: nearest-neighbor window upscaling\n");
++  }
++  vkCmdBlitImage(commands, vk.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                 1, &blit, nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
++  draw_fps_overlay(commands, image);
+   efb_color_to_target(commands);
+   barrier(commands, image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+@@ -1696,6 +1761,19 @@ static void show_now(uint64_t when) {
+   TIMELINE_BEGIN("to the display");
+   VkResult presented = vkQueuePresentKHR(vk.queue, &info);
+   TIMELINE_END("to the display");
++  static int log_display = -1;
++  if (log_display < 0) log_display = getenv("WII_RECOMP_FPS_LOG") != 0;
++  if ((fps_overlay > 0 || log_display) && (presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR)) {
++    uint64_t now = host_nanoseconds();
++    if (!fps_began) fps_began = now;
++    if (now - fps_began >= 1000000000ull) {
++      fps_last = (unsigned)(fps_frames * 1e9 / (now - fps_began) + 0.5);
++      if (log_display) fprintf(stderr, "vulkan: %u presented FPS\n", fps_last);
++      fps_frames = 0;
++      fps_began = now;
++    }
++    fps_frames++;
++  }
+   shown_outdated |= presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
+   last_shown = when ? when : host_nanoseconds();
+   stage_shown();
+@@ -1717,6 +1795,26 @@ static void show_or_hold(uint32_t image, int at_once) {
+   if (off || at_once || !gx_shows_held || !last_shown || held_show.due <= now) show_now(0);
+ }
+ 
++// Limit submissions to the display while continuing to render every Wii frame.
++static int display_frame_due(void) {
++  static int limit = -1;
++  static uint64_t deadline;
++  if (limit < 0) {
++    const char *value = getenv("WII_RECOMP_DISPLAY_LIMIT");
++    unsigned fps;
++    char tail;
++    limit = value && sscanf(value, "%3u%c", &fps, &tail) == 1 && fps >= 30 && fps <= 240 ? (int)fps : 0;
++    if (limit) fprintf(stderr, "vulkan: display cap %d FPS\n", limit);
++  }
++  if (!limit || limit >= vi_field_rate()) return 1;
++  uint64_t now = host_nanoseconds(), period = 1000000000ull / (unsigned)limit;
++  uint64_t tolerance = (uint64_t)(500000000.0 / vi_field_rate());
++  if (now + tolerance < deadline) return 0;
++  if (!deadline || now >= deadline + period) deadline = now;
++  deadline += period;
++  return 1;
++}
++
+ static void present(const GxRectangle *from) {
+   int unshown = 0;
+   if (held_show.waiting) {
+@@ -1758,7 +1856,7 @@ static void present(const GxRectangle *from) {
+     goto shown;
+   }
+   TIMELINE_BEGIN("window picture");
+-  VkResult acquired = vk.swapchain && !unshown ? vkAcquireNextImageKHR(vk.device, vk.swapchain, ACQUIRE_TIMEOUT_NS, frame->image_ready, VK_NULL_HANDLE, &image_index) : VK_NOT_READY;
++  VkResult acquired = vk.swapchain && !unshown && display_frame_due() ? vkAcquireNextImageKHR(vk.device, vk.swapchain, ACQUIRE_TIMEOUT_NS, frame->image_ready, VK_NULL_HANDLE, &image_index) : VK_NOT_READY;
+   TIMELINE_END("window picture");
+   int showing = acquired == VK_SUCCESS || acquired == VK_SUBOPTIMAL_KHR;
+   outdated = acquired == VK_SUBOPTIMAL_KHR || acquired == VK_ERROR_OUT_OF_DATE_KHR;
+diff --git a/recomp/runtime/gx_vulkan.h b/recomp/runtime/gx_vulkan.h
+index 3e1df79..5e5516f 100644
+--- a/recomp/runtime/gx_vulkan.h
++++ b/recomp/runtime/gx_vulkan.h
+@@ -71,6 +71,7 @@ typedef struct {
+ 
+   VkSwapchainKHR swapchain;
+   VkExtent2D swap_extent;
++  VkFormat swap_format;
+   int swap_window_width, swap_window_height;  // GLFW's count, which on a Retina screen isn't the extent's.
+   VkImage *swap_images;
+   VkSemaphore *swap_done;  // One per image: an image's present can outlast our frame.
+diff --git a/recomp/runtime/gx_vulkan_device.c b/recomp/runtime/gx_vulkan_device.c
+index 632bec9..dceb21d 100644
+--- a/recomp/runtime/gx_vulkan_device.c
++++ b/recomp/runtime/gx_vulkan_device.c
+@@ -438,6 +438,7 @@ void vk_create_swapchain(void) {
+   for (uint32_t i = 0; i < vk.swap_count; i++) vkDestroySemaphore(vk.device, vk.swap_done[i], 0);
+   if (old) vkDestroySwapchainKHR(vk.device, old, 0);
+   vk.swap_extent = extent;
++  vk.swap_format = format.format;
+   vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &vk.swap_count, 0);
+   vk.swap_images = realloc(vk.swap_images, vk.swap_count * sizeof *vk.swap_images);
+   vk.swap_done = realloc(vk.swap_done, vk.swap_count * sizeof *vk.swap_done);
+diff --git a/recomp/runtime/window.c b/recomp/runtime/window.c
+index 905ece0..226f5a5 100644
+--- a/recomp/runtime/window.c
++++ b/recomp/runtime/window.c
+@@ -27,6 +27,23 @@ enum { WINDOW_HEIGHT = 720, POWER_OFF_SECONDS = 5 };
+ 
+ static GLFWwindow *window;
+ static int frame_width, frame_height;
++static int picture_aspect_width = 4, picture_aspect_height = 3;
++static int custom_size;
++
++void window_picture_rect(int width, int height, int *left, int *top, int *picture_width, int *picture_height) {
++  *picture_width = width;
++  *picture_height = height;
++  if (custom_size) {
++    if (width * picture_aspect_height > height * picture_aspect_width)
++      *picture_width = height * picture_aspect_width / picture_aspect_height;
++    else
++      *picture_height = width * picture_aspect_height / picture_aspect_width;
++    if (*picture_width < 1) *picture_width = 1;
++    if (*picture_height < 1) *picture_height = 1;
++  }
++  *left = (width - *picture_width) / 2;
++  *top = (height - *picture_height) / 2;
++}
+ 
+ // What each keyboard control presses on the keyboard's player's remote. C and Z work the
+ // Nunchuk's buttons, and by default the same keys work the Classic Controller's R and ZL;
+@@ -124,7 +141,10 @@ static void on_mouse_move(GLFWwindow *from, double x, double y) {
+   glfwGetWindowSize(from, &width, &height);
+   int player = controllers_mouse_player();
+   if (player >= 0 && controllers_player(player)->pointer & POINTER_MOUSE) {
+-    input_pointer(player, (float)(x / width * 2 - 1), (float)(y / height * 2 - 1));
++    if (width < 1 || height < 1) return;
++    int left, top, picture_width, picture_height;
++    window_picture_rect(width, height, &left, &top, &picture_width, &picture_height);
++    input_pointer(player, (float)((x - left) / picture_width * 2 - 1), (float)((y - top) / picture_height * 2 - 1));
+   }
+ }
+ 
+@@ -169,10 +189,24 @@ void window_create(void) {
+   // for it, so the window has that shape and keeps it when resized.
+   uint8_t widescreen = 0;
+   files_system_setting("IPL.AR", &widescreen, 1);
+-  int aspect_width = widescreen ? 16 : 4, aspect_height = widescreen ? 9 : 3;
+-  window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, "Wii Recomp", 0, 0);
++  picture_aspect_width = widescreen ? 16 : 4;
++  picture_aspect_height = widescreen ? 9 : 3;
++  int width = WINDOW_HEIGHT * picture_aspect_width / picture_aspect_height, height = WINDOW_HEIGHT;
++#ifdef _WIN32
++  const char *size = getenv("WII_RECOMP_WINDOW_SIZE");
++  unsigned requested_width, requested_height;
++  char tail;
++  if (size && sscanf(size, "%4ux%4u%c", &requested_width, &requested_height, &tail) == 2 &&
++      requested_width >= 320 && requested_height >= 240 && requested_width <= 8192 && requested_height <= 8192) {
++    width = (int)requested_width;
++    height = (int)requested_height;
++    custom_size = 1;
++    fprintf(stderr, "window: requested %dx%d\n", width, height);
++  }
++#endif
++  window = glfwCreateWindow(width, height, "Wii Recomp", 0, 0);
+   if (!window) { fprintf(stderr, "stop: no window\n"); exit(10); }
+-  glfwSetWindowAspectRatio(window, aspect_width, aspect_height);
++  if (!custom_size) glfwSetWindowAspectRatio(window, picture_aspect_width, picture_aspect_height);
+   glfwSetKeyCallback(window, on_key);
+   glfwSetCursorPosCallback(window, on_mouse_move);
+   glfwSetMouseButtonCallback(window, on_mouse_button);

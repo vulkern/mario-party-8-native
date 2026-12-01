@@ -32,6 +32,18 @@ if (-not $env:WII_RECOMP_POINTER -and $settings.primaryPointer -in @('mouse', 'g
 if (-not $env:WII_RECOMP_PRESENT -and $settings.presentMode -in @('fifo', 'mailbox', 'immediate')) {
   $env:WII_RECOMP_PRESENT = [string]$settings.presentMode
 }
+if (-not $env:WII_RECOMP_WINDOW_SIZE -and $settings.customWindow -eq $true -and
+    "$($settings.windowWidth)" -match '^[0-9]{3,4}$' -and [int]$settings.windowWidth -ge 320 -and [int]$settings.windowWidth -le 8192 -and
+    "$($settings.windowHeight)" -match '^[0-9]{3,4}$' -and [int]$settings.windowHeight -ge 240 -and [int]$settings.windowHeight -le 8192) {
+  $env:WII_RECOMP_WINDOW_SIZE = "$($settings.windowWidth)x$($settings.windowHeight)"
+}
+if (-not $env:WII_RECOMP_WINDOW_FILTER -and $settings.windowFilter -eq 'nearest') {
+  $env:WII_RECOMP_WINDOW_FILTER = 'nearest'
+}
+if (-not $env:WII_RECOMP_DISPLAY_LIMIT -and $settings.capDisplay -eq $true -and
+    "$($settings.displayLimit)" -match '^[0-9]{2,3}$' -and [int]$settings.displayLimit -ge 30 -and [int]$settings.displayLimit -le 240) {
+  $env:WII_RECOMP_DISPLAY_LIMIT = [string]$settings.displayLimit
+}
 if (-not $env:WII_RECOMP_ATTACHMENT -and $settings.controllerAttachment -in @('none', 'nunchuk', 'classic')) {
   $env:WII_RECOMP_ATTACHMENT = [string]$settings.controllerAttachment
 }

@@ -134,6 +134,175 @@
       ]
     },
     {
+      "id": "window-size",
+      "group": "Display",
+      "label": "Window size",
+      "help": "The Wii picture keeps its aspect ratio. Fullscreen uses the desktop resolution.",
+      "defaults": {
+        "customWindow": "false"
+      },
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "customWindow": "false"
+          }
+        },
+        {
+          "label": "960 x 720",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "960",
+            "windowHeight": "720"
+          }
+        },
+        {
+          "label": "1280 x 720",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "1280",
+            "windowHeight": "720"
+          }
+        },
+        {
+          "label": "1280 x 960",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "1280",
+            "windowHeight": "960"
+          }
+        },
+        {
+          "label": "1920 x 1080",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "1920",
+            "windowHeight": "1080"
+          }
+        },
+        {
+          "label": "2560 x 1440",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "2560",
+            "windowHeight": "1440"
+          }
+        },
+        {
+          "label": "3440 x 1440",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "3440",
+            "windowHeight": "1440"
+          }
+        },
+        {
+          "label": "3840 x 2160",
+          "set": {
+            "customWindow": "true",
+            "windowWidth": "3840",
+            "windowHeight": "2160"
+          }
+        }
+      ]
+    },
+    {
+      "id": "window-filter",
+      "group": "Display",
+      "label": "Upscaling filter",
+      "help": "Choose smooth scaling or preserve hard pixel edges.",
+      "defaults": {
+        "windowFilter": "\"linear\""
+      },
+      "choices": [
+        {
+          "label": "Smooth",
+          "set": {
+            "windowFilter": "\"linear\""
+          }
+        },
+        {
+          "label": "Nearest-neighbor",
+          "set": {
+            "windowFilter": "\"nearest\""
+          }
+        }
+      ]
+    },
+    {
+      "id": "display-limit",
+      "group": "Display",
+      "label": "Display FPS limit",
+      "help": "Limits display submissions. The PAL game still runs at 50 Hz.",
+      "defaults": {
+        "capDisplay": "false"
+      },
+      "choices": [
+        {
+          "label": "No cap",
+          "set": {
+            "capDisplay": "false"
+          }
+        },
+        {
+          "label": "30 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "30"
+          }
+        },
+        {
+          "label": "40 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "40"
+          }
+        },
+        {
+          "label": "50 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "50"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "60"
+          }
+        },
+        {
+          "label": "120 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "120"
+          }
+        },
+        {
+          "label": "144 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "144"
+          }
+        },
+        {
+          "label": "165 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "165"
+          }
+        },
+        {
+          "label": "240 FPS",
+          "set": {
+            "capDisplay": "true",
+            "displayLimit": "240"
+          }
+        }
+      ]
+    },
+    {
       "id": "fps-log",
       "label": "Frame rate logging",
       "advanced": true,

@@ -34,6 +34,8 @@ constexpr std::array attachments{"configured", "none", "nunchuk", "classic"};
 constexpr std::array attachmentLabels{"Controller settings", "Wii Remote", "Nunchuk", "Classic Controller"};
 constexpr std::array presentModes{"configured", "fifo", "mailbox", "immediate"};
 constexpr std::array presentLabels{"Automatic", "VSync", "Mailbox", "Immediate"};
+constexpr std::array windowFilters{"linear", "nearest"};
+constexpr std::array windowFilterLabels{"Smooth", "Nearest-neighbor"};
 constexpr std::array buildSteps{
     "Check the build tools", "Verify and extract the Wii disc", "Build the Windows runtime",
     "Translate PowerPC code", "Compile the native game", "Pack the translated game and data",
@@ -344,16 +346,47 @@ struct Launcher {
             return;
         }
         if (page == 2) {
-            ui::PageHeader("Display", "Adjust how the Wii picture is drawn and presented.");
-            ui::BeginCard("display", "Graphics", nullptr, Icon::Display);
-            if (ui::BeginRows("graphics")) {
-                ui::Row("Internal resolution", "Higher scales sharpen 3D graphics and increase GPU load.");
+            ui::PageHeader("Display", "Changes apply the next time you play.");
+            ui::BeginCard("display", "Resolution and scaling", nullptr, Icon::Display);
+            if (ui::BeginRows("resolution")) {
+                ui::Row("Internal render scale", "Higher scales sharpen 3D graphics and increase GPU load.");
                 choice("##scale", "renderScale", settings, scaleValues, scaleLabels, 2);
-                ui::Row("Fullscreen", "F11 switches display mode while playing.");
+                ui::Row("Upscaling filter", "Choose smooth scaling or preserve hard pixel edges.");
+                choice("##filter", "windowFilter", settings, windowFilters, windowFilterLabels);
+                ui::Row("Start in fullscreen", "Uses the desktop resolution. F11 switches while playing.");
                 auto mode = settings.value("displayMode", "windowed") == "fullscreen";
                 if (ui::Toggle("fullscreen", &mode)) settings["displayMode"] = mode ? "fullscreen" : "windowed";
-                ui::Row("Presentation", "Mailbox and Immediate are used when the Vulkan driver supports them.");
+                ui::Row("Custom window size", "The Wii picture keeps its aspect ratio.");
+                toggle("customWindow", settings);
+                if (settings.value("customWindow", false)) {
+                    ui::Row("Window width and height", "Enter dimensions in pixels.");
+                    int size[]{settings.value("windowWidth", 1280), settings.value("windowHeight", 720)};
+                    ImGui::SetNextItemWidth(Dp(245));
+                    if (ImGui::InputInt2("##size", size)) {
+                        settings["windowWidth"] = std::clamp(size[0], 320, 8192);
+                        settings["windowHeight"] = std::clamp(size[1], 240, 8192);
+                    }
+                    if (!settings.contains("windowWidth")) settings["windowWidth"] = 1280;
+                    if (!settings.contains("windowHeight")) settings["windowHeight"] = 720;
+                }
+                ui::EndRows();
+            }
+            ui::EndCard();
+            ui::BeginCard("frames", "Frame pacing", nullptr, Icon::Display);
+            if (ui::BeginRows("pacing")) {
+                ui::Row("Vulkan presentation", "Available modes depend on your graphics driver.");
                 choice("##present", "presentMode", settings, presentModes, presentLabels);
+                ui::Row("Cap display FPS", "PAL runs at 50 Hz. This cap only limits how often frames are sent to the display.");
+                toggle("capDisplay", settings);
+                if (settings.value("capDisplay", false)) {
+                    ui::Row("Display FPS limit");
+                    int fps = settings.value("displayLimit", 50);
+                    ImGui::SetNextItemWidth(Dp(245));
+                    if (ImGui::SliderInt("##limit", &fps, 30, 240, "%d FPS", ImGuiSliderFlags_AlwaysClamp) ||
+                        !settings.contains("displayLimit")) {
+                        settings["displayLimit"] = fps;
+                    }
+                }
                 ui::Row("Show FPS in-game", "Show the Vulkan presentation rate in the top-left corner.");
                 toggle("showFps", settings);
                 ui::EndRows();
@@ -482,6 +515,7 @@ int main(int argc, char** argv) {
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;
     int result = 0;
+    int smokeFrames = 0;
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -524,7 +558,7 @@ int main(int argc, char** argv) {
         SDL_SetRenderDrawColor(renderer, 10, 14, 23, 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-        if (smoke) {
+        if (smoke && ++smokeFrames >= 4) {
             SDL_Surface* screenshot = SDL_RenderReadPixels(renderer, nullptr);
             result = screenshot && SDL_SaveBMP(screenshot, argv[2]) ? 0 : 1;
             SDL_DestroySurface(screenshot);
