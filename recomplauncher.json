@@ -154,6 +154,40 @@
           }
         }
       ]
+    },
+    {
+      "id": "primary-pointer",
+      "group": "Controls",
+      "label": "Player 1 pointer",
+      "defaults": {
+        "primaryPointer": "\"configured\""
+      },
+      "choices": [
+        {
+          "label": "Controller settings",
+          "set": {
+            "primaryPointer": "\"configured\""
+          }
+        },
+        {
+          "label": "Mouse",
+          "set": {
+            "primaryPointer": "\"mouse\""
+          }
+        },
+        {
+          "label": "Controller gyro",
+          "set": {
+            "primaryPointer": "\"gyro\""
+          }
+        },
+        {
+          "label": "Right stick",
+          "set": {
+            "primaryPointer": "\"stick\""
+          }
+        }
+      ]
     }
   ],
   "looks": {

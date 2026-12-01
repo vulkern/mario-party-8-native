@@ -26,6 +26,9 @@ if (-not $env:WII_RECOMP_FULLSCREEN -and
   $env:WII_RECOMP_FULLSCREEN = '1'
 }
 if (-not $env:WII_RECOMP_FPS_LOG -and $settings.logFrameRate -eq $true) { $env:WII_RECOMP_FPS_LOG = '1' }
+if (-not $env:WII_RECOMP_POINTER -and $settings.primaryPointer -in @('mouse', 'gyro', 'stick')) {
+  $env:WII_RECOMP_POINTER = [string]$settings.primaryPointer
+}
 
 Push-Location -LiteralPath $play
 try {

@@ -1,0 +1,15 @@
+diff --git a/recomp/runtime/win/win_compat.h b/recomp/runtime/win/win_compat.h
+index 87a9ae2..e974517 100644
+--- a/recomp/runtime/win/win_compat.h
++++ b/recomp/runtime/win/win_compat.h
+@@ -2,6 +2,10 @@
+ // build_file.py includes this ahead of every runtime file there. See win_compat.c.
+ #pragma once
+ #ifdef _WIN32
++// Use MinGW's 64-bit stat and stream offsets for recompiled Wii disc images.
++#ifndef _FILE_OFFSET_BITS
++#define _FILE_OFFSET_BITS 64
++#endif
+ #include <direct.h>
+ #include <io.h>
+ #include <stdio.h>

@@ -1,4 +1,6 @@
-# Mario Party 8 – native PC version (Windows and Linux)
+# Mario Party 8 Native PC
+
+[Windows beta releases](https://github.com/vulkern/mario-party-8-native/releases) · [Report a Windows issue](https://github.com/vulkern/mario-party-8-native/issues) · [Original port](https://github.com/SirWinstonChurchillTheFirst/mario-party-8-native)
 
 A native build of **Mario Party 8** for Windows and Linux PCs, made by static recompilation:
 the game's PowerPC code is translated to C and compiled for your PC. The runtime
@@ -9,11 +11,28 @@ storage, controllers) is provided by the [wii-recomp runtime](https://github.com
 > **No game code or data is in this repository or anywhere it downloads.** You need your own
 > disc image of the game, dumped from your own disc. The translation runs on your PC.
 
-This fork adds a Windows setup for RecompLauncher, resolution presets, and local
-build fixes. The original Mario Party 8 port is maintained in
-[SirWinstonChurchillTheFirst/mario-party-8-native](https://github.com/SirWinstonChurchillTheFirst/mario-party-8-native).
+## Windows quick start
+
+1. Extract the Windows beta ZIP from Releases. The package contains the launcher, build scripts, and patches.
+2. Open `Launcher.bat`. Select **Build from disc** and choose your PAL Rev 1 image (`RM8P01`).
+3. Choose a render scale, display mode, and player 1 pointer, then select **Play**.
+
+![Mario Party 8 Native launcher](docs/launcher.png)
+
+The Windows port uses Vulkan and requires an AVX2-capable x64 CPU. Install Git for Windows
+and Python 3 before the first build. Setup uses MSYS2 and requires internet access for the
+toolchain. Allow around 12 GB of free space. The Windows build uses 64-bit offsets so
+recompiled disc images over 2 GiB open correctly.
+
+Mouse movement controls the Wii pointer. Left click or Enter is A. Right click or
+Backspace is B. Select **Mouse** as the player 1 pointer to keep a gamepad's gyro from
+moving it. **Controller mappings** opens `play/controllers.ini` after the first run.
 
 ## Status
+
+On a Ryzen 5 2600X and Radeon RX 570, this fork reached the title screen and save
+selection at 2x with the PowerPC fallback disabled. The 2.5x startup test reached
+50 FPS in several intervals and showed slower intervals during transitions.
 
 > [!NOTE]
 > **This is a beta.** The translation is done and the game starts and plays, but nobody has
@@ -64,13 +83,14 @@ native code and the playable image. Subsequent builds reuse the extraction for t
 
 ### Windows graphics settings
 
-Create `settings.json` beside `Play.bat` to change settings locally:
+Either use `Launcher.bat` or create `settings.json` beside `Play.bat` to change settings:
 
 ```json
 {
   "renderScale": "2",
   "displayMode": "windowed",
-  "logFrameRate": false
+  "logFrameRate": false,
+  "primaryPointer": "configured"
 }
 ```
 
@@ -80,6 +100,7 @@ image to the window or monitor. Use `"fullscreen"` to start in full screen.
 PAL gameplay uses the original 50 Hz timing. FPS logging writes the actual presentation
 rate to the console. To diagnose paths that still require PowerPC interpretation, set
 `WII_RECOMP_NATIVE_ONLY=1` before launching. The session stops at the first missing native address.
+Pointer options are `"configured"` (follow `controllers.ini`), `"mouse"`, `"gyro"`, and `"stick"`.
 
 ### RecompLauncher
 
@@ -130,3 +151,7 @@ coffee – voluntary, nothing in return: **[ko-fi.com/krogger](https://ko-fi.com
 
 The scripts in this repository are GPL-3.0-or-later. Mario Party 8 is a trademark of Nintendo;
 this project is not affiliated with or endorsed by Nintendo.
+
+The launcher banner uses the public-domain photograph
+[Santa Monica Pier Ferris Wheel at Night](https://commons.wikimedia.org/wiki/File:SantaMonicaPierFerrisWheel.jpg)
+by Matt A. / Evasion Photography.

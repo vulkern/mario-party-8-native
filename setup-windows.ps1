@@ -48,14 +48,21 @@ if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
   git -C $runtime checkout --quiet $game.runtime.commit
   if ($LASTEXITCODE) { throw 'Could not check out the pinned runtime.' }
 }
-$patch = Join-Path $PSScriptRoot 'patches\runtime-build-paths.patch'
-git -C $runtime diff --quiet HEAD -- recomp/translate/build_file.py
-if ($LASTEXITCODE -eq 0) {
-  git -C $runtime apply $patch
-  if ($LASTEXITCODE) { throw 'Could not apply the runtime patch.' }
-} else {
-  git -C $runtime apply --reverse --check $patch
-  if ($LASTEXITCODE) { throw 'The runtime build script has unexpected changes.' }
+$patches = [ordered]@{
+  'runtime-build-paths.patch' = 'recomp/translate/build_file.py'
+  'runtime-large-disc.patch' = 'recomp/runtime/win/win_compat.h'
+  'runtime-pointer.patch' = 'recomp/runtime/controllers.c'
+}
+foreach ($entry in $patches.GetEnumerator()) {
+  $patch = Join-Path $PSScriptRoot "patches\$($entry.Key)"
+  git -C $runtime diff --quiet HEAD -- $entry.Value
+  if ($LASTEXITCODE -eq 0) {
+    git -C $runtime apply $patch
+    if ($LASTEXITCODE) { throw "Could not apply $($entry.Key)." }
+  } else {
+    git -C $runtime apply --reverse --check $patch
+    if ($LASTEXITCODE) { throw "Unexpected changes in $($entry.Value)." }
+  }
 }
 
 if ($env:RECOMPLAUNCHER) { Write-Host 'progress 0.15 Checking the disc image' }

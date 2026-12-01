@@ -1,0 +1,15 @@
+diff --git a/recomp/runtime/controllers.c b/recomp/runtime/controllers.c
+index 02e4434..e74d3c3 100644
+--- a/recomp/runtime/controllers.c
++++ b/recomp/runtime/controllers.c
+@@ -353,6 +353,10 @@ void controllers_start(void) {
+   char error[256];
+   int line = controllers_load_text(text, error, sizeof error);
+   if (line) stop(path, line, error);
++  const char *pointer = getenv("WII_RECOMP_POINTER");
++  if (pointer && !player_key(&settings.players[0], "pointer", pointer, error, sizeof error)) {
++    stop("WII_RECOMP_POINTER", 0, error);
++  }
+   setenv("WII_RECOMP_REMOTES", settings.remote_mode, 0);  // For remote_link.c, unless it's set already.
+   input_board_enable(settings.board);
+   // Players with a keyboard or mouse are there from the start; the others come with a controller.
