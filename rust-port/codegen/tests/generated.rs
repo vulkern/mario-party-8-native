@@ -234,10 +234,12 @@ fn generated_rust_executes_a_synthetic_region() {
         fixture.0.join("comparisons.rs"),
         translate(
             &encode(&[
-                compare(63, 2, 32), // fcmpo cr2,f1,f0
-                compare(63, 6, 0),  // fcmpu cr6,f1,f0
-                compare(4, 4, 64),  // ps_cmpu1 cr4,f1,f0
-                compare(4, 0, 96),  // ps_cmpo1 cr0,f1,f0
+                compare(63, 2, 32),                         // fcmpo cr2,f1,f0
+                compare(63, 6, 0),                          // fcmpu cr6,f1,f0
+                compare(4, 4, 64),                          // ps_cmpu1 cr4,f1,f0
+                compare(4, 0, 96),                          // ps_cmpo1 cr0,f1,f0
+                63 << 26 | 2 << 21 | 1 << 11 | 14 << 1,     // fctiw f2,f1
+                63 << 26 | 2 << 21 | 1 << 11 | 15 << 1 | 1, // fctiwz. f2,f1
             ]),
             BASE,
         )
@@ -641,6 +643,7 @@ fn float_checks() {
 fn main() {
     float_checks();
     float_compare_checks();
+    float_conversion_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -842,10 +845,54 @@ fn float_compare_checks() {
         state.pc = START + 12;
         state.fpscr = enable_invalid;
         state.fpr[1][1] = left;
-        assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Outside(START + 16));
+        assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Budget);
         assert_eq!(state.cr >> 28, 1);
         assert_eq!(state.fpscr, flags | enable_invalid | 0x1000);
     }
+}
+
+fn float_conversion_checks() {
+    const START: u32 = 0x80004010;
+    const PACKED: u64 = 0xfff8_0000_0000_0000;
+    const FPRF: u32 = 0x0001_2000;
+    const INEXACT: u32 = 0x8202_0000;
+    const ROUND_AWAY: u32 = 0x0004_0000;
+    for (value, mode, expected, flags) in [
+        (2.5f64, 0, 2i32, INEXACT),
+        (3.5, 0, 4, INEXACT | ROUND_AWAY),
+        (2.75, 1, 2, INEXACT),
+        (-2.25, 2, -2, INEXACT),
+        (-2.25, 3, -3, INEXACT | ROUND_AWAY),
+        (f64::from(i32::MIN), 0, i32::MIN, 0),
+        (f64::from(i32::MAX), 0, i32::MAX, 0),
+        (f64::INFINITY, 0, i32::MAX, 0xa000_0100),
+        (-f64::INFINITY, 0, i32::MIN, 0xa000_0100),
+        (f64::NAN, 0, i32::MIN, 0xa000_0100),
+    ] {
+        let mut state = comparisons::State { pc: START, fpscr: FPRF | mode, ..Default::default() };
+        state.fpr[1][0] = value.to_bits();
+        state.fpr[2][1] = 17;
+        assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Budget);
+        assert_eq!(state.fpr[2], [PACKED | u64::from(expected as u32), 17]);
+        assert_eq!(state.fpscr, FPRF | mode | flags);
+    }
+
+    let mut state = comparisons::State {
+        pc: START + 4, fpscr: 2, cr: 0x2345_6789, ..Default::default()
+    };
+    state.fpr[1][0] = (-0.25f64).to_bits();
+    assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Outside(START + 8));
+    assert_eq!(state.fpr[2][0], PACKED | 1 << 32);
+    assert_eq!(state.cr, 0x2845_6789);
+    assert_eq!(state.fpscr, INEXACT | 2);
+
+    state.pc = START + 4;
+    state.fpr[1][0] = 0x7ff0_0000_0000_0001; // signaling NaN
+    state.fpscr = 0x80 | 0x0006_0000; // enable invalid, with old FI and FR
+    assert_eq!(comparisons::run(&mut state, &mut [], 0, 1), comparisons::Exit::Outside(START + 8));
+    assert_eq!(state.fpr[2][0], PACKED | 1 << 32);
+    assert_eq!(state.fpscr, 0xe100_0180);
+    assert_eq!(state.cr, 0x2e45_6789);
 }
 "#,
     )

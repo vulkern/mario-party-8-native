@@ -10,6 +10,10 @@ impl State {
     const FP_SIGNALING_NAN: u32 = 0x0100_0000;
     const FP_ENABLE_INVALID: u32 = 0x80;
     const FP_CONDITION_SHIFT: u32 = 12;
+    const FP_INVALID_CONVERSION: u32 = 0x100;
+    const FP_INEXACT: u32 = 1 << 25;
+    const FP_FRACTION_INEXACT: u32 = 1 << 17;
+    const FP_FRACTION_ROUNDED: u32 = 1 << 18;
 
     fn write_fpscr(&mut self, mask: u32, value: u32) {
         let mut bits = (self.fpscr & !mask) | (value & mask);
@@ -52,6 +56,46 @@ impl State {
         self.cr = (self.cr & !(15 << cr_shift)) | (condition << cr_shift);
         self.fpscr = (self.fpscr & !(15 << Self::FP_CONDITION_SHIFT))
             | (condition << Self::FP_CONDITION_SHIFT);
+    }
+
+    fn float_to_word(&mut self, destination: usize, source: usize, toward_zero: bool) {
+        let raw = self.fpr[source][0];
+        let value = f64::from_bits(raw);
+        let mode = if toward_zero { 1 } else { self.fpscr & 3 };
+        let rounded = match mode {
+            0 => value.round_ties_even(),
+            1 => value.trunc(),
+            2 => value.ceil(),
+            _ => value.floor(),
+        };
+        let valid = (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded);
+        self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+
+        let result = if valid {
+            if rounded != value {
+                self.set_fpscr_flags(Self::FP_INEXACT);
+                self.fpscr |= Self::FP_FRACTION_INEXACT;
+                if rounded.abs() > value.abs() {
+                    self.fpscr |= Self::FP_FRACTION_ROUNDED;
+                }
+            }
+            rounded as i32
+        } else {
+            let mut flags = Self::FP_INVALID_CONVERSION;
+            if is_signaling_nan(raw) {
+                flags |= Self::FP_SIGNALING_NAN;
+            }
+            self.set_fpscr_flags(flags);
+            if self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+                return;
+            }
+            if rounded > 0.0 { i32::MAX } else { i32::MIN }
+        };
+
+        let negative_zero = result == 0 && raw >> 63 == 1;
+        self.fpr[destination][0] = 0xfff8_0000_0000_0000
+            | (u64::from(negative_zero) << 32)
+            | u64::from(result as u32);
     }
 
     fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {
