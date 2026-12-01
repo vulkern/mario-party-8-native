@@ -177,23 +177,33 @@ bool shortcut(const char* id, Icon icon, const char* title, const char* detail, 
 
 void hero(SDL_Texture* photo, ImFont* headline, bool ready) {
     const float width = ImGui::GetContentRegionAvail().x;
-    const float height = Dp(337);
+    const float height = Dp(312);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     auto* draw = ImGui::GetWindowDrawList();
     const ImVec2 end{p.x + width, p.y + height};
     draw->AddRectFilled(p, end, ui::Col(ui::color::window), Dp(16));
     if (photo) {
-        const ImVec2 imageStart{p.x + width * 0.28f, p.y};
-        draw->AddImageRounded(reinterpret_cast<ImTextureID>(photo), imageStart, end,
-                              {0.16f, 0.0f}, {0.93f, 0.63f}, IM_COL32_WHITE, Dp(16));
-        draw->AddRectFilledMultiColor(imageStart, {p.x + width * 0.76f, end.y},
-            ui::Col(ui::color::window), IM_COL32(10, 14, 23, 0), IM_COL32(10, 14, 23, 0), ui::Col(ui::color::window));
+        float photoWidth{}, photoHeight{};
+        if (SDL_GetTextureSize(photo, &photoWidth, &photoHeight)) {
+            const float scale = std::max(width / photoWidth, height / photoHeight);
+            const float cropX = width / (scale * photoWidth);
+            const float cropY = height / (scale * photoHeight);
+            draw->AddImageRounded(reinterpret_cast<ImTextureID>(photo), p, end,
+                                  {0.5f - cropX * 0.5f, 0.06f * (1.0f - cropY)},
+                                  {0.5f + cropX * 0.5f, cropY + 0.06f * (1.0f - cropY)},
+                                  IM_COL32_WHITE, Dp(16));
+            const auto ink = ui::Col(ui::color::window);
+            draw->AddRectFilledMultiColor(p, {p.x + width * 0.8f, end.y},
+                ink, ui::Col(ui::color::window, 0.04f), ui::Col(ui::color::window, 0.04f), ink);
+            draw->AddRectFilledMultiColor({p.x, p.y + height * 0.52f}, end,
+                ui::Col(ui::color::window, 0.0f), ui::Col(ui::color::window, 0.0f), ink, ink);
+        }
     }
     const auto& fonts = ui::CurrentFonts();
-    ui::DrawLabel(draw, fonts.caption, {p.x + Dp(23), p.y + Dp(56)}, ui::Col(ui::color::accent), "WII  /  WINDOWS");
-    draw->AddText(headline, Dp(51), {p.x + Dp(19), p.y + Dp(91)}, ui::Col(ui::color::text), "Mario Party 8");
-    ui::DrawLabel(draw, fonts.body, {p.x + Dp(23), p.y + Dp(160)}, ui::Col(ui::color::muted),
-                  ready ? "PAL Rev 1 disc ready" : "Build from your own PAL Rev 1 disc");
+    ui::DrawLabel(draw, fonts.caption, {p.x + Dp(24), p.y + Dp(128)}, ui::Col(ui::color::accent), "WII  /  NATIVE PC");
+    draw->AddText(headline, Dp(51), {p.x + Dp(21), p.y + Dp(155)}, ui::Col(ui::color::text), "Mario Party 8");
+    ui::DrawLabel(draw, fonts.body, {p.x + Dp(24), p.y + Dp(222)}, ui::Col(ui::color::text),
+                  ready ? "Europe · PAL Rev 1" : "Select your PAL Rev 1 disc to get started");
     ImGui::Dummy({width, height});
 }
 
@@ -218,6 +228,9 @@ struct Launcher {
     bool repairRequested{};
     bool gameHasPicture{};
     bool usingRust{};
+    bool rustReady() const {
+        return fs::is_regular_file(root / "build/rust-port/hybrid/recomp/build/wii-recomp.exe");
+    }
 
     explicit Launcher(fs::path path) : root(std::move(path)) {
         if (std::ifstream in(root / "settings.json", std::ios::binary); in) {
@@ -408,13 +421,22 @@ struct Launcher {
     void pageContent(SDL_Texture* photo, ImFont* headline, HWND owner) {
         const bool idle = !child.process && !observingBuild;
         if (page == 0) {
-            hero(photo, headline, ready());
-            if (ui::PrimaryButton("play", "PLAY", Dp(234, 55), idle && ready(), Icon::Play, true)) play();
+            const bool installed = ready();
+            hero(photo, headline, installed);
+            const auto run = ui::SplitPrimaryButton("play", "Play", Dp(235, 52),
+                {Dp(46), Icon::Down, ImGui::IsPopupOpen("runtime-picker"), false}, idle && installed, Icon::Play);
+            if (run.button) play();
+            if (run.segment) ImGui::OpenPopup("runtime-picker");
+            if (ImGui::BeginPopup("runtime-picker")) {
+                if (ImGui::MenuItem("Play with the C runtime", nullptr, false, idle && installed)) play();
+                if (ImGui::MenuItem("Play Rust hybrid (experimental)", nullptr, false, idle && installed && rustReady())) play(true);
+                ImGui::EndPopup();
+            }
             ImGui::SameLine();
-            if (ui::SecondaryButton("setup", "Game files", Dp(150, 55), true, Icon::Disc)) page = 1;
+            if (ui::SecondaryButton("setup", installed ? "Game files" : "Set up game", Dp(150, 52), true, Icon::Disc)) page = 1;
             ImGui::SameLine();
-            ui::Chip(ready() ? "Ready to play" : "Disc required", ready() ? ui::color::success : ui::color::warning,
-                     ready() ? Icon::Check : Icon::Disc);
+            ui::Chip(installed ? "Ready to play" : "Disc required", installed ? ui::color::success : ui::color::warning,
+                     installed ? Icon::Check : Icon::Disc);
             ImGui::Dummy(Dp(0, 9));
             ImGui::Spacing();
             const float width = (ImGui::GetContentRegionAvail().x - Dp(24)) / 3;
@@ -428,26 +450,29 @@ struct Launcher {
             return;
         }
         if (page == 1) {
-            ui::PageHeader("Game files", "Mario Party 8 · Europe · Revision 1 · RM8P01");
+            ui::PageHeader("Build", "Mario Party 8 · Europe · Revision 1 · RM8P01");
             const bool installed = ready();
-            ui::BeginCard("disc", "Disc image", installed ? "Native game package ready" : "Choose a PAL Rev 1 image to build", Icon::Disc);
-            if (installed && !repairRequested) {
-                if (ui::SecondaryButton("repair", "Repair or rebuild", Dp(159, 40), idle, Icon::Refresh)) repairRequested = true;
-            } else {
-                ImGui::TextWrapped("%s", disc.empty() ? "No image selected" : utf8(disc).c_str());
-                if (ui::SecondaryButton("browse", "Choose image", Dp(159, 40), idle, Icon::Folder)) {
-                    if (auto file = pickDisc(owner); !file.empty()) {
-                        disc = std::move(file);
-                        settings["discImage"] = utf8(disc);
+            const bool building = observingBuild || (child.process && child.building);
+            if (!building) {
+                ui::BeginCard("disc", "Disc image", installed ? "Native game package ready" : "Choose a PAL Rev 1 image to build", Icon::Disc);
+                if (installed && !repairRequested) {
+                    if (ui::SecondaryButton("repair", "Repair or rebuild", Dp(159, 40), idle, Icon::Refresh)) repairRequested = true;
+                } else {
+                    ImGui::TextWrapped("%s", disc.empty() ? "No image selected" : utf8(disc).c_str());
+                    if (ui::SecondaryButton("browse", "Choose image", Dp(159, 40), idle, Icon::Folder)) {
+                        if (auto file = pickDisc(owner); !file.empty()) {
+                            disc = std::move(file);
+                            settings["discImage"] = utf8(disc);
+                        }
                     }
+                    ImGui::SameLine();
+                    if (ui::PrimaryButton("compile", installed ? "Rebuild game" : "Build game", Dp(159, 40),
+                                          idle && fs::is_regular_file(disc), Icon::Play)) build();
                 }
                 ImGui::SameLine();
-                if (ui::PrimaryButton("compile", installed ? "Rebuild game" : "Build game", Dp(159, 40),
-                                      idle && fs::is_regular_file(disc), Icon::Play)) build();
+                if (ui::GhostButton("build-log", "Build log", Dp(118, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
+                ui::EndCard();
             }
-            ImGui::SameLine();
-            if (ui::GhostButton("build-log", "Build log", Dp(118, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
-            ui::EndCard();
             if (step >= 0) {
                 ui::BeginCard("install", buildFailed ? "Installation stopped" : "Installation progress", nullptr, Icon::Download);
                 const auto phase = static_cast<std::size_t>(step);
@@ -466,8 +491,27 @@ struct Launcher {
                 const float progress = (step + stepProgress) / static_cast<float>(buildSteps.size());
                 ImGui::ProgressBar(std::min(progress, 1.0f), Dp(-1, 21), "");
                 if (!idle && step == 3) ImGui::TextWrapped("Translating the game can take several minutes.");
-                for (const auto& line : recentBuildLines) ImGui::TextWrapped("%s", line.c_str());
                 ui::EndCard();
+                if (ImGui::BeginTable("build-details", 2, ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("stages", ImGuiTableColumnFlags_WidthStretch, 0.85f);
+                    ImGui::TableSetupColumn("messages", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+                    ImGui::TableNextColumn();
+                    ui::BeginCard("stages", "Build stages", nullptr, Icon::Layers);
+                    for (std::size_t i = 0; i < buildSteps.size(); ++i) {
+                        const auto color = i < phase ? ui::color::success : i == phase ? ui::color::accent : ui::color::muted;
+                        ui::TextWrappedColored(ui::CurrentFonts().body, color, buildSteps[i]);
+                    }
+                    ui::EndCard();
+                    ImGui::TableNextColumn();
+                    ui::BeginCard("log-tail", "Latest build messages", nullptr, Icon::Clipboard);
+                    for (const auto& line : recentBuildLines) {
+                        ui::TextWrappedColored(ui::CurrentFonts().caption, ui::color::muted, line.c_str());
+                    }
+                    if (ui::GhostButton("build-log-details", "Open full log", Dp(131, 37),
+                                        fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
+                    ui::EndCard();
+                    ImGui::EndTable();
+                }
             }
             return;
         }
@@ -600,9 +644,8 @@ struct Launcher {
         if (ui::SecondaryButton("rust-log", "Open Rust log", Dp(150, 40), fs::is_regular_file(rustLog), Icon::Clipboard)) open(rustLog);
         ui::EndCard();
         ui::BeginCard("rust", "Experimental Rust hybrid", "Uses a separate save and cache directory.", Icon::Sliders);
-        const auto rustExe = root / "build/rust-port/hybrid/recomp/build/wii-recomp.exe";
         if (ui::SecondaryButton("play-rust", "Play Rust hybrid", Dp(178, 40),
-                                idle && ready() && fs::is_regular_file(rustExe), Icon::Play)) play(true);
+                                idle && ready() && rustReady(), Icon::Play)) play(true);
         ui::EndCard();
         ui::BeginCard("diag", "Runtime logging", nullptr, Icon::Sliders);
         if (ui::BeginRows("diagrows")) {
@@ -663,7 +706,8 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
-    const std::array pages{"Play", "Game files", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
+    ImGui::GetStyle().Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
+    const std::array pages{"Play", "Build", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;
     bool launcherHidden = false;

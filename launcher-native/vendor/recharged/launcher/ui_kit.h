@@ -10,9 +10,7 @@
 // widgets. All sizes are design units (dp) converted with Dp().
 namespace mscharged::launcher
 {
-// The 1.0 releases' palette: blue-black surfaces, green controls with a lime
-// highlight and dark green ink on them, sky blue for information. `logo` is
-// the Recharged logo's sky blue, for the light around the flare on its ball.
+// Windows launcher palette. The Recharged drawing primitives use these colors.
 namespace color
 {
 inline constexpr ImVec4 window{0.039f, 0.055f, 0.090f, 1.0f};      // #0A0E17
@@ -24,11 +22,11 @@ inline constexpr ImVec4 border{0.141f, 0.188f, 0.282f, 1.0f};      // #243048
 inline constexpr ImVec4 text{0.918f, 0.941f, 0.980f, 1.0f};        // #EAF0FA
 inline constexpr ImVec4 muted{0.545f, 0.592f, 0.690f, 1.0f};       // #8B97B0
 inline constexpr ImVec4 dim{0.369f, 0.416f, 0.514f, 1.0f};         // #5E6A83
-inline constexpr ImVec4 accent{0.298f, 0.941f, 0.478f, 1.0f};      // #4CF07A
-inline constexpr ImVec4 accent_hi{0.714f, 1.000f, 0.169f, 1.0f};   // #B6FF2B
-inline constexpr ImVec4 accent_dark{0.039f, 0.196f, 0.086f, 1.0f}; // #0A3216
-inline constexpr ImVec4 accent_ink{0.024f, 0.129f, 0.059f, 1.0f};  // #06210F, text on the accent
-inline constexpr ImVec4 success{0.298f, 0.941f, 0.478f, 1.0f};     // #4CF07A, the accent
+inline constexpr ImVec4 accent{0.698f, 0.659f, 1.000f, 1.0f};      // #B2A8FF
+inline constexpr ImVec4 accent_hi{0.902f, 0.863f, 1.000f, 1.0f};   // #E6DCFF
+inline constexpr ImVec4 accent_dark{0.161f, 0.125f, 0.306f, 1.0f}; // #29204E
+inline constexpr ImVec4 accent_ink{0.075f, 0.055f, 0.161f, 1.0f};  // #130E29
+inline constexpr ImVec4 success{0.298f, 0.941f, 0.478f, 1.0f};     // #4CF07A
 inline constexpr ImVec4 info{0.227f, 0.690f, 1.000f, 1.0f};        // #3AB0FF
 inline constexpr ImVec4 logo{0.302f, 0.741f, 1.000f, 1.0f};        // #4DBDFF
 inline constexpr ImVec4 warning{1.000f, 0.706f, 0.263f, 1.0f};     // #FFB443

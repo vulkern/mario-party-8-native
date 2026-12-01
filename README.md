@@ -12,7 +12,7 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 1. Install Git for Windows and Python 3. Use a Windows 10/11 x64 PC with AVX2, a Vulkan-capable GPU, an internet connection for setup, and roughly 12 GB of free space.
 2. Extract the Windows ZIP from [Releases](https://github.com/vulkern/mario-party-8-native/releases) and run `Launcher.bat`.
-3. Open **Game files**, choose your own PAL Rev 1 disc image, and select **Build game**. The first build uses MSYS2 and shows progress in the launcher. RVZ works directly, and the disc picker also accepts ISO, WBFS, WIA, GCZ, and CISO.
+3. Open **Build**, choose your own PAL Rev 1 disc image, and select **Build game**. The first build uses MSYS2 and shows progress in the launcher. RVZ works directly, and the disc picker also accepts ISO, WBFS, WIA, GCZ, and CISO.
 4. Choose your display and controller settings, then select **Play**.
 
 From a source checkout, use the same build from PowerShell. The ZIP includes the native launcher. See its [build instructions](launcher-native/README.md) to compile it from source.
@@ -40,9 +40,9 @@ The mouse points the virtual Wii Remote. Left click or Enter presses **A**. Righ
 
 ### Build and game logs
 
-**Game files** shows the last few build messages while setup runs. PPC translation can take several minutes. Closing the launcher leaves the build running. Open it again to follow the current stage.
+**Build** shows the last few build messages while setup runs. PPC translation can take several minutes. Closing the launcher leaves the build running. Open it again to follow the current stage.
 
-**Play** shows startup until the first rendered frame, then hides the launcher until the game exits. Use **Game files → Repair or rebuild** when you want to rebuild an existing installation. Mouse offsets are under **Controls → Player 1**.
+**Play** shows startup until the first rendered frame, then hides the launcher until the game exits. Use **Build → Repair or rebuild** when you want to rebuild an existing installation. Mouse offsets are under **Controls → Player 1**.
 
 Use **Diagnostics** to open the build, game, or Rust log. The files are `build/launcher-setup.log`, `build/launcher-game.log`, and `build/launcher-rust-game.log`. The previous session's log is kept beside each one. The launcher writes measured time to first frame to `build/launcher-startup.log`.
 
@@ -63,7 +63,7 @@ The source includes a setup script for Debian/Ubuntu and compatible x86-64 distr
 
 This is a beta. On Windows, the build reached the title screen and save selection with PowerPC fallback disabled. The upstream project also reports reaching the Minigame Tent and Free Play Arcade. Full board, minigame, and controller compatibility remain unverified. Wii Remote speaker audio is unavailable in the runtime. Please include your disc revision, OS, GPU, and the game log in an [issue](https://github.com/vulkern/mario-party-8-native/issues).
 
-The optional [Rust hybrid](rust-port/README.md) replaces the disc reader, DOL loader, Wii boot-memory initialization and INI parser. Build it locally, then use **Diagnostics → Play Rust hybrid** or `Play-Rust.bat`. The window identifies it as **Rust Hybrid (Experimental)**. Its saves and caches are separate. The expanded hybrid reached Vulkan frames, and synthetic Rust and C boot-state comparisons passed. A native-only run stopped before the title screen. The standard release uses the C host.
+The optional [Rust hybrid](rust-port/README.md) replaces the disc reader, DOL loader, Wii boot-memory initialization, INI parser, and Wii video timing. Build it locally, then use the **Play** menu, **Diagnostics → Play Rust hybrid**, or `Play-Rust.bat`. The window identifies it as **Rust Hybrid (Experimental)**. Its saves and caches are separate. The expanded hybrid reached Vulkan frames, and synthetic Rust and C boot-state comparisons passed. A native-only run stopped before the title screen. The standard release uses the C host.
 
 ## Release files
 
