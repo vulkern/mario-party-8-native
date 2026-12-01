@@ -2,7 +2,11 @@
 
 use std::fs::File;
 
-use crate::{Disc, loader::DiscFirmware, memory::WiiRam};
+use crate::{
+    Disc, TMD,
+    loader::{DiscFirmware, read_tmd_word},
+    memory::WiiRam,
+};
 
 const BASE: u32 = 0x0c00_6000;
 const STATUS_FLAGS: u32 = 0x54;
@@ -50,6 +54,43 @@ impl DiscInterface {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no disc is mounted")
         })?;
         DiscFirmware::read(disc)
+    }
+
+    pub(crate) fn title_id(&mut self) -> Option<u64> {
+        read_tmd_word(self.disc.as_mut()?, 0x4c).ok()
+    }
+
+    pub(crate) fn is_mounted(&self) -> bool {
+        self.disc.is_some()
+    }
+
+    pub(crate) fn is_data_partition(&self, offset: u64) -> bool {
+        let mut entry = [0; 8];
+        self.disc.as_ref().is_some_and(|disc| {
+            disc.read_raw(0x40020, &mut entry).is_ok()
+                && entry[4..] == [0; 4]
+                && u64::from(u32::from_be_bytes(entry[..4].try_into().unwrap())) << 2 == offset
+        })
+    }
+
+    pub(crate) fn read_data(&mut self, raw: bool, offset: u64, output: &mut [u8]) -> bool {
+        self.disc.as_mut().is_some_and(|disc| {
+            if raw {
+                disc.read_raw(offset, output)
+            } else {
+                disc.read_partition(offset, output)
+            }
+            .is_ok()
+        })
+    }
+
+    pub(crate) fn read_tmd(&mut self, output: &mut [u8]) -> Option<usize> {
+        let disc = self.disc.as_mut()?;
+        let entry = disc.entry(TMD, None)?;
+        let count = entry.size.min(output.len() as u64) as usize;
+        disc.read_image(entry.image_offset, &mut output[..count])
+            .ok()?;
+        Some(count)
     }
 
     pub(crate) fn read(&self, register: u32) -> u32 {
@@ -124,9 +165,7 @@ impl DiscInterface {
             .dma_bytes(self.dma_address, count as usize)
             .ok_or(INVALID_FIELD)?;
         if opcode == 0x12 {
-            let mut inquiry = [0; 32];
-            inquiry[..12].copy_from_slice(&[0, 0, 0, 2, 0x20, 0x06, 0x05, 0x26, 0x41, 0, 0, 0]);
-            out.copy_from_slice(&inquiry[..count as usize]);
+            out.copy_from_slice(&inquiry()[..count as usize]);
         } else {
             self.disc
                 .as_ref()
@@ -138,4 +177,10 @@ impl DiscInterface {
         self.dma_length -= count;
         Ok(())
     }
+}
+
+pub(crate) fn inquiry() -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes[..12].copy_from_slice(&[0, 0, 0, 2, 0x20, 0x06, 0x05, 0x26, 0x41, 0, 0, 0]);
+    bytes
 }

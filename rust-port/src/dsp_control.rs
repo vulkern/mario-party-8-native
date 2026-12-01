@@ -2,7 +2,7 @@
 
 use crate::dsp_mailbox::DspMailbox;
 
-const RESET: u16 = 0x0001;
+pub(crate) const RESET: u16 = 0x0001;
 const ASSERT_INTERRUPT: u16 = 0x0002;
 const HALT: u16 = 0x0004;
 const ENABLES: u16 = 0x0150;

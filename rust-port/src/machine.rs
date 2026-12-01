@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use crate::TIME_BASE_HZ;
 use crate::aram::Aram;
+use crate::audio_dma::AudioDma;
 use crate::audio_interface::AudioInterface;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
-use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
+use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::ios::Ios;
@@ -67,6 +68,7 @@ pub struct BootMachine {
     dsp: DspControl,
     aram: Aram,
     audio: AudioInterface,
+    audio_dma: AudioDma,
     exi: Exi,
     disc: DiscInterface,
     video: VideoInterface,
@@ -123,6 +125,7 @@ impl BootMachine {
             return self.video.read(register, bytes, self.host_time_base());
         }
         if (bytes, physical) == (2, DSP_CONTROL) {
+            self.advance_audio_dma();
             return Some(u32::from(self.dsp.read(self.host_time_base())));
         }
         if let Some(value) = self.dsp.mailbox.read(physical, bytes, self.dsp.halted()) {
@@ -130,6 +133,10 @@ impl BootMachine {
         }
         if let Some(register) = Aram::offset(physical) {
             return self.aram.read(register, bytes);
+        }
+        if (0x0c00_5030..=0x0c00_503a).contains(&physical) {
+            self.advance_audio_dma();
+            return self.audio_dma.read(physical, bytes);
         }
         if bytes == 4
             && let Some(register) = AudioInterface::register(physical)
@@ -177,6 +184,12 @@ impl BootMachine {
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
+        if (0x0c00_5030..=0x0c00_503a).contains(&physical) {
+            self.advance_audio_dma();
+            return self
+                .audio_dma
+                .write(physical, bytes, value, self.host_time_base());
+        }
         if self.dsp.mailbox.write(physical, bytes, value) {
             return true;
         }
@@ -197,6 +210,7 @@ impl BootMachine {
         if bytes == 4
             && let Some(register) = AudioInterface::register(physical)
         {
+            self.advance_audio_dma();
             self.audio.write(register, value, self.host_time_base());
             return true;
         }
@@ -221,10 +235,16 @@ impl BootMachine {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
             (4, PI_MASK) => self.interrupt_mask = value,
             (4, physical) if self.processor.write_word(physical, value) => {}
-            (2, DSP_CONTROL) => self.dsp.write(value as u16, self.host_time_base()),
+            (2, DSP_CONTROL) => {
+                self.advance_audio_dma();
+                if value as u16 & DSP_RESET != 0 {
+                    self.audio_dma.reset();
+                }
+                self.dsp.write(value as u16, self.host_time_base());
+            }
             (4, physical) if self.ipc.write(physical, value) => {
                 if let Some(ios) = &mut self.ios {
-                    ios.service(&mut self.ipc, &mut self.ram);
+                    ios.service(&mut self.ipc, &mut self.ram, &mut self.disc);
                 }
             }
             (_, physical)
@@ -262,11 +282,22 @@ impl BootMachine {
         }
     }
 
-    pub fn external_interrupt_pending(&self) -> bool {
+    pub fn external_interrupt_pending(&mut self) -> bool {
         self.active_interrupt_sources() & self.interrupt_mask != 0
     }
 
-    fn active_interrupt_sources(&self) -> u32 {
+    fn advance_audio_dma(&mut self) {
+        if (self.audio_dma.enabled() || self.audio_dma.has_start_interrupt())
+            && self
+                .audio_dma
+                .advance(self.host_time_base(), self.audio.dma_blocks_per_second())
+        {
+            self.dsp.signal(DspInterrupt::AudioDma);
+        }
+    }
+
+    fn active_interrupt_sources(&mut self) -> u32 {
+        self.advance_audio_dma();
         let mut sources = self.interrupt_sources;
         if self.ipc.interrupt_pending() {
             sources |= PI_IPC;

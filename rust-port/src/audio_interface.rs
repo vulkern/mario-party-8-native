@@ -40,6 +40,14 @@ impl Default for AudioInterface {
 }
 
 impl AudioInterface {
+    pub(crate) fn dma_blocks_per_second(&self) -> u64 {
+        if self.control & DMA_32_KHZ != 0 {
+            4_000
+        } else {
+            6_000
+        }
+    }
+
     fn advance(&mut self, now: u64) {
         let elapsed = now.wrapping_sub(self.last_tick);
         self.last_tick = now;

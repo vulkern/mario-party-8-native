@@ -2,6 +2,7 @@
 //! WIIRDISC v1 reader. The format and virtual drive behavior come from Wii Recomp.
 
 mod aram;
+mod audio_dma;
 mod audio_interface;
 mod boot_ffi;
 mod disc_interface;

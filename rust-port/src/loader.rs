@@ -181,36 +181,41 @@ impl DiscFirmware {
         let mut table = vec![0; boot.table_bytes as usize];
         disc.read_partition(boot.table_offset, &mut table)?;
 
-        let entry = disc
-            .entry(TMD, None)
-            .ok_or_else(|| invalid("the disc has no title metadata"))?;
-        let mut signature = [0; 4];
-        if entry.size < signature.len() as u64 {
-            return Err(invalid("the title metadata signature is truncated"));
-        }
-        disc.read_image(entry.image_offset, &mut signature)?;
-        let body = match u32::from_be_bytes(signature) {
-            0x0001_0000 => 0x240,
-            0x0001_0001 => 0x140,
-            0x0001_0002 => 0x80,
-            _ => {
-                return Err(invalid(
-                    "the title metadata signature format is unsupported",
-                ));
-            }
-        };
-        let system_version = body + 0x44;
-        if entry.size < system_version + 8 {
-            return Err(invalid("the title metadata system version is truncated"));
-        }
-        let mut system = [0; 8];
-        disc.read_image(entry.image_offset + system_version, &mut system)?;
-        let ios = word(&system, 4);
-        if word(&system, 0) != 1 || ios == 0 || ios > u16::MAX as u32 {
+        let system = read_tmd_word(disc, 0x44)?;
+        let ios = system as u32;
+        if system >> 32 != 1 || ios == 0 || ios > u16::MAX as u32 {
             return Err(invalid("the title metadata has no valid IOS version"));
         }
         Ok(Self { header, table, ios })
     }
+}
+
+pub(crate) fn read_tmd_word<R: Read + Seek>(disc: &mut Disc<R>, offset: u64) -> io::Result<u64> {
+    let entry = disc
+        .entry(TMD, None)
+        .ok_or_else(|| invalid("the disc has no title metadata"))?;
+    let mut signature = [0; 4];
+    if entry.size < 4 {
+        return Err(invalid("the title metadata signature is truncated"));
+    }
+    disc.read_image(entry.image_offset, &mut signature)?;
+    let body = match u32::from_be_bytes(signature) {
+        0x0001_0000 => 0x240,
+        0x0001_0001 => 0x140,
+        0x0001_0002 => 0x80,
+        _ => {
+            return Err(invalid(
+                "the title metadata signature format is unsupported",
+            ));
+        }
+    };
+    let field = body + offset;
+    if field + 8 > entry.size {
+        return Err(invalid("the title metadata field is truncated"));
+    }
+    let mut word = [0; 8];
+    disc.read_image(entry.image_offset + field, &mut word)?;
+    Ok(u64::from_be_bytes(word))
 }
 
 pub fn initialize_firmware(

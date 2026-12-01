@@ -86,8 +86,9 @@ code, hardware revision and aligned graphics FIFO pointer registers through
 its bus methods. Graphics FIFO consumption and reset are pending.
 The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
-enables the Rust IOS request dispatcher and its STM immediate and event-hook
-devices. Remaining IOS devices and filesystem services are pending.
+enables the Rust IOS dispatcher for STM, title ID and save-directory queries,
+and drive inquiry, status, partition metadata and game data reads. Other IOS
+devices and filesystem services are pending.
 The CPU handles system calls and external interrupt entry, reads the SDK's
 installed exception vectors from guest RAM and supports return through
 `rfi`. Other exception sources and device scheduling are pending.
@@ -99,7 +100,8 @@ mail on low-half reads, and record a program upload for the DSP core.
 The DSP accelerator can transfer aligned buffers between MEM1 and MEM2
 and raises its completion interrupt after the copy.
 The Audio Interface exposes its sample counter, volume and timing interrupt.
-Execution of uploaded DSP programs, audio DMA and sound output are pending.
+DSP audio DMA exposes its aligned source, transfer length, block countdown and
+reload interrupts. Execution of uploaded DSP programs and sound output are pending.
 The EXI controller executes immediate and RAM DMA transfers for the RTC and
 in-memory SRAM and signals transfer completion. It implements the Wii debug
 UART initialization and captures up to 4096 recent guest serial bytes. The probe can serve locally
