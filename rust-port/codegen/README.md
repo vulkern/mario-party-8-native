@@ -6,6 +6,7 @@ guest instruction. It is independent of the existing game build and title ABI.
 
 ```powershell
 cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- fragment.bin 0x80004000 fragment.rs
+cargo run --locked --manifest-path rust-port/codegen/Cargo.toml -- --dol main.dol entry 4 entry.rs
 cargo test --locked --manifest-path rust-port/codegen/Cargo.toml
 ```
 
@@ -22,7 +23,9 @@ branches, and `blr`. Loads and stores use big-endian guest data and a bounded
 RAM slice. The caller owns all guest memory mappings. Unsupported instructions
 abort translation and report the word and guest address.
 
-The crate has no DOL/REL loader or game-runtime integration yet. CPU exceptions,
+DOL input accepts a byte range from one executable text section. Use a guest
+address instead of `entry` to select a different range. Whole-title translation,
+REL support, and game-runtime integration are still pending. CPU exceptions,
 floating point, paired singles, hardware registers, and dynamic title modules
 remain outside this subset. The tests use original synthetic instructions and
 compile generated Rust with `rustc` before exercising the modeled behavior.

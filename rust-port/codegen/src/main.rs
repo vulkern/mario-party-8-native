@@ -3,18 +3,30 @@ use std::error::Error;
 use std::fs;
 use std::process::ExitCode;
 
+use mp8_disc::loader::Dol;
+
+fn address(text: &std::ffi::OsStr) -> Result<u32, Box<dyn Error>> {
+    let text = text.to_str().ok_or("code base must be hexadecimal")?;
+    let value = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    Ok(u32::from_str_radix(value, 16)?)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let [input, base, output] = arguments.as_slice() else {
-        return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs".into());
+    let (source, output) = match arguments.as_slice() {
+        [mode, input, base, size, output] if mode == "--dol" => {
+            let image = fs::read(input)?;
+            let dol = Dol::parse(&image)?;
+            let base = if base == "entry" { dol.entry() } else { address(base)? };
+            let size: usize = size.to_str().ok_or("byte count must be decimal")?.parse()?;
+            (wii_ppc_rust::translate(dol.text_range(base, size)?, base)?, output)
+        }
+        [input, base, output] => (wii_ppc_rust::translate(&fs::read(input)?, address(base)?)?, output),
+        _ => return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs | --dol INPUT.dol <entry|HEX_ADDRESS> BYTES OUTPUT.rs".into()),
     };
-    let base = base.to_str().ok_or("code base must be hexadecimal")?;
-    let base = base
-        .strip_prefix("0x")
-        .or_else(|| base.strip_prefix("0X"))
-        .unwrap_or(base);
-    let base = u32::from_str_radix(base, 16)?;
-    let source = wii_ppc_rust::translate(&fs::read(input)?, base)?;
     fs::write(output, source)?;
     Ok(())
 }

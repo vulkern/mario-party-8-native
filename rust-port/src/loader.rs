@@ -6,6 +6,7 @@ use std::io::{self, ErrorKind};
 pub const DOL_HEADER: usize = 0x100;
 pub const DISC_HEADER: usize = 0x440;
 
+const TEXT_SECTIONS: usize = 7;
 const SECTIONS: usize = 18;
 const MEM1_SIZE: u32 = 24 << 20;
 const MEM2_SIZE: u32 = 64 << 20;
@@ -102,6 +103,27 @@ impl<'a> Dol<'a> {
 
     pub fn entry(&self) -> u32 {
         self.entry
+    }
+
+    /// Return an instruction range backed by a single DOL text section.
+    pub fn text_range(&self, address: u32, size: usize) -> io::Result<&'a [u8]> {
+        if size == 0 || address & 3 != 0 || size & 3 != 0 {
+            return Err(invalid(
+                "a DOL code range must contain aligned, whole instructions",
+            ));
+        }
+        let section = self.sections[..TEXT_SECTIONS]
+            .iter()
+            .find_map(|section| {
+                let at = address.checked_sub(section.address)? as usize;
+                (at < section.size as usize
+                    && size <= section.size as usize - at
+                    && section.file_offset as usize >= DOL_HEADER)
+                    .then_some((section, at))
+            })
+            .ok_or_else(|| invalid("the requested range is outside a DOL text section"))?;
+        let from = section.0.file_offset as usize + section.1;
+        Ok(&self.bytes[from..from + size])
     }
 
     /// The small data sections can overlap BSS, so zeroing precedes the copies.

@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "mp8-disc"
+version = "0.1.0"
+
+[[package]]
 name = "wii-ppc-rust"
 version = "0.1.0"
+dependencies = [
+ "mp8-disc",
+]

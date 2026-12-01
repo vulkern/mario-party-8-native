@@ -56,7 +56,6 @@ fn generated_rust_executes_a_synthetic_region() {
         d(28, 3, 3, 1),         // andi. r3,r3,1
         0x4e80_0020,            // blr
     ];
-    let generated = translate(&encode(&words), BASE).unwrap();
     let path = std::env::temp_dir().join(format!(
         "wii-ppc-generated-{}-{}",
         std::process::id(),
@@ -72,7 +71,51 @@ fn generated_rust_executes_a_synthetic_region() {
     let executable = fixture
         .0
         .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
-    fs::write(rust, generated).unwrap();
+    let body = encode(&words);
+    let mut dol = vec![0; 0x100];
+    for (field, value) in [
+        (0x00, 0x100),
+        (0x1c, 0x100 + body.len() as u32),
+        (0x48, BASE),
+        (0x64, BASE + 0x1000),
+        (0x90, body.len() as u32),
+        (0xac, 4),
+        (0xe0, BASE),
+    ] {
+        dol[field..field + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    dol.extend_from_slice(&body);
+    dol.extend_from_slice(&d(14, 3, 0, 1).to_be_bytes());
+    let image = fixture.0.join("fixture.dol");
+    fs::write(&image, dol).unwrap();
+
+    let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
+    let rejected = Command::new(compiler)
+        .arg("--dol")
+        .arg(&image)
+        .args(["80005000", "4"])
+        .arg(&rust)
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!rust.exists());
+    let generated = Command::new(compiler)
+        .arg("--dol")
+        .arg(&image)
+        .arg("entry")
+        .arg(body.len().to_string())
+        .arg(&rust)
+        .output()
+        .unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(rust).unwrap(),
+        translate(&body, BASE).unwrap()
+    );
     fs::write(
         &harness,
         r#"
@@ -135,7 +178,7 @@ struct Fixture(PathBuf);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        for file in ["generated.rs", "harness.rs"] {
+        for file in ["generated.rs", "harness.rs", "fixture.dol"] {
             let _ = fs::remove_file(self.0.join(file));
         }
         let _ = fs::remove_file(
