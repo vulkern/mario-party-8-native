@@ -9,6 +9,7 @@ const CONTROL: u32 = BASE + 4;
 const REPLY_ADDRESS: u32 = BASE + 8;
 const IRQ_FLAGS: u32 = BASE + 0x30;
 const IRQ_MASK: u32 = BASE + 0x34;
+const STARTUP_REGISTERS: [u32; 3] = [BASE + 0x180, BASE + 0x1cc, BASE + 0x1d0];
 
 const IRQ_IPC: u32 = 0x4000_0000;
 const SEND: u32 = 1;
@@ -49,6 +50,7 @@ impl Ipc {
             REPLY_ADDRESS => Some(self.reply_address),
             IRQ_FLAGS => Some(self.irq_flags),
             IRQ_MASK => Some(self.irq_mask),
+            register if STARTUP_REGISTERS.contains(&register) => Some(0),
             _ => None,
         }
     }
@@ -73,6 +75,7 @@ impl Ipc {
             }
             IRQ_FLAGS => self.irq_flags &= !value,
             IRQ_MASK => self.irq_mask = value,
+            register if STARTUP_REGISTERS.contains(&register) => return true,
             _ => return false,
         }
         self.present_reply();

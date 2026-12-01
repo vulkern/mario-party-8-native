@@ -51,6 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
     let mut discovery = None;
+    let mut boot_from_disc = false;
     for option in extra.chunks(2) {
         match option {
             [flag, directory] if flag == "--fonts" => {
@@ -61,7 +62,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err("the EXI font data does not fit the firmware address ranges".into());
                 }
             }
-            [flag, path] if flag == "--disc" => bus.0.mount_disc(path)?,
+            [flag, path] if flag == "--disc" => {
+                bus.0.mount_disc(path)?;
+                boot_from_disc = true;
+            }
             [flag, path] if flag == "--discovery-file" => discovery = Some(path),
             _ => {
                 return Err(
@@ -71,6 +75,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     dol.load(&mut bus.0.ram);
+    if boot_from_disc {
+        bus.0.initialize_disc_boot()?;
+    }
     let mut state = State {
         pc: dol.entry(),
         ..State::default()

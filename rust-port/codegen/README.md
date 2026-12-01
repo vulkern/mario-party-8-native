@@ -25,7 +25,9 @@ starts from fresh guest state. The combined roots are saved locally as
 `roots.txt` beside that run's generated source.
 Pass `-FontDirectory` to load local `font_japanese.bin` and `font_western.bin`
 resources for firmware font reads over EXI.
-Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive.
+Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive and
+initialize firmware memory from the title's boot header, file table, region,
+and requested IOS. The standalone probe has no installed IOS revision database.
 The probe translates, compiles and executes a bounded number of single-step
 calls, then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.

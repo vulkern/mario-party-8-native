@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! DOL loading and Wii firmware boot state, adapted from Wii Recomp's loader.c.
 
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Seek};
 
 use crate::memory::{MEM1_SIZE, MEM2_SIZE, contains};
+use crate::{Disc, TMD};
 
 pub const DOL_HEADER: usize = 0x100;
 pub const DISC_HEADER: usize = 0x440;
@@ -163,6 +164,55 @@ pub trait FirmwareMemory {
     fn ios_revision(&mut self) -> u32;
 }
 
+pub(crate) struct DiscFirmware {
+    pub(crate) header: [u8; DISC_HEADER],
+    pub(crate) table: Vec<u8>,
+    pub(crate) ios: u32,
+}
+
+impl DiscFirmware {
+    pub(crate) fn read<R: Read + Seek>(disc: &mut Disc<R>) -> io::Result<Self> {
+        let mut header = [0; DISC_HEADER];
+        disc.read_partition(0, &mut header)?;
+        if word(&header, 0x18) != 0x5d1c9ea3 {
+            return Err(invalid("the data partition has no Wii boot header"));
+        }
+        let boot = DiscBoot::from_header(&header)?;
+        let mut table = vec![0; boot.table_bytes as usize];
+        disc.read_partition(boot.table_offset, &mut table)?;
+
+        let entry = disc
+            .entry(TMD, None)
+            .ok_or_else(|| invalid("the disc has no title metadata"))?;
+        let mut signature = [0; 4];
+        if entry.size < signature.len() as u64 {
+            return Err(invalid("the title metadata signature is truncated"));
+        }
+        disc.read_image(entry.image_offset, &mut signature)?;
+        let body = match u32::from_be_bytes(signature) {
+            0x0001_0000 => 0x240,
+            0x0001_0001 => 0x140,
+            0x0001_0002 => 0x80,
+            _ => {
+                return Err(invalid(
+                    "the title metadata signature format is unsupported",
+                ));
+            }
+        };
+        let system_version = body + 0x44;
+        if entry.size < system_version + 8 {
+            return Err(invalid("the title metadata system version is truncated"));
+        }
+        let mut system = [0; 8];
+        disc.read_image(entry.image_offset + system_version, &mut system)?;
+        let ios = word(&system, 4);
+        if word(&system, 0) != 1 || ios == 0 || ios > u16::MAX as u32 {
+            return Err(invalid("the title metadata has no valid IOS version"));
+        }
+        Ok(Self { header, table, ios })
+    }
+}
+
 pub fn initialize_firmware(
     memory: &mut impl FirmwareMemory,
     header: &[u8],
@@ -259,4 +309,60 @@ fn word(data: &[u8], offset: usize) -> u32 {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PARTITION;
+    use std::io::Cursor;
+
+    fn image(signature: u32, body: usize, system_end: usize) -> Vec<u8> {
+        let partition = 0x40;
+        let fst = 0x480;
+        let tmd = partition + fst + 4;
+        let metadata_bytes = body + system_end;
+        let table = tmd + metadata_bytes;
+        let mut bytes = vec![0; table + 2 * 64];
+        bytes[..8].copy_from_slice(b"WIIRDISC");
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&2u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&(table as u64).to_le_bytes());
+        for (slot, kind, from, size) in [
+            (table, PARTITION, partition, fst + 4),
+            (table + 64, TMD, tmd, metadata_bytes),
+        ] {
+            bytes[slot..slot + 4].copy_from_slice(&kind.to_le_bytes());
+            bytes[slot + 16..slot + 24].copy_from_slice(&(from as u64).to_le_bytes());
+            bytes[slot + 24..slot + 32].copy_from_slice(&(size as u64).to_le_bytes());
+        }
+        bytes[partition..partition + 4].copy_from_slice(b"TESX");
+        for (offset, value) in [(0x18, 0x5d1c9ea3), (0x424, fst as u32 / 4), (0x428, 1)] {
+            bytes[partition + offset..partition + offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes[partition + fst..tmd].copy_from_slice(b"fst!");
+        bytes[tmd..tmd + 4].copy_from_slice(&signature.to_be_bytes());
+        if system_end >= 0x4c {
+            bytes[tmd + body + 0x44..tmd + body + 0x4c]
+                .copy_from_slice(&0x0000_0001_0000_0038_u64.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn disc_boot_reads_partition_table_and_signed_metadata_fields() {
+        for (signature, body) in [
+            (0x0001_0000, 0x240),
+            (0x0001_0001, 0x140),
+            (0x0001_0002, 0x80),
+        ] {
+            let mut disc = Disc::from_reader(Cursor::new(image(signature, body, 0x4c))).unwrap();
+            let boot = DiscFirmware::read(&mut disc).unwrap();
+            assert_eq!(&boot.header[..4], b"TESX");
+            assert_eq!(boot.table, b"fst!");
+            assert_eq!(boot.ios, 56);
+        }
+        let mut disc = Disc::from_reader(Cursor::new(image(0x0001_0001, 0x140, 0x4b))).unwrap();
+        assert!(DiscFirmware::read(&mut disc).is_err());
+    }
 }

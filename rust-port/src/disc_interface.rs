@@ -2,7 +2,7 @@
 
 use std::fs::File;
 
-use crate::{Disc, memory::WiiRam};
+use crate::{Disc, loader::DiscFirmware, memory::WiiRam};
 
 const BASE: u32 = 0x0c00_6000;
 const STATUS_FLAGS: u32 = 0x54;
@@ -43,6 +43,13 @@ impl DiscInterface {
         self.disc = Some(disc);
         self.cover |= COVER_CHANGED;
         self.last_error = 0;
+    }
+
+    pub(crate) fn boot_firmware(&mut self) -> std::io::Result<DiscFirmware> {
+        let disc = self.disc.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "no disc is mounted")
+        })?;
+        DiscFirmware::read(disc)
     }
 
     pub(crate) fn read(&self, register: u32) -> u32 {

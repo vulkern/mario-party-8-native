@@ -10,6 +10,7 @@ pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl};
 use crate::exi::Exi;
 use crate::ipc::Ipc;
+use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
 use crate::serial_interface::SerialInterface;
@@ -277,6 +278,17 @@ impl BootMachine {
         Ok(())
     }
 
+    /// Initialize the Wii firmware state for the currently mounted title.
+    pub fn initialize_disc_boot(&mut self) -> std::io::Result<()> {
+        let firmware = self.disc.boot_firmware()?;
+        initialize_firmware(
+            &mut RustFirmware(self),
+            &firmware.header,
+            &firmware.table,
+            firmware.ios,
+        )
+    }
+
     /// Set or disconnect a GameCube controller report for one of the four SI ports.
     pub fn set_controller_report(&mut self, port: usize, report: Option<[u8; 8]>) -> bool {
         self.serial.update_report(port, report)
@@ -353,9 +365,49 @@ impl BootMachine {
     }
 }
 
+struct RustFirmware<'a>(&'a mut BootMachine);
+
+impl FirmwareMemory for RustFirmware<'_> {
+    fn copy(&mut self, address: u32, data: &[u8]) {
+        if !data.is_empty() {
+            self.0.ram.copy(address, data);
+        }
+    }
+
+    fn word(&mut self, address: u32, value: u32) {
+        assert!(self.0.ram.write(address, 4, value));
+    }
+
+    fn hardware(&mut self, address: u32, value: u32, bytes: u32) {
+        assert!(self.0.write(address, bytes as u8, value));
+    }
+
+    fn settings_raw(&mut self, _out: &mut [u8; 0x100]) -> bool {
+        false
+    }
+
+    fn pal_video(&mut self, region: u8) -> bool {
+        !matches!(region, b'E' | b'J' | b'K' | b'W')
+    }
+
+    fn ios_revision(&mut self) -> u32 {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hollywood_startup_registers_accept_initialization_through_both_mirrors() {
+        let mut machine = BootMachine::default();
+        for offset in [0x180, 0x1cc, 0x1d0] {
+            assert!(machine.write(0xcd80_0000 + offset, 4, u32::MAX));
+            assert_eq!(machine.read(0xcd00_0000 + offset, 4), Some(0));
+        }
+        assert_eq!(machine.read(0xcd80_0184, 4), None);
+    }
 
     #[test]
     fn serial_interface_reports_empty_ports_and_transfers_attached_controller_data() {
