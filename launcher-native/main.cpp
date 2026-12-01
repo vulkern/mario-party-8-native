@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -36,6 +37,8 @@ constexpr std::array presentModes{"configured", "fifo", "mailbox", "immediate"};
 constexpr std::array presentLabels{"Automatic", "VSync", "Mailbox", "Immediate"};
 constexpr std::array windowFilters{"linear", "nearest"};
 constexpr std::array windowFilterLabels{"Smooth", "Nearest-neighbor"};
+constexpr std::array windowAspects{"original", "stretch"};
+constexpr std::array windowAspectLabels{"Original Wii aspect", "Stretch to fill"};
 constexpr std::array buildSteps{
     "Check the build tools", "Verify and extract the Wii disc", "Build the Windows runtime",
     "Translate PowerPC code", "Compile the native game", "Pack the translated game and data",
@@ -75,6 +78,33 @@ void choice(const char* id, const char* key, json& settings, const std::array<co
 void toggle(const char* key, json& settings) {
     bool value = settings.value(key, false);
     if (ui::Toggle(key, &value)) settings[key] = value;
+}
+
+void fullscreenChoice(json& settings, const std::vector<std::string>& modes) {
+    const auto current = settings.value("fullscreenMode", "desktop");
+    const auto label = current == "desktop" ? "Desktop resolution" : current;
+    ImGui::SetNextItemWidth(Dp(245));
+    if (!ImGui::BeginCombo("##fullscreen-mode", label.c_str())) return;
+    if (ImGui::Selectable("Desktop resolution", current == "desktop")) settings["fullscreenMode"] = "desktop";
+    for (const auto& mode : modes) {
+        if (ImGui::Selectable(mode.c_str(), current == mode)) settings["fullscreenMode"] = mode;
+    }
+    ImGui::EndCombo();
+}
+
+std::vector<std::string> fullscreenModes() {
+    int count{};
+    SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(SDL_GetPrimaryDisplay(), &count);
+    std::vector<std::string> result;
+    for (int i = 0; i < count; ++i) {
+        const auto& mode = *modes[i];
+        const int hz = static_cast<int>(mode.refresh_rate + 0.5f);
+        if (mode.w < 320 || mode.h < 240 || mode.w > 9999 || mode.h > 9999 || hz < 10 || hz > 999) continue;
+        const auto name = std::to_string(mode.w) + 'x' + std::to_string(mode.h) + '@' + std::to_string(hz);
+        if (std::find(result.begin(), result.end(), name) == result.end()) result.push_back(name);
+    }
+    SDL_free(modes);
+    return result;
 }
 
 fs::path pickDisc(HWND owner) {
@@ -122,6 +152,14 @@ bool start(const fs::path& root, std::wstring args, DWORD flags, Child& child, c
 
 void open(const fs::path& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
+bool logInUse(const fs::path& path) {
+    const auto probe = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (probe == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_SHARING_VIOLATION;
+    CloseHandle(probe);
+    return false;
+}
+
 bool shortcut(const char* id, Icon icon, const char* title, const char* detail, float width) {
     const ImVec2 start = ImGui::GetCursorScreenPos();
     const float height = Dp(102);
@@ -165,19 +203,34 @@ struct Launcher {
     json settings = json::object();
     json stored = json::object();
     Child child;
+    std::vector<std::string> videoModes = fullscreenModes();
+    std::deque<std::string> recentBuildLines;
     std::string status = "Settings loaded.";
     int page{};
     int step = -1;
     float stepProgress{};
     std::streamoff buildLogOffset{};
     uint64_t nextLogRead{};
+    uint64_t buildStarted{};
     bool buildFailed{};
+    bool observingBuild{};
 
     explicit Launcher(fs::path path) : root(std::move(path)) {
         if (std::ifstream in(root / "settings.json", std::ios::binary); in) {
             try {
                 in >> settings;
                 if (!settings.is_object()) throw std::runtime_error("settings must be an object");
+                for (const char* key : {"discImage", "renderScale", "displayMode", "fullscreenMode", "windowFilter",
+                                        "windowAspect", "primaryPointer", "presentMode", "controllerAttachment"}) {
+                    if (settings.contains(key) && !settings[key].is_string()) settings.erase(key);
+                }
+                for (const char* key : {"windowWidth", "windowHeight", "displayLimit", "audioVolume"}) {
+                    if (settings.contains(key) && !settings[key].is_number_integer()) settings.erase(key);
+                }
+                for (const char* key : {"customWindow", "capDisplay", "showFps", "muteAudio", "logFrameRate",
+                                        "logFrameTimes", "nativeOnly"}) {
+                    if (settings.contains(key) && !settings[key].is_boolean()) settings.erase(key);
+                }
                 disc = utf8Path(settings.value("discImage", ""));
             } catch (const std::exception&) {
                 settings = json::object();
@@ -185,6 +238,12 @@ struct Launcher {
             }
         }
         stored = settings;
+        if (logInUse(buildLog())) {
+            observingBuild = true;
+            page = 1;
+            step = 0;
+            status = "A previously started build is still running.";
+        }
     }
 
     bool ready() const {
@@ -192,6 +251,19 @@ struct Launcher {
     }
 
     fs::path buildLog() const { return root / "build/launcher-setup.log"; }
+    fs::path runtimeLog() const { return root / "build/launcher-game.log"; }
+
+    bool prepareLog(const fs::path& log) {
+        std::error_code error;
+        fs::create_directories(log.parent_path(), error);
+        if (error) { status = "Could not create the log folder."; return false; }
+        if (!fs::exists(log, error)) return true;
+        auto previous = log;
+        previous.replace_extension(".previous.log");
+        if (MoveFileExW(log.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        status = "Could not archive the previous log. Check for an active session.";
+        return false;
+    }
 
     void readBuildProgress() {
         std::ifstream log(buildLog(), std::ios::binary);
@@ -203,6 +275,11 @@ struct Launcher {
         while (std::getline(log, line)) {
             if (log.eof()) break; // Read an unfinished line again once its newline arrives.
             buildLogOffset = log.tellg();
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) {
+                if (recentBuildLines.size() == 6) recentBuildLines.pop_front();
+                recentBuildLines.push_back(line.substr(0, 360));
+            }
             if (line.starts_with("progress 0.05")) advance(0);
             if (line.starts_with("progress 0.15")) advance(1);
             if (line.find("== build the console") != std::string::npos) advance(2);
@@ -214,6 +291,9 @@ struct Launcher {
             unsigned done, total;
             if (step == 4 && std::sscanf(line.c_str(), "[%u/%u]", &done, &total) == 2 && total) {
                 stepProgress = std::clamp(static_cast<float>(done) / total, 0.0f, 1.0f);
+            }
+            if (step == 6 && std::sscanf(line.c_str(), "install-copy %u", &done) == 1) {
+                stepProgress = std::min(static_cast<float>(done) / 100, 1.0f);
             }
         }
     }
@@ -233,9 +313,15 @@ struct Launcher {
     }
 
     void poll() {
-        if (child.process && child.building && SDL_GetTicks() >= nextLogRead) {
+        if ((observingBuild || (child.process && child.building)) && SDL_GetTicks() >= nextLogRead) {
             readBuildProgress();
             nextLogRead = SDL_GetTicks() + 250;
+            if (observingBuild && !logInUse(buildLog())) {
+                observingBuild = false;
+                readBuildProgress();
+                buildFailed = step < static_cast<int>(buildSteps.size()) || !ready();
+                status = buildFailed ? "Build stopped. Open the build log." : "Build complete.";
+            }
         }
         if (!child.process || WaitForSingleObject(child.process, 0) != WAIT_OBJECT_0) return;
         DWORD exitCode{};
@@ -248,28 +334,25 @@ struct Launcher {
             if (!buildFailed) step = static_cast<int>(buildSteps.size());
             status = buildFailed ? "Build stopped. Check the build log." : "Build complete.";
         }
-        else status = exitCode == 0 ? "Ready to play." : "Game stopped. Exit code " + std::to_string(exitCode) + '.';
+        else status = exitCode == 0 ? "Ready to play." : "Game stopped with code " + std::to_string(exitCode) + ". Open the game log.";
     }
 
     void play() {
-        const bool diagnostics = settings.value("logFrameRate", false) || settings.value("logFrameTimes", false)
-                              || settings.value("nativeOnly", false);
-        if (!save()) return;
+        if (!save() || !prepareLog(runtimeLog())) return;
         child.building = false;
         status = start(root, L"-File " + quoted(root / "play-windows.ps1"),
-                       diagnostics ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW, child) ? "Game running." : "Could not start the game.";
+                       CREATE_NO_WINDOW, child, runtimeLog()) ? "Game running." : "Could not start the game.";
     }
 
     void build() {
-        if (!save()) return;
-        std::error_code error;
-        fs::create_directories(buildLog().parent_path(), error);
-        if (error) { status = "Could not create the build log folder."; return; }
+        if (!save() || !prepareLog(buildLog())) return;
         child.building = true;
         step = 0;
         stepProgress = 0;
         buildLogOffset = 0;
+        buildStarted = SDL_GetTicks();
         buildFailed = false;
+        recentBuildLines.clear();
         const auto args = L"-File " + quoted(root / "setup-windows.ps1") + L" -Disc " + quoted(disc) + L" -ReportProgress";
         const bool launched = start(root, args, CREATE_NO_WINDOW, child, buildLog());
         buildFailed = !launched;
@@ -295,7 +378,7 @@ struct Launcher {
     }
 
     void pageContent(SDL_Texture* photo, ImFont* headline, HWND owner) {
-        const bool idle = !child.process;
+        const bool idle = !child.process && !observingBuild;
         if (page == 0) {
             hero(photo, headline, ready());
             if (ui::PrimaryButton("play", "PLAY", Dp(234, 55), idle && ready(), Icon::Play, true)) play();
@@ -333,14 +416,23 @@ struct Launcher {
             ui::EndCard();
             if (step >= 0) {
                 ui::BeginCard("install", buildFailed ? "Installation stopped" : "Installation progress", nullptr, Icon::Download);
-                for (int i = 0; i < static_cast<int>(buildSteps.size()); ++i) {
-                    if (i < step) ui::Chip(buildSteps[i], ui::color::success, Icon::Check);
-                    else if (i == step) ui::Chip(buildSteps[i], buildFailed ? ui::color::danger : ui::color::info,
-                                                 buildFailed ? Icon::Error : Icon::Refresh);
-                    else ui::TextColored(ui::CurrentFonts().body, ui::color::muted, buildSteps[i]);
+                const auto phase = static_cast<std::size_t>(step);
+                if (phase < buildSteps.size()) {
+                    ui::Chip(buildSteps[phase], buildFailed ? ui::color::danger : ui::color::info,
+                             buildFailed ? Icon::Error : Icon::Refresh);
+                } else {
+                    ui::Chip("Build complete", ui::color::success, Icon::Check);
+                }
+                if (!idle && buildStarted) {
+                    ImGui::SameLine();
+                    const auto seconds = (SDL_GetTicks() - buildStarted) / 1000;
+                    ImGui::Text("Elapsed %llu:%02llu", static_cast<unsigned long long>(seconds / 60),
+                                static_cast<unsigned long long>(seconds % 60));
                 }
                 const float progress = (step + stepProgress) / static_cast<float>(buildSteps.size());
                 ImGui::ProgressBar(std::min(progress, 1.0f), Dp(-1, 21), "");
+                if (!idle && step == 3) ImGui::TextWrapped("Translating the game can take several minutes.");
+                for (const auto& line : recentBuildLines) ImGui::TextWrapped("%s", line.c_str());
                 ui::EndCard();
             }
             return;
@@ -353,10 +445,14 @@ struct Launcher {
                 choice("##scale", "renderScale", settings, scaleValues, scaleLabels, 2);
                 ui::Row("Upscaling filter", "Choose smooth scaling or preserve hard pixel edges.");
                 choice("##filter", "windowFilter", settings, windowFilters, windowFilterLabels);
-                ui::Row("Start in fullscreen", "Uses the desktop resolution. F11 switches while playing.");
+                ui::Row("Start in fullscreen", "F11 switches while playing.");
                 auto mode = settings.value("displayMode", "windowed") == "fullscreen";
                 if (ui::Toggle("fullscreen", &mode)) settings["displayMode"] = mode ? "fullscreen" : "windowed";
-                ui::Row("Custom window size", "The Wii picture keeps its aspect ratio.");
+                ui::Row("Fullscreen mode", "Modes are listed for the primary monitor. Unavailable modes use the desktop.");
+                fullscreenChoice(settings, videoModes);
+                ui::Row("Aspect ratio", "Keep the Wii picture's original proportions or fill the window.");
+                choice("##aspect", "windowAspect", settings, windowAspects, windowAspectLabels);
+                ui::Row("Custom window size");
                 toggle("customWindow", settings);
                 if (settings.value("customWindow", false)) {
                     ui::Row("Window width and height", "Enter dimensions in pixels.");
@@ -452,9 +548,14 @@ struct Launcher {
             return;
         }
         ui::PageHeader("Diagnostics", "Options for testing the Windows build.");
+        ui::BeginCard("logs", "Session logs", nullptr, Icon::Clipboard);
+        if (ui::SecondaryButton("game-log", "Open game log", Dp(150, 40), fs::is_regular_file(runtimeLog()), Icon::Clipboard)) open(runtimeLog());
+        ImGui::SameLine();
+        if (ui::SecondaryButton("setup-log", "Open build log", Dp(150, 40), fs::is_regular_file(buildLog()), Icon::Clipboard)) open(buildLog());
+        ui::EndCard();
         ui::BeginCard("diag", "Runtime logging", nullptr, Icon::Sliders);
         if (ui::BeginRows("diagrows")) {
-            ui::Row("Log FPS", "Report displayed frames per second in the console.");
+            ui::Row("Log FPS", "Record rendered and presented frames per second in the game log.");
             toggle("logFrameRate", settings);
             ui::Row("Log frame times", "Report time between displayed frames.");
             toggle("logFrameTimes", settings);

@@ -6,6 +6,7 @@ param(
   [ValidateRange(1, 256)][int]$Jobs = [Environment]::ProcessorCount
 )
 $ErrorActionPreference = "Stop"
+$env:PYTHONUNBUFFERED = '1'
 $game = Get-Content "$PSScriptRoot\game.json" -Raw | ConvertFrom-Json
 $discItem = Get-Item -LiteralPath $Disc
 $Disc = $discItem.FullName
@@ -50,9 +51,11 @@ if ((git -C $runtime rev-parse HEAD) -ne $game.runtime.commit) {
   if ($LASTEXITCODE) { throw 'Could not check out the pinned runtime.' }
 }
 $patches = 'runtime-build-paths.patch', 'runtime-large-disc.patch', 'runtime-pointer.patch',
-           'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-pc-display.patch'
-if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'patches\runtime-pc-display.patch'))) {
-  throw 'The Windows display patch is missing. Extract the complete setup archive.'
+           'runtime-volume.patch', 'runtime-keyboard-motion.patch', 'runtime-pc-display.patch', 'runtime-fullscreen.patch'
+foreach ($name in $patches) {
+  if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "patches\$name"))) {
+    throw "Required patch $name is missing. Extract the complete setup archive."
+  }
 }
 foreach ($name in $patches) {
   $patch = Join-Path $PSScriptRoot "patches\$name"
@@ -60,6 +63,15 @@ foreach ($name in $patches) {
   try {
     $ErrorActionPreference = 'SilentlyContinue'
     if ($name -eq 'runtime-pc-display.patch') {
+      # Once the fullscreen patch is present, validate the unchanged portion
+      # of the preceding display patch here and its window edits below.
+      $fullscreenPatch = Join-Path $PSScriptRoot 'patches\runtime-fullscreen.patch'
+      git -C $runtime apply --reverse --check $fullscreenPatch 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        git -C $runtime apply --reverse --check --exclude='recomp/runtime/window.c' $patch
+        if ($LASTEXITCODE) { throw "$name doesn't match the runtime checkout." }
+        continue
+      }
       # The current display patch includes the overlay shipped in Beta 2.
       $oldOverlay = Join-Path $PSScriptRoot 'patches\runtime-fps-overlay.patch'
       git -C $runtime apply --reverse --check $oldOverlay 2>$null
@@ -140,8 +152,32 @@ if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 0.92 Install
 New-Item -ItemType Directory -Force "$play\games" | Out-Null
 $image = "$play\games\$id.wrd"
 $source = Get-Item -LiteralPath "$runtime\games\$id.wrd"
-Copy-Item -LiteralPath $source.FullName -Destination "$image.partial" -Force
-Move-Item -LiteralPath "$image.partial" -Destination $image -Force
+$inputStream = [IO.File]::OpenRead($source.FullName)
+try {
+  $outputStream = [IO.File]::Create("$image.partial")
+  try {
+    $buffer = New-Object byte[] (4MB)
+    $reported = -1
+    while (($count = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+      $outputStream.Write($buffer, 0, $count)
+      $percent = [int][Math]::Floor(100.0 * $outputStream.Position / $source.Length)
+      if ($ReportProgress -and $percent -ge ($reported + 5)) {
+        Write-Host "install-copy $percent Copying the local game image"
+        $reported = $percent
+      }
+    }
+    if ($outputStream.Position -ne $source.Length) { throw 'The local game image copy was incomplete.' }
+  } finally {
+    $outputStream.Dispose()
+  }
+} finally {
+  $inputStream.Dispose()
+}
+if ([IO.File]::Exists($image)) {
+  [IO.File]::Replace("$image.partial", $image, [System.Management.Automation.Language.NullString]::Value)
+} else {
+  [IO.File]::Move("$image.partial", $image)
+}
 Copy-Item -LiteralPath $exe -Destination $play -Force
 foreach ($library in $libraries.Values) { Copy-Item -LiteralPath $library -Destination $play -Force }
 if ($env:RECOMPLAUNCHER -or $ReportProgress) { Write-Host 'progress 1 Build complete' }

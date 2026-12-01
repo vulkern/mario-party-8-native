@@ -26,17 +26,23 @@ From a source checkout, use the same build from PowerShell. The ZIP includes the
 
 | Page | Options |
 | --- | --- |
-| Display | Internal render scale from 1× to 4×, fullscreen at desktop resolution, custom window dimensions, smooth or nearest-neighbor upscaling, Vulkan presentation mode, display FPS cap, and an in-game FPS counter |
+| Display | Internal render scale from 1× to 4×, fullscreen resolution and refresh rate, original or stretched aspect ratio, custom window dimensions, smooth or nearest-neighbor upscaling, Vulkan presentation mode, display FPS cap, and an in-game FPS counter |
 | Controls | Keyboard and mouse or right-stick gamepad presets, player 1 pointer source, virtual Wii Remote attachments, and an editable controller configuration |
 | Audio | Volume and mute |
 | Save data | Open local saves and create a timestamped backup |
 | Diagnostics | Build and runtime logs, FPS and frame-time logging, and native-only mode for testing |
 
-The window can start at any size between **320 × 240 and 8192 × 8192**, subject to the desktop and GPU. Custom sizes keep the Wii picture's aspect ratio. Internal render scale controls the game's drawing resolution separately.
+The window can start at any size between **320 × 240 and 8192 × 8192**, subject to the desktop and GPU. The default keeps the Wii picture's aspect ratio. Fullscreen offers modes advertised by the primary monitor, with the desktop mode as fallback. Internal render scale controls the game's drawing resolution separately.
 
 The European disc uses **50 Hz** for gameplay. The display cap is adjustable from 30 to 240 FPS and can be disabled. It limits display submissions when set below the game's frame rate. Higher caps leave the game's cadence alone. The overlay and `presented FPS` log measure Vulkan submissions to the display. VSync, Mailbox, and Immediate depend on the driver.
 
 The mouse points the virtual Wii Remote. Left click or Enter presses **A**. Right click or Backspace presses **B**. Press **Q** to shake, hold **I/J/K/L** to tilt, and press **F2** to cycle attachments. Press **F11** to switch between fullscreen and windowed mode. Windows support for the simulated controls varies by minigame. The upstream runtime supports physical Wii Remotes on Linux.
+
+### Build and game logs
+
+**Game files** shows the last few build messages while setup runs. PPC translation can take several minutes. Closing the launcher leaves the build running. Open it again to follow the current stage.
+
+The latest logs are **Diagnostics → Open build log** and **Open game log**. The files are `build/launcher-setup.log` and `build/launcher-game.log`. The previous session's log is kept beside each one.
 
 ## RecompLauncher
 
