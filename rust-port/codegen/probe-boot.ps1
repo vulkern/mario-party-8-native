@@ -7,6 +7,8 @@ param(
     [string] $FontDirectory,
     [string] $DiscPath,
     [string] $SaveDirectory,
+    [ValidateRange(1, 4)]
+    [int[]] $VirtualRemoteSlot = @(),
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
     [string] $StopAtPc,
     [ValidateRange(1, 256)]
@@ -15,7 +17,10 @@ param(
     [int] $DiscoveryPasses = 0,
     [switch] $ReuseBuild,
     [switch] $SoftwareGx,
-    [switch] $MeasureFrames
+    [switch] $MeasureFrames,
+    [switch] $Present,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 240) })]
+    [int] $PresentationFps = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -24,10 +29,17 @@ $probeArgs = @()
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
+foreach ($slot in $VirtualRemoteSlot) { $probeArgs += '--virtual-remote', $slot.ToString() }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
-if ($SoftwareGx) { $probeArgs += '--graphics', 'software' }
+if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
+if ($Present) {
+    if ($env:OS -ne 'Windows_NT') { throw 'The Rust output window is available on Windows.' }
+    $probeArgs += '--window-fps', $PresentationFps.ToString()
+} elseif ($PresentationFps -ne 0) {
+    throw '-PresentationFps requires -Present.'
+}
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $runId = [Guid]::NewGuid().ToString('N')
@@ -58,6 +70,10 @@ path = "probe.rs"
 [dependencies]
 mp8-disc = { path = "../../../rust-port" }
 '@
+    if ($Present) {
+        $manifestText += "`n" + 'mp8-graphics-output = { path = "../../../rust-port/graphics-output" }'
+    }
+    $manifestText += "`n`n[features]`npresent = []"
     if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -Raw).TrimEnd() -cne $manifestText.TrimEnd()) {
         Set-Content -LiteralPath $manifest -Value $manifestText -Encoding Ascii
     }
@@ -66,6 +82,14 @@ mp8-disc = { path = "../../../rust-port" }
     if (!(Test-Path -LiteralPath $localProbe) -or
         (Get-FileHash -LiteralPath $sourceProbe).Hash -ne (Get-FileHash -LiteralPath $localProbe).Hash) {
         Copy-Item -LiteralPath $sourceProbe -Destination $localProbe
+    }
+    if ($Present) {
+        $sourceWindow = Join-Path $PSScriptRoot 'probe-window.rs.txt'
+        $localWindow = Join-Path $work 'probe_window.rs'
+        if (!(Test-Path -LiteralPath $localWindow) -or
+            (Get-FileHash -LiteralPath $sourceWindow).Hash -ne (Get-FileHash -LiteralPath $localWindow).Hash) {
+            Copy-Item -LiteralPath $sourceWindow -Destination $localWindow
+        }
     }
     $rootFile = Join-Path $work 'roots.txt'
     $roots = @($Root)
@@ -96,7 +120,9 @@ mp8-disc = { path = "../../../rust-port" }
         $observed = Join-Path $work "indirect-$runId-$pass.txt"
         $argsForPass = @($probeArgs)
         if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
-        cargo run --offline --manifest-path $manifest -- $dol $InstructionLimit @argsForPass
+        $cargoFeatures = @()
+        if ($Present) { $cargoFeatures = @('--features', 'present') }
+        cargo run --offline --manifest-path $manifest @cargoFeatures -- $dol $InstructionLimit @argsForPass
         if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
         if (!(Test-Path -LiteralPath $observed -PathType Leaf)) { break }
 

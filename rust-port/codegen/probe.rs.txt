@@ -1,4 +1,6 @@
 mod generated;
+#[cfg(feature = "present")]
+mod probe_window;
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -72,6 +74,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
+    #[cfg(feature = "present")]
+    let mut window_fps = None;
     for option in extra.chunks(2) {
         match option {
             [flag, directory] if flag == "--fonts" => {
@@ -88,11 +92,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             [flag, path] if flag == "--discovery-file" => discovery = Some(path),
             [flag, path] if flag == "--save-directory" => save_directory = Some(path),
+            [flag, slot] if flag == "--virtual-remote" => {
+                let slot = slot.to_str().ok_or("expected a virtual Wii Remote slot")?.parse::<usize>()?;
+                if !(1..=4).contains(&slot) || !bus.0.set_wii_remote_enabled(slot - 1, true) {
+                    return Err("virtual Wii Remote slot must be between 1 and 4".into());
+                }
+            }
             [flag, mode] if flag == "--graphics" && mode == "software" => {
                 software_graphics = true;
             }
             [flag, mode] if flag == "--timing" && mode == "gx-capture" => {
                 measure_frames = true;
+            }
+            #[cfg(feature = "present")]
+            [flag, fps] if flag == "--window-fps" => {
+                window_fps = Some(fps.to_str().ok_or("expected a frame cap")?.parse::<u16>()?);
             }
             [flag, address] if flag == "--stop-at-pc" => {
                 let address = address
@@ -114,7 +128,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             _ => {
                 return Err(
-                    "expected --fonts DIRECTORY, --disc IMAGE, --save-directory DIRECTORY, --discovery-file PATH, --stop-at-pc ADDRESS, --trace-instructions COUNT, --graphics software or --timing gx-capture".into(),
+                    "unknown probe option; see rust-port/codegen/README.md".into(),
                 );
             }
         }
@@ -140,6 +154,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let started = Instant::now();
     let mut timing = measure_frames.then(|| TimingRecorder::new(TimingSource::HeadlessCapture));
+    #[cfg(feature = "present")]
+    let mut window = window_fps.map(probe_window::WindowOutput::new).transpose()?;
+    #[cfg(feature = "present")]
+    let capture_requested = measure_frames || window.is_some();
+    #[cfg(not(feature = "present"))]
+    let capture_requested = measure_frames;
     let mut last_display_copy = 0;
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
@@ -169,14 +189,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             (code, in_vector)
         });
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
-        if let Some(timing) = &mut timing {
+        if capture_requested {
             let copies = bus.0.gx_display_copies();
             if copies != last_display_copy {
                 last_display_copy = copies;
-                if bus.0.capture_gx_copy_rgba(&mut capture).is_some() {
+                let dimensions = bus.0.capture_gx_copy_rgba(&mut capture);
+                if dimensions.is_some()
+                    && let Some(timing) = &mut timing
+                {
                     timing.record_event(started.elapsed());
                 }
+                #[cfg(feature = "present")]
+                if let (Some(window), Some((width, height))) = (&mut window, dimensions) {
+                    window.queue_frame(width, height);
+                }
             }
+        }
+        #[cfg(feature = "present")]
+        if count % 256 == 0
+            && let Some(window) = &mut window
+            && !window.update(&capture)?
+        {
+            println!("Windows output closed after {} step calls", count + 1);
+            report_devices(&mut bus, started, timing.as_ref());
+            return Ok(());
         }
         if let Some(error) = bus.0.gx_decode_error() {
             println!(
