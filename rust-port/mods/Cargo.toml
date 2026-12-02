@@ -1,0 +1,9 @@
+[package]
+name = "wii-recomp-mods"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+piccolo = { git = "https://github.com/kyren/piccolo", rev = "ce709eb1dae5c543cbc78e7e12bb80249d88c55f" }
