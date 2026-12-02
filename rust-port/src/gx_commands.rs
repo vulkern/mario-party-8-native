@@ -2,6 +2,7 @@
 
 use crate::{
     gx_framebuffer::Framebuffer,
+    gx_tev::GxTevRegisters,
     gx_vertex::{GxDraw, GxDrawSink, GxTopology, GxVertex, GxVertexError, VertexLayout},
     memory::WiiRam,
     pixel_engine::PixelEngine,
@@ -72,6 +73,7 @@ impl std::fmt::Display for GxDecodeError {
 pub(crate) struct GxCommands {
     cp: [u32; 256],
     bp: [u32; 256],
+    tev_registers: GxTevRegisters,
     xf: Box<[u32]>,
     pub(crate) framebuffer: Framebuffer,
     pending: Vec<u8>,
@@ -87,6 +89,7 @@ impl Default for GxCommands {
         Self {
             cp: [0; 256],
             bp,
+            tev_registers: GxTevRegisters::default(),
             xf: vec![0; 0x1058].into_boxed_slice(),
             framebuffer: Framebuffer::default(),
             pending: Vec::new(),
@@ -213,6 +216,9 @@ impl GxCommands {
                             .framebuffer
                             .copy(&self.bp, ram)
                             .map_err(GxDecodeError::EfbCopy)?,
+                        0xe0..=0xe7 => {
+                            self.tev_registers.write_bp(command[1], value);
+                        }
                         _ => {}
                     }
                 }
@@ -257,6 +263,7 @@ impl GxCommands {
             topology,
             vertices: &self.draw_vertices,
             bp: &self.bp,
+            tev_registers: &self.tev_registers,
             xf: &self.xf,
             target: self.framebuffer.render_target(),
         })
@@ -284,7 +291,77 @@ fn word(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{gx_software::GxSoftwareRenderer, gx_tev::GxTevStage};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn renders_a_tev_register_through_the_fifo_with_masked_and_banked_writes() {
+        let mut gx = GxCommands::default();
+        gx.set_draw_sink(Box::new(GxSoftwareRenderer::default()));
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let mut fifo = Vec::new();
+
+        for (register, value) in [(0x50, 1_u32 << 9), (0x70, 1 | (4 << 1))] {
+            fifo.extend_from_slice(&[0x08, register]);
+            fifo.extend_from_slice(&value.to_be_bytes());
+        }
+        for (address, values) in [
+            (
+                0_u16,
+                [
+                    1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ]
+                .as_slice(),
+            ),
+            (0x101a, [4.0, -4.0, 8.0, 4.0, 4.0, 8.0].as_slice()),
+            (
+                0x1020,
+                [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, f32::from_bits(1)].as_slice(),
+            ),
+        ] {
+            fifo.push(0x10);
+            fifo.extend_from_slice(&((values.len() - 1) as u16).to_be_bytes());
+            fifo.extend_from_slice(&address.to_be_bytes());
+            for value in values {
+                fifo.extend_from_slice(&value.to_bits().to_be_bytes());
+            }
+        }
+        for (register, value) in [
+            (0x21_u32, (7 << 12) | 7),
+            (0x41, 8),
+            (0x44, 3),
+            // Early PAL recipe selection: A=C0/A0, B=C=D=0.
+            (0xc0, (1 << 19) | 0x2fff),
+            (0xc1, (1 << 19) | 0x3ff0),
+            (0xe2, (87 << 12) | 11),
+            (0xfe, 0x7ff),
+            (0xe2, (1 << 23) | (99 << 12) | 12), // Only red changes.
+            (0xe3, (34 << 12) | 56),
+            (0xe2, (1 << 23) | (60 << 12) | 90), // Same address, KONST bank.
+            (0xe3, (1 << 23) | (80 << 12) | 70),
+            (0xf3, 0x3f0000),
+        ] {
+            fifo.push(0x61);
+            fifo.extend_from_slice(&((register << 24) | value).to_be_bytes());
+        }
+        fifo.extend_from_slice(&[0x90, 0, 3]);
+        for position in [[-0.5_f32, 0.5, -0.5], [0.5, 0.5, -0.5], [-0.5, -0.5, -0.5]] {
+            for value in position {
+                fifo.extend_from_slice(&value.to_bits().to_be_bytes());
+            }
+        }
+        fifo.resize(fifo.len().div_ceil(32) * 32, 0);
+        for burst in fifo.chunks_exact(32) {
+            gx.push_burst(burst.try_into().unwrap(), &mut pixel, &mut ram);
+            assert_eq!(gx.error, None);
+        }
+        let tev = GxTevStage::from_bp(&gx.bp).unwrap();
+        assert_eq!(tev.shade(&gx.tev_registers, [0; 4]), [12, 34, 56, 87]);
+        let target = gx.framebuffer.render_target();
+        assert_eq!(target.color[2 * target.width + 2], [12, 34, 56, 255]);
+        assert_eq!(target.color[4 * target.width + 4], [0; 4]);
+    }
 
     #[test]
     fn sends_a_positioned_triangle_and_its_gpu_state_to_the_draw_sink() {

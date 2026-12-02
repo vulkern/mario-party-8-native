@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Diagnostic GX renderer for unlit, untextured triangles.
 
-use crate::gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex};
+use crate::{
+    gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
+    gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
+};
 
 const MAX_DEPTH: u32 = 0xff_ffff;
-// One add stage: input A, B and C are zero. Input D is the raster color.
-const TEV_RASTER_RGB: u32 = (1 << 19) | 0xfffa;
-const TEV_RASTER_ALPHA: u32 = (1 << 19) | 0xffd0;
 const BOTH_FIELDS: u32 = 3;
 const CULL_SHIFT: u32 = 14;
 const CULL_MASK: u32 = 3 << CULL_SHIFT;
 const CULL_BACK: u32 = 1;
 const CULL_FRONT: u32 = 2;
 
-/// Opt-in renderer for the RGB8/Z24 EFB and one pass-through TEV stage.
+/// Opt-in renderer for the RGB8/Z24 EFB and one untextured TEV stage.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
 #[derive(Default)]
 pub struct GxSoftwareRenderer {
@@ -23,7 +23,7 @@ pub struct GxSoftwareRenderer {
 #[derive(Clone, Copy)]
 struct ClipVertex {
     position: [f64; 4],
-    color: [f64; 3],
+    color: [f64; 4],
 }
 
 // The GX clip volume is -w <= x,y <= w and -w <= z <= 0.
@@ -75,25 +75,34 @@ struct ScreenVertex {
     y: f64,
     depth: f64,
     reciprocal_w: f64,
-    color: [f64; 3],
+    color: [f64; 4],
 }
 
-struct DrawState {
+struct RasterSource {
+    channel: usize,
+    material: [u8; 4],
+    vertex_rgb: bool,
+    vertex_alpha: bool,
+}
+
+struct DrawState<'a> {
     viewport: [f64; 6],
     projection: [f64; 6],
     perspective: bool,
     origin: [i32; 2],
     bounds: [i32; 4],
     cull_mode: u32,
-    vertex_rgb: bool,
-    material: [u8; 4],
+    tev: GxTevStage,
+    tev_registers: &'a GxTevRegisters,
+    raster: Option<RasterSource>,
+    constant_color: Option<[u8; 4]>,
     write_rgb: bool,
     depth_compare: Option<u32>,
     write_depth: bool,
 }
 
-impl DrawState {
-    fn from_draw(draw: &GxDraw<'_>) -> Result<Self, &'static str> {
+impl<'a> DrawState<'a> {
+    fn from_draw(draw: &GxDraw<'a>) -> Result<Self, &'static str> {
         let GxDraw { bp, xf, target, .. } = draw;
         let pixels = target
             .width
@@ -108,28 +117,32 @@ impl DrawState {
         if xf.len() < 0x1040 {
             return Err("incomplete GX transform state");
         }
-        if bp[0] & 0x0f != 0 || xf[0x103f] & 0x0f != 0 || bp[0x28] & (1 << 6) != 0 {
-            return Err("GX software texture sampling");
+        let tev = GxTevStage::from_bp(bp).map_err(GxTevError::message)?;
+        if bp[0] & ((3 << 8) | (1 << 19)) != 0 {
+            return Err("GX software flat shading, antialiasing or depth-freeze state");
         }
-        if bp[0] & (0x0f_ff00 & !CULL_MASK) != 0 {
-            return Err("GX software TEV stage, antialiasing or depth-freeze state");
+        if bp[0xf5] & (3 << 2) != 0 || bp[0xf1] >> 21 != 0 {
+            return Err("GX software depth texture or fog state");
         }
-        if (bp[0] >> 4) & 7 != 1 || xf[0x1009] & 3 != 1 {
-            return Err("GX software requires one color channel");
-        }
-        if bp[0x28] & (7 << 7) != 0
-            || bp[0xc0] != TEV_RASTER_RGB
-            || bp[0xc1] != TEV_RASTER_ALPHA
-            || (bp[0xf6] & 15) != 4
-            || (bp[0xf7] & 15) != 14
-        {
-            return Err("GX software requires a pass-through raster color combiner");
-        }
-        if bp[0x10] & 0x1f_ffff != 0 || bp[0xf5] & (3 << 2) != 0 || bp[0xf1] >> 21 != 0 {
-            return Err("GX software indirect texture, depth texture or fog state");
-        }
-        if xf[0x100e] & 2 != 0 || xf[0x1010] & 2 != 0 {
-            return Err("GX software lighting");
+        let mut raster = None;
+        if let Some(channel) = tev.raster_channel() {
+            let xf_channels = (xf[0x1009] & 3) as usize;
+            if xf_channels != ((bp[0] >> 4) & 7) as usize || xf_channels > 2 {
+                return Err("GX software BP and XF color channel count mismatch");
+            }
+            if channel < xf_channels {
+                let rgb = xf[0x100e + channel];
+                let alpha = xf[0x1010 + channel];
+                if (rgb | alpha) & 2 != 0 {
+                    return Err("GX software lighting");
+                }
+                raster = Some(RasterSource {
+                    channel,
+                    material: xf[0x100c + channel].to_be_bytes(),
+                    vertex_rgb: rgb & 1 != 0,
+                    vertex_alpha: alpha & 1 != 0,
+                });
+            }
         }
         if bp[0x41] & (3 | (1 << 11)) != 0 || bp[0x42] & (1 << 8) != 0 {
             return Err("GX software blending, logic operation or destination alpha");
@@ -183,8 +196,12 @@ impl DrawState {
                 bottom.min(height - 1),
             ],
             cull_mode: (bp[0] & CULL_MASK) >> CULL_SHIFT,
-            vertex_rgb: xf[0x100e] & 1 != 0,
-            material: xf[0x100c].to_be_bytes(),
+            tev,
+            tev_registers: draw.tev_registers,
+            constant_color: raster
+                .is_none()
+                .then(|| tev.shade(draw.tev_registers, [0; 4])),
+            raster,
             write_rgb: bp[0x41] & 8 != 0,
             depth_compare,
             write_depth: depth_compare.is_some() && bp[0x40] & 16 != 0,
@@ -221,14 +238,23 @@ impl DrawState {
         if !position.into_iter().all(f64::is_finite) {
             return Err("GX software nonfinite vertex coordinates");
         }
-        let [red, green, blue, _] = if self.vertex_rgb {
-            vertex.colors[0].ok_or("GX software missing vertex color")?
-        } else {
-            self.material
-        };
+        let mut color = [0; 4];
+        if let Some(source) = &self.raster {
+            color = source.material;
+            if source.vertex_rgb || source.vertex_alpha {
+                let vertex_color =
+                    vertex.colors[source.channel].ok_or("GX software missing vertex color")?;
+                if source.vertex_rgb {
+                    color[..3].copy_from_slice(&vertex_color[..3]);
+                }
+                if source.vertex_alpha {
+                    color[3] = vertex_color[3];
+                }
+            }
+        }
         Ok(ClipVertex {
             position,
-            color: [red, green, blue].map(f64::from),
+            color: color.map(f64::from),
         })
     }
 
@@ -360,15 +386,16 @@ impl DrawState {
                     target.depth24[idx] = depth;
                 }
                 if self.write_rgb {
-                    let perspective_weights =
-                        std::array::from_fn::<_, 3, _>(|i| weights[i] * vertices[i].reciprocal_w);
-                    let divisor = perspective_weights.iter().sum::<f64>();
-                    target.color[idx] = [
-                        interpolate_color(vertices, perspective_weights, divisor, 0),
-                        interpolate_color(vertices, perspective_weights, divisor, 1),
-                        interpolate_color(vertices, perspective_weights, divisor, 2),
-                        255,
-                    ];
+                    let [r, g, b, _] = self.constant_color.unwrap_or_else(|| {
+                        let perspective_weights =
+                            std::array::from_fn(|i| weights[i] * vertices[i].reciprocal_w);
+                        let divisor = perspective_weights.iter().sum::<f64>();
+                        let color = std::array::from_fn(|channel| {
+                            interpolate_color(vertices, perspective_weights, divisor, channel)
+                        });
+                        self.tev.shade(self.tev_registers, color)
+                    });
+                    target.color[idx] = [r, g, b, 255];
                 }
             }
         }
@@ -457,6 +484,10 @@ impl GxDrawSink for GxSoftwareRenderer {
 mod tests {
     use super::*;
 
+    // An add stage with A, B, C zero and D set to raster RGB and alpha.
+    const TEV_RASTER_RGB: u32 = (1 << 19) | 0xfffa;
+    const TEV_RASTER_ALPHA: u32 = (1 << 19) | 0xffd0;
+
     fn state() -> ([u32; 256], Vec<u32>) {
         let mut bp = [0; 256];
         bp[0] = 1 << 4;
@@ -516,6 +547,7 @@ mod tests {
                 topology: GxTopology::Triangles,
                 vertices: &vertices,
                 bp: &bp,
+                tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 target: GxRenderTarget {
                     width: 8,
@@ -558,6 +590,7 @@ mod tests {
                 topology: GxTopology::Triangles,
                 vertices: &vertices,
                 bp: &bp,
+                tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 target: GxRenderTarget {
                     width: 8,
@@ -594,6 +627,7 @@ mod tests {
                             topology: GxTopology::Triangles,
                             vertices: &vertices,
                             bp: &bp,
+                            tev_registers: &GxTevRegisters::default(),
                             xf: &xf,
                             target: GxRenderTarget {
                                 width: 8,
@@ -624,11 +658,11 @@ mod tests {
     fn clips_against_each_view_frustum_plane_and_rejects_outside_triangles() {
         let inside = ClipVertex {
             position: [0.0, 0.0, -0.5, 1.0],
-            color: [0.0; 3],
+            color: [0.0; 4],
         };
         let other_inside = ClipVertex {
             position: [0.25, 0.25, -0.5, 1.0],
-            color: [0.0; 3],
+            color: [0.0; 4],
         };
         for (index, (plane, position)) in CLIP_PLANES
             .into_iter()
@@ -644,7 +678,7 @@ mod tests {
         {
             let outside = ClipVertex {
                 position,
-                color: [1.0; 3],
+                color: [1.0; 4],
             };
             assert_eq!(outside.outcode(), 1 << index);
             let mut clipped = [inside; MAX_CLIPPED_VERTICES];
@@ -675,6 +709,7 @@ mod tests {
                 topology: GxTopology::Triangles,
                 vertices: &vertices,
                 bp,
+                tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 target: GxRenderTarget {
                     width: 8,
@@ -685,8 +720,8 @@ mod tests {
             })
         };
         assert_eq!(draw(&bp), Err("GX software nonfinite vertex coordinates"));
-        bp[0x28] = 1 << 6;
-        assert_eq!(draw(&bp), Err("GX software texture sampling"));
+        bp[0xc0] = (bp[0xc0] & !15) | 8;
+        assert_eq!(draw(&bp), Err("GX software TEV texture sampling"));
         assert_eq!(color, [[0; 4]; 64]);
         assert_eq!(depth, [MAX_DEPTH; 64]);
     }

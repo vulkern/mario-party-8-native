@@ -2,6 +2,7 @@
 //! Decoded GX vertices and the renderer interface for FIFO draws.
 
 pub use crate::gx_framebuffer::GxRenderTarget;
+use crate::gx_tev::GxTevRegisters;
 use crate::memory::WiiRam;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,6 +46,7 @@ pub struct GxDraw<'a> {
     pub topology: GxTopology,
     pub vertices: &'a [GxVertex],
     pub bp: &'a [u32; 256],
+    pub tev_registers: &'a GxTevRegisters,
     pub xf: &'a [u32],
     pub target: GxRenderTarget<'a>,
 }
