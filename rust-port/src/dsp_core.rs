@@ -435,9 +435,10 @@ impl DspCore {
         let unsupported = DspFault::Opcode { pc, opcode: op };
         match op {
             0 => {}
-            0x0004..=0x0007 => {
+            0x0004..=0x000b => {
                 let address = usize::from(op & 3);
-                self.registers[address] = self.advance_address(address, AddressStep::Decrement);
+                self.registers[address] =
+                    self.advance_address(address, AddressStep::decode(op >> 2));
             }
             0x0010..=0x001f => {
                 let address = usize::from(op & 3);
@@ -2811,15 +2812,15 @@ mod tests {
     }
 
     #[test]
-    fn dar_only_changes_the_selected_address_register() {
+    fn dar_and_iar_only_change_the_selected_address_register() {
         let mut ram = WiiRam::default();
-        for (index, opcode) in (0x0004..=0x0007).enumerate() {
+        for (index, opcode) in (0x0004..=0x000b).enumerate() {
             assert!(ram.write(0x100 + index as u32 * 2, 2, opcode));
         }
         let mut core = DspCore::load(
             DspProgramUpload {
                 source: 0x100,
-                length: 8,
+                length: 16,
                 destination: 0,
                 entry: 0,
             },
@@ -2838,6 +2839,40 @@ mod tests {
             assert_eq!(core.registers[..4], expected);
             assert_eq!(core.registers[SR], status);
         }
+        for (index, value) in [0x0100, 0x0201, 0x0302, 0x0403].into_iter().enumerate() {
+            core.step(&mut mail, &mut ram).unwrap();
+            expected[index] = value;
+            assert_eq!(core.registers[..4], expected);
+            assert_eq!(core.registers[SR], status);
+        }
+    }
+
+    #[test]
+    fn iar_skips_the_volume_delta_after_lrri() {
+        let mut ram = WiiRam::default();
+        // Read the volume through AR1, then skip the delta as in the mono mixer.
+        assert!(ram.write(0x100, 4, 0x1939_0009));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[1] = 0x0202;
+        core.registers[9] = 3;
+        core.data[0x0202] = 0x7fff;
+        core.data[0x0203] = 0x0123;
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x19], 0x7fff);
+        assert_eq!(core.registers[1], 0x0203);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x19], 0x7fff);
+        assert_eq!(core.registers[1], 0x0200);
     }
 
     #[test]
