@@ -20,6 +20,9 @@ Run the CPU boot probe against a local DOL from any Wii title:
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
 Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
+Use `-WatchPc @('80004000', '80005000')` to log the first visit to each
+address and continue booting. Each line includes the step count, display copies,
+and Bluetooth signaling and input counters at that point.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
 For headless performance comparisons, `-PpcQuantum 64` runs up to 64 PPC

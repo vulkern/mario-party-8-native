@@ -14,6 +14,8 @@ param(
     [int[]] $VirtualRemoteSlot = @(),
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
     [string] $StopAtPc,
+    [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
+    [string[]] $WatchPc = @(),
     [ValidateRange(1, 256)]
     [int] $TraceInstructions,
     [ValidateRange(0, 32)]
@@ -44,6 +46,7 @@ $frameDump = if ($FrameDumpDirectory) {
 }
 foreach ($slot in $VirtualRemoteSlot) { $probeArgs += '--virtual-remote', $slot.ToString() }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
+foreach ($address in $WatchPc) { $probeArgs += '--watch-pc', $address }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }

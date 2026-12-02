@@ -4,7 +4,7 @@ mod probe_window;
 #[cfg(feature = "audio-output")]
 mod probe_audio;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -57,6 +57,17 @@ impl Bus for System {
     }
 }
 
+fn parse_instruction_address(address: &OsStr) -> Result<u32, Box<dyn Error>> {
+    let address = address.to_str().ok_or("expected a hexadecimal PowerPC address")?;
+    let digits = address.strip_prefix("0x").or_else(|| address.strip_prefix("0X"))
+        .unwrap_or(address);
+    let address = u32::from_str_radix(digits, 16)?;
+    if address & 3 != 0 {
+        return Err("address must be aligned to a PowerPC instruction".into());
+    }
+    Ok(address)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let [path, limit, extra @ ..] = args.as_slice() else {
@@ -72,6 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     bus.0.enable_ios();
     let mut discovery = None;
     let mut stop = None;
+    let mut watch = BTreeSet::new();
     let mut trace_limit = None;
     let mut ppc_quantum = 1;
     let mut boot_from_disc = false;
@@ -126,14 +138,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "audio-output")]
             [flag, mode] if flag == "--audio-output" && mode == "wasapi" => play_audio = true,
             [flag, address] if flag == "--stop-at-pc" => {
-                let address = address
-                    .to_str()
-                    .ok_or("expected a hexadecimal PowerPC address")?;
-                let address = u32::from_str_radix(address.trim_start_matches("0x"), 16)?;
-                if address & 3 != 0 {
-                    return Err("stop address must be aligned to a PowerPC instruction".into());
+                stop = Some(parse_instruction_address(address)?);
+            }
+            [flag, address] if flag == "--watch-pc" => {
+                watch.insert(parse_instruction_address(address)?);
+                if watch.len() > 64 {
+                    return Err("at most 64 PowerPC addresses can be watched".into());
                 }
-                stop = Some(address);
             }
             [flag, count] if flag == "--trace-instructions" => {
                 let count = count.to_str().ok_or("expected an instruction trace length")?
@@ -191,7 +202,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
     let mut recent = VecDeque::with_capacity(trace_limit);
-    let precise_observation = capture_requested || discovery.is_some() || trace_limit != 0;
+    let precise_observation = capture_requested || discovery.is_some() || trace_limit != 0
+        || !watch.is_empty();
     #[cfg(feature = "audio-output")]
     let precise_observation = precise_observation || audio.is_some();
     if precise_observation && ppc_quantum > 1 {
@@ -206,6 +218,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             bus.0.poll_wii_remotes();
         }
         let start_pc = state.pc;
+        if !watch.is_empty() && watch.remove(&start_pc) {
+            let bluetooth = bus.0.wii_bluetooth_diagnostics();
+            println!(
+                "PowerPC PC {start_pc:#010x} reached after {count} step calls ({:.3} s), GX copies {}, Bluetooth L2CAP sent {}, received {}, HID samples {}",
+                started.elapsed().as_secs_f64(),
+                bus.0.gx_display_copies(),
+                bluetooth.l2cap_signals_delivered,
+                bluetooth.l2cap_signals_received,
+                bluetooth.hid_sample_reports_delivered,
+            );
+        }
         if stop == Some(start_pc) {
             println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");
             report_trace(&state, &recent);
