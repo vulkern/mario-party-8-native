@@ -41,6 +41,7 @@ const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
+const MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 const INVALID_COMMAND_PARAMETERS: u8 = 0x12;
 const COMMAND_CREDITS: u8 = 1;
 const COMMAND_HEADER_LEN: usize = 3;
@@ -53,6 +54,7 @@ const ACL_LINK: u8 = 1;
 const FIRST_REMOTE_HANDLE: u16 = 0x100;
 const LINK_POLICY_MASK: u16 = 0x000f;
 const MAX_HID_REPLIES: usize = 16;
+const MAX_ACL_SIGNALS: usize = 16;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
 const LOCAL_VERSION: [u8; 8] = [
@@ -160,7 +162,6 @@ pub(crate) struct WiiBluetooth {
     remotes: WiiRemoteIdentities,
     links: [RemoteLink; REMOTE_SLOTS],
     link_data: [LinkData; REMOTE_SLOTS],
-    // Each link can have an initiating signal and one peer response queued.
     acl_outgoing: VecDeque<(usize, OutgoingSignal)>,
     remote_samples: [Option<RemoteSample>; REMOTE_SLOTS],
     hid: [HidRemote; REMOTE_SLOTS],
@@ -351,6 +352,9 @@ impl WiiBluetooth {
         };
         let link = &mut self.link_data[slot];
         if let Some(policy) = policy {
+            if self.acl_outgoing.len() == MAX_ACL_SIGNALS {
+                return HciEvent::complete(opcode, MEMORY_CAPACITY_EXCEEDED, handle_bytes);
+            }
             link.policy = policy;
             if let Some(signal) = link.hid_channels.start() {
                 self.acl_outgoing.push_back((slot, signal));
@@ -435,6 +439,10 @@ impl WiiBluetooth {
         }
         match u16::from_le_bytes([cid_low, cid_high]) {
             SIGNALING_CID => {
+                // Each accepted command can enqueue one signaling packet.
+                if self.acl_outgoing.len() == MAX_ACL_SIGNALS {
+                    return Err(AclSubmitError::EventQueueFull);
+                }
                 if let Some(signal) = self.link_data[slot]
                     .hid_channels
                     .receive(packet.payload)
@@ -607,6 +615,25 @@ fn encode_acl(slot: usize, payload: &[u8], output: &mut [u8]) -> Result<usize, A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_signaling_responses_are_bounded_without_reporting_unaccepted_packet_credit() {
+        let mut adapter = WiiBluetooth::default();
+        adapter.links[0] = RemoteLink::Connected;
+        let frame = [0, 0x21, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 1, 0, 0x72, 0];
+        for _ in 0..MAX_ACL_SIGNALS {
+            assert_eq!(adapter.submit_acl(&frame), Ok(()));
+            expect_event(&mut adapter, &[0x13, 5, 1, 0, 1, 1, 0]);
+        }
+        assert_eq!(
+            adapter.submit_acl(&frame),
+            Err(AclSubmitError::EventQueueFull)
+        );
+        assert_eq!(adapter.read_event(&mut [0; 16]), Ok(None));
+        assert_eq!(adapter.read_acl(&mut [0; 32]), Ok(Some(20)));
+        assert_eq!(adapter.submit_acl(&frame), Ok(()));
+        expect_event(&mut adapter, &[0x13, 5, 1, 0, 1, 1, 0]);
+    }
 
     fn expect_next_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
         let mut output = [0xcc; MAX_COMPLETE_LEN + 1];

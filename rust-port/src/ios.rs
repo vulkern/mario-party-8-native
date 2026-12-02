@@ -1293,6 +1293,173 @@ mod tests {
     }
 
     #[test]
+    fn guest_opened_hid_channels_configure_before_status_is_delivered() {
+        use crate::wii_bluetooth_acl::{AclPacket, Boundary};
+
+        let mut machine = BootMachine::default();
+        assert!(machine.set_wii_remote_enabled(0, true));
+        let fd = open_bluetooth(&mut machine);
+        let control = 0x1400;
+        let irq = 0x1800;
+        let acl_in = 0x1840;
+        let acl_out = 0x1860;
+        let interrupt = bluetooth_interrupt(&mut machine.ram, fd, 0x1a00, 32);
+        let bulk = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
+        let scan = bluetooth_control(&mut machine.ram, fd, &[0x1a, 0x0c, 1, 2]);
+        assert_eq!(submit_ipc(&mut machine, control, &scan), 4);
+        assert_eq!(submit_ipc(&mut machine, irq, &interrupt), 6);
+        assert_eq!(submit_ipc(&mut machine, irq, &interrupt), 12);
+        let accept = bluetooth_control(&mut machine.ram, fd, &[9, 4, 7, 1, 0, 0x1f, 0x19, 0, 0, 0]);
+        assert_eq!(submit_ipc(&mut machine, control, &accept), 10);
+        assert_eq!(submit_ipc(&mut machine, irq, &interrupt), 6);
+        assert_eq!(submit_ipc(&mut machine, irq, &interrupt), 13);
+
+        let send = |machine: &mut BootMachine, payload: &[u8], result: i32| {
+            let mut frame = [0; MAX_FRAME_LEN];
+            let count = AclPacket {
+                handle: 0x100,
+                boundary: Boundary::Start,
+                payload,
+            }
+            .encode(&mut frame)
+            .unwrap();
+            let command = bluetooth_acl_out(&mut machine.ram, fd, &frame[..count]);
+            assert_eq!(submit_ipc(machine, acl_out, &command), result);
+            if result >= 0 {
+                assert_eq!(submit_ipc(machine, irq, &interrupt), 7);
+                assert_eq!(
+                    machine.ram.read_bytes(0x1a00, 7).unwrap(),
+                    &[0x13, 5, 1, 0, 1, 1, 0]
+                );
+            }
+        };
+        let check_payload = |machine: &BootMachine, payload: &[u8]| {
+            assert_eq!(
+                AclPacket::decode(machine.ram.read_bytes(0x1c00, 4 + payload.len()).unwrap())
+                    .unwrap(),
+                AclPacket {
+                    handle: 0x100,
+                    boundary: Boundary::Start,
+                    payload
+                },
+            );
+        };
+        let receive = |machine: &mut BootMachine, payload: &[u8]| {
+            assert_eq!(
+                submit_ipc(machine, acl_in, &bulk),
+                (4 + payload.len()) as i32
+            );
+            check_payload(machine, payload);
+        };
+
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 2, 0x40, 4, 0, 0x11, 0, 0x20, 0],
+            INVALID,
+        );
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 2, 0x40, 4, 0, 1, 0, 0x72, 0],
+            16,
+        );
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 3, 0x40, 8, 0, 0, 0, 0x72, 0, 2, 0, 0, 0],
+        );
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 2, 0x41, 4, 0, 0x13, 0, 0x71, 0],
+            16,
+        );
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 3, 0x41, 8, 0, 0, 0, 0x71, 0, 4, 0, 0, 0],
+        );
+
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 2, 0x42, 4, 0, 0x11, 0, 0x70, 0],
+            16,
+        );
+        let early = [8, 0, 1, 0, 4, 0x43, 4, 0, 0x40, 0, 0, 0];
+        let short = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 8);
+        assert_eq!(submit_ipc(&mut machine, acl_in, &short), INVALID);
+        send(&mut machine, &early, INVALID);
+        bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 3, 0x42, 8, 0, 0x40, 0, 0x70, 0, 0, 0, 0, 0],
+        );
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 4, 1, 8, 0, 0x70, 0, 0, 0, 1, 2, 0x4f, 1],
+        );
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 2, 0x44, 4, 0, 0x11, 0, 0x72, 0],
+            16,
+        );
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 3, 0x44, 8, 0, 0, 0, 0x72, 0, 4, 0, 0, 0],
+        );
+
+        send(&mut machine, &early, 16);
+        receive(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 0x43, 6, 0, 0x70, 0, 0, 0, 0, 0],
+        );
+        send(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 1, 6, 0, 0x40, 0, 0, 0, 0, 0],
+            18,
+        );
+        send_ipc(&mut machine, acl_in, &bulk);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+
+        let interrupt_open = [8, 0, 1, 0, 2, 0x45, 4, 0, 0x13, 0, 0x71, 0];
+        let mut frame = [0; MAX_FRAME_LEN];
+        let len = AclPacket {
+            handle: 0x100,
+            boundary: Boundary::Start,
+            payload: &interrupt_open,
+        }
+        .encode(&mut frame)
+        .unwrap();
+        let command = bluetooth_acl_out(&mut machine.ram, fd, &frame[..len]);
+        send_ipc(&mut machine, acl_out, &command);
+        assert_eq!(read_ipc_reply(&mut machine, acl_in, IOCTLV), 20);
+        check_payload(
+            &machine,
+            &[12, 0, 1, 0, 3, 0x45, 8, 0, 0x41, 0, 0x71, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(read_ipc_reply(&mut machine, acl_out, IOCTLV), 16);
+        assert_eq!(submit_ipc(&mut machine, irq, &interrupt), 7);
+        receive(
+            &mut machine,
+            &[12, 0, 1, 0, 4, 2, 8, 0, 0x71, 0, 0, 0, 1, 2, 0x4f, 1],
+        );
+        send(
+            &mut machine,
+            &[8, 0, 1, 0, 4, 0x46, 4, 0, 0x41, 0, 0, 0],
+            16,
+        );
+        receive(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 0x46, 6, 0, 0x71, 0, 0, 0, 0, 0],
+        );
+        send(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 2, 6, 0, 0x41, 0, 0, 0, 0, 0],
+            18,
+        );
+        receive(
+            &mut machine,
+            &[8, 0, 0x71, 0, 0xa1, 0x20, 0, 0, 0, 0, 0, 0xc8],
+        );
+    }
+
+    #[test]
     fn bluetooth_acl_configures_both_hid_channels_and_delivers_remote_reports() {
         let mut machine = BootMachine::default();
         assert!(machine.set_wii_remote_enabled(0, true));

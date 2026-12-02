@@ -15,6 +15,7 @@ const CONNECTION_RESPONSE: u8 = 3;
 const CONFIGURATION_REQUEST: u8 = 4;
 const CONFIGURATION_RESPONSE: u8 = 5;
 const MTU_OPTION: u8 = 1;
+const MIN_DYNAMIC_CID: u16 = 0x0040;
 const DEFAULT_MTU: u16 = 672;
 const MIN_MTU: u16 = 48;
 const RECEIVE_MTU: u16 = (MAX_PAYLOAD_LEN - 4) as u16;
@@ -25,8 +26,10 @@ pub(super) struct InvalidSignal;
 #[derive(Clone, Copy)]
 enum SentAction {
     Connection(usize),
+    AcceptConnection(usize),
     Configuration(usize),
     PeerReply { channel: usize, mtu: Option<u16> },
+    None,
 }
 
 pub(super) struct OutgoingSignal {
@@ -91,6 +94,9 @@ enum Channel {
         id: u8,
         sent: bool,
     },
+    Accepting {
+        peer_cid: u16,
+    },
     Configuring(Config),
 }
 
@@ -104,6 +110,7 @@ impl Channel {
 pub(super) struct HidChannels {
     channels: [Channel; 2],
     next_id: u8,
+    guest_starts_channels: bool,
 }
 
 impl HidChannels {
@@ -122,6 +129,9 @@ impl HidChannels {
 
     pub(super) fn start(&mut self) -> Option<OutgoingSignal> {
         let channel = if self.channels[CONTROL].is_open() {
+            if self.guest_starts_channels {
+                return None;
+            }
             INTERRUPT
         } else {
             CONTROL
@@ -153,6 +163,11 @@ impl HidChannels {
                     *sent = true;
                 }
             }
+            SentAction::AcceptConnection(channel) => {
+                if let Channel::Accepting { peer_cid } = self.channels[channel] {
+                    return Some(self.begin_configuration(channel, peer_cid));
+                }
+            }
             SentAction::Configuration(channel) => {
                 if let Channel::Configuring(config) = &mut self.channels[channel]
                     && let LocalConfig::Queued(id) = config.local
@@ -169,6 +184,7 @@ impl HidChannels {
                     return self.start();
                 }
             }
+            SentAction::None => {}
         }
         None
     }
@@ -190,11 +206,89 @@ impl HidChannels {
             return Err(InvalidSignal);
         }
         match *code {
+            CONNECTION_REQUEST => self.connection_request(*id, body).map(Some),
             CONNECTION_RESPONSE => self.connection_response(*id, body),
             CONFIGURATION_REQUEST => self.configuration_request(*id, body),
             CONFIGURATION_RESPONSE => self.configuration_response(*id, body),
             _ => Err(InvalidSignal),
         }
+    }
+
+    fn connection_request(&mut self, id: u8, body: &[u8]) -> Result<OutgoingSignal, InvalidSignal> {
+        let &[psm_low, psm_high, source_low, source_high] = body else {
+            return Err(InvalidSignal);
+        };
+        let psm = u16::from_le_bytes([psm_low, psm_high]);
+        let source = u16::from_le_bytes([source_low, source_high]);
+        if psm & 0x0101 != 1 || source < MIN_DYNAMIC_CID {
+            return Err(InvalidSignal);
+        }
+        let channel = PSMS.iter().position(|&known| known == psm);
+        let (destination, result, action) = match channel {
+            Some(channel)
+                if !matches!(self.channels[channel], Channel::Idle)
+                    || self.has_peer_cid(source)
+                    || (channel == INTERRUPT && !self.channels[CONTROL].is_open()) =>
+            {
+                (0, 4, SentAction::None)
+            }
+            Some(channel) => {
+                self.channels[channel] = Channel::Accepting { peer_cid: source };
+                if channel == CONTROL {
+                    self.guest_starts_channels = true;
+                }
+                (
+                    LOCAL_CIDS[channel],
+                    0,
+                    SentAction::AcceptConnection(channel),
+                )
+            }
+            None => (0, 2, SentAction::None),
+        };
+        let [destination_low, destination_high] = destination.to_le_bytes();
+        OutgoingSignal::new(
+            CONNECTION_RESPONSE,
+            id,
+            &[
+                destination_low,
+                destination_high,
+                source_low,
+                source_high,
+                result,
+                0,
+                0,
+                0,
+            ],
+            &[],
+            action,
+        )
+    }
+
+    fn has_peer_cid(&self, cid: u16) -> bool {
+        self.channels.iter().any(|channel| match channel {
+            Channel::Accepting { peer_cid } => *peer_cid == cid,
+            Channel::Configuring(config) => config.peer_cid == cid,
+            _ => false,
+        })
+    }
+
+    fn begin_configuration(&mut self, channel: usize, peer_cid: u16) -> OutgoingSignal {
+        let id = self.allocate_id();
+        self.channels[channel] = Channel::Configuring(Config {
+            peer_cid,
+            local: LocalConfig::Queued(id),
+            peer_reply_pending: false,
+            peer_mtu: None,
+        });
+        let [low, high] = peer_cid.to_le_bytes();
+        OutgoingSignal::new(
+            CONFIGURATION_REQUEST,
+            id,
+            &[low, high, 0, 0],
+            &mtu_option(RECEIVE_MTU),
+            SentAction::Configuration(channel),
+        )
+        .expect("fixed configuration request fits")
     }
 
     fn connection_response(
@@ -213,26 +307,11 @@ impl HidChannels {
         let result = u16::from_le_bytes([rl, rh]);
         let status = u16::from_le_bytes([tl, th]);
         match (result, status) {
-            (0, _) if local_cid == LOCAL_CIDS[channel] && peer_cid >= 0x0040 => {
-                if self.channels.iter().any(|existing| {
-                    matches!(existing, Channel::Configuring(config) if config.peer_cid == peer_cid)
-                }) {
+            (0, _) if local_cid == LOCAL_CIDS[channel] && peer_cid >= MIN_DYNAMIC_CID => {
+                if self.has_peer_cid(peer_cid) {
                     return Err(InvalidSignal);
                 }
-                let id = self.allocate_id();
-                self.channels[channel] = Channel::Configuring(Config {
-                    peer_cid,
-                    local: LocalConfig::Queued(id),
-                    peer_reply_pending: false,
-                    peer_mtu: None,
-                });
-                Ok(Some(OutgoingSignal::new(
-                    CONFIGURATION_REQUEST,
-                    id,
-                    &[dl, dh, 0, 0],
-                    &mtu_option(RECEIVE_MTU),
-                    SentAction::Configuration(channel),
-                )?))
+                Ok(Some(self.begin_configuration(channel, peer_cid)))
             }
             (1, 0..=2) => Ok(None),
             (2..=4, _) => {
