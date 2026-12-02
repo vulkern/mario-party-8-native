@@ -207,7 +207,7 @@ impl DspCore {
             }
             0x0600..=0x07ff => {
                 let immediate = i64::from(op as i8) << 16;
-                self.compare(self.accumulators[acc], immediate);
+                self.subtract_with_flags(self.accumulators[acc], immediate);
             }
             0x0800..=0x0fff => {
                 let destination = 0x18 + usize::from((op >> 8) & 7);
@@ -335,11 +335,14 @@ impl DspCore {
                 );
                 self.apply_extension(writes);
             }
+            0x7800..=0x79ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], 0x1_0000);
+                self.apply_extension(writes);
+            }
             0x7c00..=0x7dff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
-                let value = self.accumulators[acc];
-                self.accumulators[acc] = sign_40(-value);
-                self.compare(0, value);
+                self.accumulators[acc] = self.subtract_with_flags(0, self.accumulators[acc]);
                 self.apply_extension(writes);
             }
             0x8000..=0x80ff | 0x8800..=0x88ff => {
@@ -365,7 +368,7 @@ impl DspCore {
             0x8200..=0x82ff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let [left, right] = self.accumulators;
-                self.compare(left, right);
+                self.subtract_with_flags(left, right);
                 self.apply_extension(writes);
             }
             0x8400..=0x84ff => {
@@ -492,12 +495,12 @@ impl DspCore {
                 let left = self.accumulators[usize::from((op >> 11) & 1)];
                 let right =
                     i64::from(self.registers[0x1a + usize::from((op >> 12) & 1)] as i16) << 16;
-                self.compare(left, right);
+                self.subtract_with_flags(left, right);
                 self.apply_extension(writes);
             }
             _ if op & 0xfeff == 0x0280 => {
                 let immediate = i64::from(self.fetch()? as i16) << 16;
-                self.compare(self.accumulators[acc], immediate);
+                self.subtract_with_flags(self.accumulators[acc], immediate);
             }
             _ if matches!(op & 0xfeff, 0x02a0 | 0x02c0) => {
                 let immediate = self.fetch()?;
@@ -696,7 +699,7 @@ impl DspCore {
         );
     }
 
-    fn compare(&mut self, left: i64, right: i64) {
+    fn subtract_with_flags(&mut self, left: i64, right: i64) -> i64 {
         let result = sign_40(left - right);
         self.result_flags(
             result,
@@ -705,6 +708,7 @@ impl DspCore {
             result != i64::from(result as i32),
             result >> 30,
         );
+        result
     }
 
     fn secondary_accumulator(&self, index: usize) -> i64 {
@@ -1022,6 +1026,51 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pal_decm_keeps_low_bits_and_stores_the_previous_middle_word_in_parallel() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x7800_7939));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_LOGIC_ZERO | SR_MUL_MODIFY;
+        for (original, result, flags) in [
+            (0x0000_beef, -0x4111, SR_SIGN | SR_TOP_EQUAL),
+            (0x0001_0000, 0, SR_CARRY | SR_ZERO | SR_TOP_EQUAL),
+            (
+                -0x80_0000_0000,
+                0x7f_ffff_0000,
+                SR_CARRY | SR_OVERFLOW | SR_STICKY | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.accumulators = [original, 0x2_beef];
+            core.registers[SR] = modes | SR_CARRY | SR_OVERFLOW;
+            core.pc = 0;
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators, [result, 0x2_beef]);
+            assert_eq!(core.registers[SR], modes | flags);
+        }
+
+        core.registers[1] = 0x200;
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators, [0x7f_ffff_0000, 0x1_beef]);
+        assert_eq!(core.data[0x200], 2);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_STICKY | SR_TOP_EQUAL
+        );
+    }
 
     #[test]
     fn ax_immediate_additions_sign_extend_and_keep_the_accumulator_low_word() {

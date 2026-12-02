@@ -16,6 +16,7 @@ mod gx_commands;
 mod gx_framebuffer;
 pub mod gx_software;
 pub mod gx_tev;
+pub mod gx_texture;
 pub mod gx_vertex;
 mod ios;
 mod ipc;
