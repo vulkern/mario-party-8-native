@@ -130,7 +130,7 @@ impl<'a> Palette<'a> {
     fn decode(self, index: usize) -> [u8; 4] {
         let packed = [self.bytes[2 * index], self.bytes[2 * index + 1]];
         match self.format {
-            PaletteFormat::Ia8 => [packed[1], packed[1], packed[1], packed[0]],
+            PaletteFormat::Ia8 => intensity_alpha(packed[1], packed[0]),
             PaletteFormat::Rgb565 => rgb565(u16::from_be_bytes(packed)),
             PaletteFormat::Rgb5A3 => rgb5a3(u16::from_be_bytes(packed)),
         }
@@ -141,6 +141,8 @@ impl<'a> Palette<'a> {
 enum TextureFormat<'a> {
     I4,
     I8,
+    Ia4,
+    Ia8,
     Rgb565,
     Rgb5A3,
     Rgba8,
@@ -158,6 +160,8 @@ impl<'a> TextureFormat<'a> {
         match format {
             0 => Ok(Self::I4),
             1 => Ok(Self::I8),
+            2 => Ok(Self::Ia4),
+            3 => Ok(Self::Ia8),
             4 => Ok(Self::Rgb565),
             5 => Ok(Self::Rgb5A3),
             6 => Ok(Self::Rgba8),
@@ -172,8 +176,8 @@ impl<'a> TextureFormat<'a> {
     fn tile_layout(self) -> (usize, usize, usize) {
         match self {
             Self::I4 | Self::Ci4(_) | Self::Cmpr => (3, 3, 32),
-            Self::I8 | Self::Ci8(_) => (3, 2, 32),
-            Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
+            Self::I8 | Self::Ia4 | Self::Ci8(_) => (3, 2, 32),
+            Self::Ia8 | Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
             Self::Rgba8 => (2, 2, 64),
         }
     }
@@ -182,6 +186,14 @@ impl<'a> TextureFormat<'a> {
         match self {
             Self::I4 => [nibble_index(tile, index) * 17; 4],
             Self::I8 => [tile[index]; 4],
+            Self::Ia4 => {
+                let packed = tile[index];
+                intensity_alpha((packed & 15) * 17, (packed >> 4) * 17)
+            }
+            Self::Ia8 => {
+                let start = 2 * index;
+                intensity_alpha(tile[start + 1], tile[start])
+            }
             Self::Rgb565 | Self::Rgb5A3 => {
                 let word = u16::from_be_bytes([tile[2 * index], tile[2 * index + 1]]);
                 if matches!(self, Self::Rgb565) {
@@ -200,6 +212,10 @@ impl<'a> TextureFormat<'a> {
             Self::Cmpr => decode_cmpr(tile, index),
         }
     }
+}
+
+fn intensity_alpha(intensity: u8, alpha: u8) -> [u8; 4] {
+    [intensity, intensity, intensity, alpha]
 }
 
 fn nibble_index(tile: &[u8], index: usize) -> u8 {
@@ -817,6 +833,60 @@ mod tests {
         let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
         assert_eq!(texture.sample_nearest(128, 0), [206, 41, 74, 255]);
         assert_eq!(texture.sample_nearest(4 << 7, 0), [170, 51, 204, 182]);
+    }
+
+    #[test]
+    fn samples_ia4_with_separate_alpha_nibble_and_eight_pixel_tiles() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 128).unwrap();
+        bytes.fill(0x3b); // Padding is deliberately distinct from the edge texels.
+        for (offset, packed) in [(0, 0xc2), (7, 0xd1), (32, 0x49), (64, 0x1e), (96, 0xac)] {
+            bytes[offset] = packed;
+        }
+        let mut bp = [0; 256];
+        bp[0x88] = (2 << 20) | (4 << 10) | 8; // 9×5 pixels in four 8×4 tiles.
+        bp[0x94] = ADDRESS >> 5;
+        let nearest = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(nearest.sample(0, 0), [34, 34, 34, 204]);
+        assert_eq!(nearest.sample(7 << 7, 0), [17, 17, 17, 221]);
+        assert_eq!(nearest.sample(8 << 7, 0), [153, 153, 153, 68]);
+        assert_eq!(nearest.sample(i32::MIN, i32::MAX), [238, 238, 238, 17]);
+        assert_eq!(nearest.sample(i32::MAX, i32::MAX), [204, 204, 204, 170]);
+
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        let linear = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(linear.sample(8 << 7, 64), [85, 85, 85, 144]);
+        assert_eq!(linear.sample(i32::MAX, i32::MAX), [204, 204, 204, 170]);
+    }
+
+    #[test]
+    fn samples_big_endian_ia8_with_separate_alpha_byte_and_four_pixel_tiles() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 128).unwrap();
+        bytes.fill(0x3b);
+        for (offset, packed) in [
+            (0, [201, 37]),
+            (6, [240, 5]),
+            (32, [17, 201]),
+            (64, [112, 52]),
+            (96, [152, 7]),
+        ] {
+            bytes[offset..offset + 2].copy_from_slice(&packed);
+        }
+        let mut bp = [0; 256];
+        bp[0x88] = (3 << 20) | (4 << 10) | 4; // 5×5 pixels in four 4×4 tiles.
+        bp[0x94] = ADDRESS >> 5;
+        let nearest = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(nearest.sample(0, 0), [37, 37, 37, 201]);
+        assert_eq!(nearest.sample(3 << 7, 0), [5, 5, 5, 240]);
+        assert_eq!(nearest.sample(4 << 7, 0), [201, 201, 201, 17]);
+        assert_eq!(nearest.sample(i32::MIN, i32::MAX), [52, 52, 52, 112]);
+        assert_eq!(nearest.sample(i32::MAX, i32::MAX), [7, 7, 7, 152]);
+
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        let linear = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(linear.sample(4 << 7, 64), [103, 103, 103, 128]);
+        assert_eq!(linear.sample(i32::MAX, i32::MAX), [7, 7, 7, 152]);
     }
 
     #[test]
