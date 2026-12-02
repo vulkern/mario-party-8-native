@@ -53,13 +53,12 @@ impl Timing {
     }
 
     fn interrupt_position(self, value: u32) -> Option<u64> {
-        if value & INTERRUPT_ENABLE == 0 {
-            return None;
-        }
-        let line = (value >> 16) & 0x3ff;
-        let horizontal = value & 0x3ff;
-        let half_line = line.saturating_sub(1) * 2 + u32::from(horizontal > self.half_line_width);
-        Some(u64::from(half_line % self.frame_half_lines))
+        // VI compares the programmed 11-bit VCT to the one-based beam
+        // position. Off-screen values never alias back into the frame.
+        let line = ((value >> 16) & 0x7ff).checked_sub(1)?;
+        let horizontal = value & 0x7ff;
+        let half_line = line * 2 + u32::from(horizontal > self.half_line_width);
+        (half_line < self.frame_half_lines).then_some(u64::from(half_line))
     }
 }
 
@@ -71,8 +70,28 @@ impl Beam {
         }
     }
 
-    /// Bit 0 marks a retrace; bits 1–4 mark display interrupts 0–3.
+    /// Bit 0 marks a retrace; bits 1–4 mark enabled display interrupts 0–3.
     pub fn advance(&mut self, timing: Timing, now: u64, interrupts: [u32; 4]) -> u32 {
+        self.advance_comparators(
+            timing,
+            now,
+            interrupts.map(|word| {
+                if word & INTERRUPT_ENABLE != 0 {
+                    word
+                } else {
+                    0
+                }
+            }),
+        )
+    }
+
+    /// Bit 0 marks a retrace; bits 1–4 mark all comparator matches, even masked ones.
+    pub(crate) fn advance_comparators(
+        &mut self,
+        timing: Timing,
+        now: u64,
+        interrupts: [u32; 4],
+    ) -> u32 {
         if self.origin == 0 || now < self.origin {
             self.origin = now;
         }
@@ -107,6 +126,7 @@ impl Beam {
         let targets = [0, u64::from(timing.odd_half_lines)].into_iter().chain(
             interrupts
                 .into_iter()
+                .filter(|value| value & INTERRUPT_ENABLE != 0)
                 .filter_map(|value| timing.interrupt_position(value)),
         );
         let distance = targets

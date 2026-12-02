@@ -116,7 +116,7 @@ impl VideoInterface {
 
     fn project(&self, now: u64, mut interrupts: [u32; 4]) -> (Beam, [u32; 4]) {
         let mut beam = self.beam;
-        let events = beam.advance(self.timing, now.max(1), interrupts);
+        let events = beam.advance_comparators(self.timing, now.max(1), interrupts);
         for (index, register) in interrupts.iter_mut().enumerate() {
             if events & (2 << index) != 0 {
                 *register |= FLAG;
@@ -316,6 +316,32 @@ mod tests {
     }
 
     #[test]
+    fn masked_comparator_latches_its_flag_without_asserting_the_irq_line() {
+        let start = 10_000_000;
+        let mut video = VideoInterface::default();
+        set_pal_timing(&mut video, start);
+        assert!(video.write(0x30, 4, 0x0001_01b1, start));
+        let due = start + 1_944;
+        assert_eq!(video.read(0x30, 4, due - 1), Some(0x0001_01b1));
+        assert!(!video.interrupt_pending(due));
+        assert_eq!(video.read(0x30, 4, due), Some(0x8001_01b1));
+        assert_eq!(video.interrupt_words()[0], 0x0001_01b1);
+
+        // Writes commit the latch, even when the target is another register.
+        assert!(video.write(0x48, 2, 0x2828, due + 1));
+        assert_eq!(video.interrupt_words()[0], 0x8001_01b1);
+        assert!(!video.interrupt_pending(due + 1));
+
+        // A guest read-modify-write can enable or acknowledge the latched hit.
+        assert!(video.write(0x30, 2, 0x9001, due + 2));
+        assert!(video.interrupt_pending(due + 2));
+        assert!(video.write(0x30, 2, 0x1001, due + 3));
+        assert!(!video.interrupt_pending(due + 3));
+        assert_eq!(video.read(0x30, 4, due + 3), Some(0x1001_01b1));
+        assert!(video.interrupt_pending(due + 2 * 1_215_000));
+    }
+
+    #[test]
     fn matches_original_projection_across_timing_changes_rewrites_and_sparse_polls() {
         let mut video = VideoInterface::default();
         let mut tick = 10;
@@ -325,8 +351,8 @@ mod tests {
             tick += (sequence >> 40) % 5_000;
             if step % 17 == 0 {
                 let register = 0x30 + 4 * ((sequence >> 32) as u32 & 3);
-                let line = (sequence >> 24) as u32 & 0x3ff;
-                let horizontal = sequence as u32 & 0x3ff;
+                let line = (sequence >> 24) as u32 & 0x7ff;
+                let horizontal = sequence as u32 & 0x7ff;
                 let enable = if sequence >> 63 == 0 { ENABLE } else { 0 };
                 assert!(video.write(register, 4, enable | (line << 16) | horizontal, tick));
             }

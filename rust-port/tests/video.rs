@@ -36,6 +36,27 @@ fn advances_retraces_and_only_enabled_interrupts() {
 }
 
 #[test]
+fn ignores_zero_and_out_of_frame_compare_lines_without_wrapping() {
+    let timing = pal_timing();
+    let mut beam = Beam::default();
+    let registers = [
+        0x1000_0001, // VCT 0 is never reached by the one-based beam.
+        0x1272_0001, // VCT 626 is one line beyond PAL's total.
+        0x1401_0001, // VCT 1025 must not alias to line 1.
+        0x1271_01b1, // Last valid PAL half-line (VCT 625, HCT 433).
+    ];
+    assert_eq!(beam.advance(timing, START, registers), 1);
+    assert_eq!(
+        beam.next_due(timing, START, registers),
+        START + PAL_FIELD + 1
+    );
+    let last = START + 1_249 * 1_944;
+    assert_eq!(beam.advance(timing, last - 1, registers), 1);
+    assert_eq!(beam.advance(timing, last, registers), 0b1_0000);
+    assert_eq!(beam.advance(timing, START + 2 * PAL_FIELD, registers), 1);
+}
+
+#[test]
 fn catches_up_after_a_pause_without_repeating_events() {
     let timing = pal_timing();
     let mut beam = Beam::default();
