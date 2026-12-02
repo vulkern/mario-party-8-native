@@ -14,6 +14,10 @@ Play in the library starts the game directly. If a build is needed, the library
 shows setup progress and launches the game when setup succeeds. The library
 currently supports Mario Party 8.
 
+Use **Appearance** at the bottom of the sidebar to choose System, Light, or
+Dark. Both windows read this preference on startup. System follows the Windows
+theme while the launcher is open.
+
 The launcher extracts the original wordmark from the local PAL Rev 1 disc
 banner after setup and caches it under `build/launcher-art`. The package contains
 the extractor code and executable. Each player supplies their own disc image.

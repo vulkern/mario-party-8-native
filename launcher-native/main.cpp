@@ -61,6 +61,76 @@ struct Child {
     ~Child() { if (process) CloseHandle(process); }
 };
 
+enum class Appearance { System, Light, Dark };
+constexpr std::array appearanceKeys{"system", "light", "dark"};
+constexpr std::array appearanceLabels{"System", "Light", "Dark"};
+
+Appearance readAppearance(const fs::path& root) {
+    std::ifstream input(root / "launcher-appearance");
+    std::string stored;
+    input >> stored;
+    const auto found = std::find(appearanceKeys.begin(), appearanceKeys.end(), stored);
+    return found == appearanceKeys.end() ? Appearance::System :
+        static_cast<Appearance>(found - appearanceKeys.begin());
+}
+
+bool darkAppearance(Appearance appearance) {
+    return appearance == Appearance::Dark ||
+        (appearance == Appearance::System && SDL_GetSystemTheme() != SDL_SYSTEM_THEME_LIGHT);
+}
+
+bool storeAppearance(const fs::path& root, Appearance appearance) {
+    const auto target = root / "launcher-appearance";
+    const auto temp = root / (L"launcher-appearance-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    std::ofstream out(temp);
+    out << appearanceKeys[static_cast<std::size_t>(appearance)] << '\n';
+    out.close();
+    if (out && MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    std::error_code error;
+    fs::remove(temp, error);
+    return false;
+}
+
+void applyAppearance(bool dark, float scale, HWND owner) {
+    ui::color::SetDark(dark);
+    ui::ApplyTheme(scale);
+    auto& style = ImGui::GetStyle();
+    style.TabBarBorderSize = 0.0f;
+    style.Colors[ImGuiCol_Tab] = style.Colors[ImGuiCol_TabDimmed] = ui::color::card;
+    style.Colors[ImGuiCol_TabHovered] = ui::color::card_hover;
+    style.Colors[ImGuiCol_TabSelected] = style.Colors[ImGuiCol_TabDimmedSelected] = ui::color::field;
+    style.Colors[ImGuiCol_TabSelectedOverline] = style.Colors[ImGuiCol_TabDimmedSelectedOverline] = ui::color::border;
+    style.Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
+    if (const auto dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        using SetAttribute = HRESULT (WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        const auto set = reinterpret_cast<SetAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+        const BOOL enabled = dark;
+        constexpr DWORD immersiveDarkMode = 20;
+        if (set && owner) set(owner, immersiveDarkMode, &enabled, sizeof(enabled));
+        FreeLibrary(dwm);
+    }
+}
+
+bool chooseAppearance(Appearance& appearance) {
+    const auto width = ImGui::GetContentRegionAvail().x;
+    if (ui::SecondaryButton("appearance", "Appearance", {width, Dp(34)}, true, Icon::Sliders)) {
+        ImGui::OpenPopup("appearance-menu");
+    }
+    ImGui::SetNextWindowPos(ImGui::GetItemRectMin(), ImGuiCond_Appearing, {0.0f, 1.0f});
+    ImGui::SetNextWindowSize({width, 0}, ImGuiCond_Appearing);
+    if (!ImGui::BeginPopup("appearance-menu")) return false;
+    bool changed = false;
+    for (std::size_t index = 0; index < appearanceLabels.size(); ++index) {
+        const auto option = static_cast<Appearance>(index);
+        if (ImGui::MenuItem(appearanceLabels[index], nullptr, appearance == option) && appearance != option) {
+            appearance = option;
+            changed = true;
+        }
+    }
+    ImGui::EndPopup();
+    return changed;
+}
+
 std::wstring quoted(const fs::path& path) { return L"\"" + path.native() + L"\""; }
 
 std::string utf8(const fs::path& path) {
@@ -255,18 +325,25 @@ void checklist(const char* id, const std::array<const char*, N>& labels, int cur
     ImGui::EndTable();
 }
 
-bool shortcut(const char* id, Icon icon, const char* title, const char* detail, float width) {
+bool settingLink(const char* id, Icon icon, const char* title, const char* detail) {
     const ImVec2 start = ImGui::GetCursorScreenPos();
-    const float height = Dp(102);
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = Dp(43);
     const bool pressed = ImGui::InvisibleButton(id, {width, height});
     auto* draw = ImGui::GetWindowDrawList();
     const ImVec2 end{start.x + width, start.y + height};
-    draw->AddRectFilled(start, end, ui::Col(ImGui::IsItemHovered() ? ui::color::card_hover : ui::color::card), Dp(14));
-    draw->AddRect(start, end, ui::Col(ui::color::border), Dp(14));
-    ui::DrawIcon(draw, icon, {start.x + Dp(24), start.y + Dp(27)}, Dp(17), ui::Col(ui::color::accent));
-    ui::DrawLabel(draw, ui::CurrentFonts().caption, {start.x + Dp(45), start.y + Dp(20)}, ui::Col(ui::color::muted), title);
-    ui::DrawLabel(draw, ui::CurrentFonts().label, {start.x + Dp(16), start.y + Dp(54)}, ui::Col(ui::color::text), detail);
-    ui::DrawChevron(draw, {end.x - Dp(19), start.y + Dp(27)}, Dp(9), ui::Col(ui::color::muted));
+    if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
+        draw->AddRectFilled(start, end, ui::Col(ui::color::card_hover), Dp(7));
+    }
+    const auto centerY = start.y + height * 0.5f;
+    const auto& fonts = ui::CurrentFonts();
+    const auto labelSize = ui::TextSize(fonts.body, title);
+    const auto valueSize = ui::TextSize(fonts.caption, detail);
+    ui::DrawIcon(draw, icon, {start.x + Dp(16), centerY}, Dp(16), ui::Col(ui::color::muted));
+    ui::DrawLabel(draw, fonts.body, {start.x + Dp(35), centerY - labelSize.y * 0.5f}, ui::Col(ui::color::text), title);
+    ui::DrawLabel(draw, fonts.caption, {end.x - Dp(29) - valueSize.x, centerY - valueSize.y * 0.5f},
+                  ui::Col(ui::color::muted), detail);
+    ui::DrawChevron(draw, {end.x - Dp(12), centerY}, Dp(8), ui::Col(ui::color::muted));
     return pressed;
 }
 
@@ -282,11 +359,12 @@ void artwork(ImDrawList* draw, SDL_Texture* texture, ImVec2 start, ImVec2 end) {
 
 void hero(SDL_Texture* banner, ImFont* headline, bool compact) {
     const float width = ImGui::GetContentRegionAvail().x;
-    const float height = Dp(compact ? 206 : 278);
+    const float height = Dp(compact ? 166 : 184);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     auto* draw = ImGui::GetWindowDrawList();
     const ImVec2 end{p.x + width, p.y + height};
-    ui::FillGradient(draw, p, end, IM_COL32(53, 51, 96, 255), IM_COL32(20, 24, 49, 255), Dp(16), false);
+    draw->AddRectFilled(p, end, ui::Col(ui::color::card), Dp(10));
+    draw->AddRect(p, end, ui::Col(ui::color::border), Dp(10));
     if (banner) {
         artwork(draw, banner, {p.x + Dp(34), p.y + Dp(26)}, {end.x - Dp(34), end.y - Dp(26)});
     } else {
@@ -579,23 +657,25 @@ struct Launcher {
     }
 
     void libraryContent(SDL_Texture* banner, HWND owner, bool idle) {
-        ui::PageHeader("Library", "1 supported game");
-        const auto origin = ImGui::GetCursorScreenPos();
-        const auto size = Dp(190, 218);
-        ImGui::Dummy(size);
-        auto* draw = ImGui::GetWindowDrawList();
-        const ImVec2 end{origin.x + size.x, origin.y + size.y};
-        ui::FillGradient(draw, origin, end, IM_COL32(66, 54, 108, 255), IM_COL32(26, 31, 59, 255), Dp(13), false);
-        draw->AddRect(origin, end, ui::Col(ui::color::accent), Dp(13), 0, Dp(1.5f));
-        artwork(draw, banner, {origin.x + Dp(12), origin.y + Dp(12)}, {end.x - Dp(12), end.y - Dp(66)});
-        ui::DrawLabel(draw, ui::CurrentFonts().label, {origin.x + Dp(13), end.y - Dp(58)},
-                      ui::Col(ui::color::text), "Mario Party 8");
-        ui::DrawLabel(draw, ui::CurrentFonts().caption, {origin.x + Dp(13), end.y - Dp(31)},
-                      ui::Col(ui::color::muted), ready() ? "Ready to play" : "Disc setup");
-        if (ui::PrimaryButton("library-play", ready() ? "Play" : "Set up and play", Dp(190, 48), idle, Icon::Play)) {
+        ui::PageHeader("Library", nullptr);
+        if (!ImGui::BeginTable("library-layout", 2, ImGuiTableFlags_SizingStretchProp)) return;
+        ImGui::TableSetupColumn("games", ImGuiTableColumnFlags_WidthStretch, 0.76f);
+        ImGui::TableSetupColumn("selected-game", ImGuiTableColumnFlags_WidthStretch, 1.24f);
+        ImGui::TableNextColumn();
+        const bool installed = ready();
+        ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, "Games");
+        ui::NavItem("Mario Party 8", Icon::Gamepad, true, ImGui::GetContentRegionAvail().x);
+        ImGui::TableNextColumn();
+        hero(banner, ui::CurrentFonts().title, false);
+        ui::TextColored(ui::CurrentFonts().heading, ui::color::text, "Mario Party 8");
+        ui::TextColored(ui::CurrentFonts().caption, ui::color::muted,
+                        installed ? "Wii · PAL Rev 1 · Installed" : "Wii · PAL Rev 1 · Setup required");
+        if (ui::PrimaryButton("library-play", installed ? "Play" : "Set up and play", Dp(154, 40), idle, Icon::Play)) {
             requestPlay(owner);
         }
-        if (ui::GhostButton("library-options", "Game settings", Dp(190, 40), true, Icon::Gear)) page = 2;
+        ImGui::SameLine();
+        if (ui::GhostButton("library-options", "Settings", Dp(115, 40), true, Icon::Gear)) page = 2;
+        ImGui::EndTable();
     }
 
     void pageContent(SDL_Texture* banner, ImFont* headline, HWND owner) {
@@ -628,20 +708,13 @@ struct Launcher {
                 if (pal60Ready() && ImGui::MenuItem("Play Rust hybrid PAL60 (experimental)", nullptr, false, idle && installed)) play(Runtime::Pal60);
                 ImGui::EndPopup();
             }
-            if (ui::SecondaryButton("setup", installed ? "Game files" : "Set up game", Dp(150, 52), true, Icon::Disc)) page = 1;
-            ImGui::SameLine();
-            ui::Chip(installed ? "Ready to play" : "Disc required", installed ? ui::color::success : ui::color::warning,
-                     installed ? Icon::Check : Icon::Disc);
-            ImGui::Dummy(Dp(0, 9));
-            ImGui::Spacing();
-            const float width = (ImGui::GetContentRegionAvail().x - Dp(24)) / 3;
+            if (settingLink("setup", Icon::Disc, "Game files", installed ? "Installed" : "Disc required")) page = 1;
+            ImGui::Separator();
             const auto mode = settings.value("displayMode", "windowed") == "fullscreen" ? "Fullscreen" : "Windowed";
-            if (shortcut("display", Icon::Display, "Display", mode, width)) page = 2;
-            ImGui::SameLine();
+            if (settingLink("display", Icon::Display, "Graphics", mode)) page = 2;
             const auto volume = settings.value("muteAudio", false) ? "Muted" : std::to_string(settings.value("audioVolume", 100)) + '%';
-            if (shortcut("audio", Icon::Audio, "Audio", volume.c_str(), width)) page = 3;
-            ImGui::SameLine();
-            if (shortcut("controls", Icon::Gamepad, "Controls", "Player 1 settings", width)) page = 4;
+            if (settingLink("audio", Icon::Audio, "Audio", volume.c_str())) page = 3;
+            if (settingLink("controls", Icon::Gamepad, "Controller", "Player 1")) page = 4;
             return;
         }
         if (page == 1) {
@@ -896,7 +969,12 @@ int main(int argc, char** argv) {
 
     const auto project = utf8Path(SDL_GetBasePath());
     Launcher app(project, library);
-    if (smoke && argc == 4 && !library) app.page = std::clamp(SDL_atoi(argv[3]), 0, 6);
+    if (smoke && argc >= 4 && !library) app.page = std::clamp(SDL_atoi(argv[3]), 0, 6);
+    auto appearance = readAppearance(project);
+    if (smoke && argc >= 5) {
+        if (std::string_view(argv[4]) == "light") appearance = Appearance::Light;
+        if (std::string_view(argv[4]) == "dark") appearance = Appearance::Dark;
+    }
     SDL_Texture* texture = loadBanner(renderer, project);
     auto owner = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
 
@@ -910,7 +988,8 @@ int main(int argc, char** argv) {
         {SDL_GetWindowDisplayScale(window), SDL_GetWindowPixelDensity(window)}, 0.0f,
         static_cast<float>(available.w), static_cast<float>(available.h));
     ui::SetUiScale(metrics.ui);
-    ui::ApplyTheme(metrics.ui);
+    bool dark = darkAppearance(appearance);
+    applyAppearance(dark, metrics.ui, owner);
     const auto extent = ui::FitWindow(windowWidth, windowHeight, metrics.ui,
                                       static_cast<float>(available.w), static_cast<float>(available.h));
     SDL_SetWindowSize(window, extent.width, extent.height);
@@ -926,13 +1005,6 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
-    auto& style = ImGui::GetStyle();
-    style.TabBarBorderSize = 0.0f;
-    style.Colors[ImGuiCol_Tab] = style.Colors[ImGuiCol_TabDimmed] = ui::color::card;
-    style.Colors[ImGuiCol_TabHovered] = ui::color::card_hover;
-    style.Colors[ImGuiCol_TabSelected] = style.Colors[ImGuiCol_TabDimmedSelected] = ui::color::accent_dark;
-    style.Colors[ImGuiCol_TabSelectedOverline] = style.Colors[ImGuiCol_TabDimmedSelectedOverline] = ui::color::accent;
-    style.Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
     const std::array pages{"Start", "Build", "Graphics", "Audio", "Controller", "Save data", "Advanced"};
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;
@@ -960,6 +1032,10 @@ int main(int argc, char** argv) {
             SDL_Delay(100);
             continue;
         }
+        if (const bool requested = darkAppearance(appearance); requested != dark) {
+            dark = requested;
+            applyAppearance(dark, metrics.ui, owner);
+        }
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
@@ -968,9 +1044,6 @@ int main(int argc, char** argv) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::Begin("##root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImGui::PopStyleVar();
-        ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
-            {0, 0}, ImGui::GetIO().DisplaySize, IM_COL32(42, 42, 72, 255), IM_COL32(27, 35, 66, 255),
-            IM_COL32(23, 26, 47, 255), IM_COL32(32, 30, 55, 255));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::color::sidebar);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Dp(12, 17));
         const auto sidebarWidth = library ? 194.0f : 159.0f;
@@ -978,7 +1051,7 @@ int main(int argc, char** argv) {
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
         ui::TextColored(ui::CurrentFonts().heading, ui::color::text, library ? "Wii Recomp" : "Mario Party 8");
-        ImGui::Dummy(Dp(0, 24));
+        ImGui::Dummy(Dp(0, 15));
         if (library && ui::NavItem("Library", Icon::Layers, app.page == 7, ImGui::GetContentRegionAvail().x)) {
             app.page = 7;
         }
@@ -986,7 +1059,13 @@ int main(int argc, char** argv) {
             if (library && i == 0) continue;
             if (ui::NavItem(pages[i], icons[i], app.page == i, ImGui::GetContentRegionAvail().x)) app.page = static_cast<int>(i);
         }
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - Dp(50)));
+        if (chooseAppearance(appearance) && !storeAppearance(project, appearance)) {
+            app.status = "Appearance could not be saved.";
+        }
         ImGui::EndChild();
+        const auto railEnd = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddLine({railEnd.x, 0}, railEnd, ui::Col(ui::color::border));
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Dp(22, 20));
         ImGui::BeginChild("content", Dp(0, -61), ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -999,7 +1078,8 @@ int main(int argc, char** argv) {
         if (ui::SecondaryButton("save", "Save settings", Dp(128, 37), app.settings != app.stored, Icon::Check)) app.save();
         ImGui::End();
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 10, 14, 23, 255);
+        const auto color = ui::color::window;
+        SDL_SetRenderDrawColorFloat(renderer, color.x, color.y, color.z, 1.0f);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         if (smoke && ++smokeFrames >= 4) {

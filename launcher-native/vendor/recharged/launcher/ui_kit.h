@@ -10,27 +10,28 @@
 // widgets. All sizes are design units (dp) converted with Dp().
 namespace mscharged::launcher
 {
-// Windows launcher palette. The Recharged drawing primitives use these colors.
+// Launcher palette. ApplyTheme refreshes the ImGui style after an appearance change.
 namespace color
 {
-inline constexpr ImVec4 window{0.074f, 0.092f, 0.174f, 1.0f};
-inline constexpr ImVec4 sidebar{0.102f, 0.111f, 0.203f, 1.0f};
-inline constexpr ImVec4 card{0.110f, 0.122f, 0.216f, 1.0f};
-inline constexpr ImVec4 card_hover{0.151f, 0.158f, 0.267f, 1.0f};
-inline constexpr ImVec4 field{0.150f, 0.153f, 0.257f, 1.0f};
-inline constexpr ImVec4 border{0.216f, 0.215f, 0.336f, 1.0f};
-inline constexpr ImVec4 text{0.918f, 0.941f, 0.980f, 1.0f};        // #EAF0FA
-inline constexpr ImVec4 muted{0.545f, 0.592f, 0.690f, 1.0f};       // #8B97B0
-inline constexpr ImVec4 dim{0.369f, 0.416f, 0.514f, 1.0f};         // #5E6A83
-inline constexpr ImVec4 accent{0.698f, 0.659f, 1.000f, 1.0f};      // #B2A8FF
-inline constexpr ImVec4 accent_hi{0.902f, 0.863f, 1.000f, 1.0f};   // #E6DCFF
-inline constexpr ImVec4 accent_dark{0.161f, 0.125f, 0.306f, 1.0f}; // #29204E
-inline constexpr ImVec4 accent_ink{0.075f, 0.055f, 0.161f, 1.0f};  // #130E29
-inline constexpr ImVec4 success{0.298f, 0.941f, 0.478f, 1.0f};     // #4CF07A
-inline constexpr ImVec4 info{0.227f, 0.690f, 1.000f, 1.0f};        // #3AB0FF
-inline constexpr ImVec4 logo{0.302f, 0.741f, 1.000f, 1.0f};        // #4DBDFF
-inline constexpr ImVec4 warning{1.000f, 0.706f, 0.263f, 1.0f};     // #FFB443
-inline constexpr ImVec4 danger{1.000f, 0.353f, 0.416f, 1.0f};      // #FF5A6A
+void SetDark(bool dark);
+extern const ImVec4& window;
+extern const ImVec4& sidebar;
+extern const ImVec4& card;
+extern const ImVec4& card_hover;
+extern const ImVec4& field;
+extern const ImVec4& border;
+extern const ImVec4& text;
+extern const ImVec4& muted;
+extern const ImVec4& dim;
+extern const ImVec4& accent;
+extern const ImVec4& accent_hi;
+extern const ImVec4& accent_dark;
+extern const ImVec4& accent_ink;
+extern const ImVec4& success;
+extern const ImVec4& info;
+extern const ImVec4& logo;
+extern const ImVec4& warning;
+extern const ImVec4& danger;
 inline constexpr ImVec4 discord{0.345f, 0.396f, 0.949f, 1.0f};     // #5865F2, Discord's blurple
 } // namespace color
 

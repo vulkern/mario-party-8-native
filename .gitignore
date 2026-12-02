@@ -19,3 +19,5 @@ dist/
 /assets/pacific-pier.bmp
 /save-backups/
 /settings.json.tmp
+/launcher-appearance
+/launcher-appearance-*.tmp

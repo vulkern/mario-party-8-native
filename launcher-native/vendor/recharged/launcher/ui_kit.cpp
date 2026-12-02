@@ -9,6 +9,72 @@
 
 namespace mscharged::launcher
 {
+namespace color
+{
+namespace
+{
+constexpr ImVec4 Rgb(unsigned hex)
+{
+    return {float((hex >> 16) & 0xff) / 255.0f, float((hex >> 8) & 0xff) / 255.0f,
+            float(hex & 0xff) / 255.0f, 1.0f};
+}
+
+struct Palette
+{
+    ImVec4 window, sidebar, card, card_hover, field, border;
+    ImVec4 text, muted, dim, accent, accent_hi, accent_dark, accent_ink;
+    ImVec4 success, info, logo, warning, danger;
+};
+
+constexpr Palette dark_palette{
+    .window = Rgb(0x121212), .sidebar = Rgb(0x171717), .card = Rgb(0x1d1d1d),
+    .card_hover = Rgb(0x262626), .field = Rgb(0x292929), .border = Rgb(0x393939),
+    .text = Rgb(0xf4f4f4), .muted = Rgb(0xb3b3b3), .dim = Rgb(0x929292),
+    .accent = Rgb(0xe7e7e7), .accent_hi = Rgb(0xffffff), .accent_dark = Rgb(0x414141),
+    .accent_ink = Rgb(0x111111), .success = Rgb(0x73d99b), .info = Rgb(0x8abfff),
+    .logo = Rgb(0xe7e7e7), .warning = Rgb(0xf2c273), .danger = Rgb(0xff8891),
+};
+constexpr Palette light_palette{
+    .window = Rgb(0xf4f4f4), .sidebar = Rgb(0xededed), .card = Rgb(0xffffff),
+    .card_hover = Rgb(0xf5f5f5), .field = Rgb(0xeeeeee), .border = Rgb(0xcccccc),
+    .text = Rgb(0x171717), .muted = Rgb(0x525252), .dim = Rgb(0x646464),
+    .accent = Rgb(0x242424), .accent_hi = Rgb(0x000000), .accent_dark = Rgb(0xbebebe),
+    .accent_ink = Rgb(0xffffff), .success = Rgb(0x207345), .info = Rgb(0x245a9d),
+    .logo = Rgb(0x242424), .warning = Rgb(0x885000), .danger = Rgb(0xa83242),
+};
+
+Palette palette = dark_palette;
+bool dark_mode = true;
+} // namespace
+
+void SetDark(bool dark)
+{
+    dark_mode = dark;
+    palette = dark ? dark_palette : light_palette;
+}
+
+bool IsDark() { return dark_mode; }
+
+const ImVec4& window = palette.window;
+const ImVec4& sidebar = palette.sidebar;
+const ImVec4& card = palette.card;
+const ImVec4& card_hover = palette.card_hover;
+const ImVec4& field = palette.field;
+const ImVec4& border = palette.border;
+const ImVec4& text = palette.text;
+const ImVec4& muted = palette.muted;
+const ImVec4& dim = palette.dim;
+const ImVec4& accent = palette.accent;
+const ImVec4& accent_hi = palette.accent_hi;
+const ImVec4& accent_dark = palette.accent_dark;
+const ImVec4& accent_ink = palette.accent_ink;
+const ImVec4& success = palette.success;
+const ImVec4& info = palette.info;
+const ImVec4& logo = palette.logo;
+const ImVec4& warning = palette.warning;
+const ImVec4& danger = palette.danger;
+} // namespace color
+
 namespace
 {
 float g_ui = 1.0f;
@@ -16,6 +82,8 @@ Fonts g_fonts;
 
 ImVec2 Add(ImVec2 a, ImVec2 b) { return {a.x + b.x, a.y + b.y}; }
 ImVec2 Sub(ImVec2 a, ImVec2 b) { return {a.x - b.x, a.y - b.y}; }
+
+float PrimaryShade(bool held, float hover) { return held ? 0.19f : 0.08f * hover; }
 } // namespace
 
 ImU32 Col(const ImVec4& color, float alpha)
@@ -79,7 +147,13 @@ float FontSize(ImFont* font)
 void ApplyTheme(float ui)
 {
     ImGuiStyle style;
-    ImGui::StyleColorsDark(&style);
+    if (color::IsDark()) ImGui::StyleColorsDark(&style);
+    else ImGui::StyleColorsLight(&style);
+    for (auto& fallback : style.Colors)
+    {
+        const float gray = 0.2126f * fallback.x + 0.7152f * fallback.y + 0.0722f * fallback.z;
+        fallback.x = fallback.y = fallback.z = gray;
+    }
     style.WindowPadding = {20, 20};
     style.FramePadding = {12, 8};
     style.ItemSpacing = {10, 10};
@@ -749,7 +823,7 @@ int NavGroup(const char* label, Icon icon, bool open, std::initializer_list<NavP
                         Dp(8));
     DrawIcon(draw, icon, badge, Dp(17), Col(Mix(Mix(color::muted, color::text, hover), color::accent, shown)));
     DrawLabel(draw, fonts.label, {pos.x + Dp(54), pos.y + (row - FontSize(fonts.label)) * 0.5f},
-              Col(Mix(Mix(color::muted, color::text, hover), ImVec4{1, 1, 1, 1}, shown)), label);
+              Col(Mix(color::muted, color::text, std::max(hover, shown))), label);
     {
         const float turn = 3.14159265f * shown, c = std::cos(turn), s = std::sin(turn), size = Dp(12);
         const ImVec2 at{max.x - Dp(20), pos.y + row * 0.5f};
@@ -788,7 +862,7 @@ int NavGroup(const char* label, Icon icon, bool open, std::initializer_list<NavP
             DrawIcon(draw, page.icon, {pos.x + Dp(62), middle}, Dp(15),
                      Col(Mix(Mix(color::dim, color::muted, over), color::accent, active), shown));
             DrawLabel(draw, fonts.body, {pos.x + Dp(80), middle - FontSize(fonts.body) * 0.5f},
-                      Col(Mix(Mix(color::muted, color::text, over), ImVec4{1, 1, 1, 1}, active), shown), page.label);
+                      Col(Mix(color::muted, color::text, std::max(over, active)), shown), page.label);
         }
         draw->PopClipRect();
     }
@@ -798,7 +872,7 @@ int NavGroup(const char* label, Icon icon, bool open, std::initializer_list<NavP
     return clicked;
 }
 
-bool PrimaryButton(const char* id, const char* label, ImVec2 size, bool enabled, Icon icon, bool glow)
+bool PrimaryButton(const char* id, const char* label, ImVec2 size, bool enabled, Icon icon, bool)
 {
     ImGui::PushID(id);
     const ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -811,24 +885,10 @@ bool PrimaryButton(const char* id, const char* label, ImVec2 size, bool enabled,
     auto* draw = ImGui::GetWindowDrawList();
     const float rounding = std::min(size.y * 0.5f, Dp(14));
     const ImVec2 max = Add(pos, size);
-    if (glow && enabled)
-    {
-        const float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 2.2f);
-        for (int i = 0; i < 6; ++i)
-        {
-            const float grow = Dp(2.0f + 2.6f * float(i));
-            const float alpha = (0.085f - 0.012f * float(i)) * (0.55f + 0.30f * pulse + 0.45f * hover);
-            draw->AddRectFilled(Sub(pos, {grow, grow}), Add(max, {grow, grow}), Col(color::accent, alpha),
-                                rounding + grow);
-        }
-    }
     if (enabled)
     {
-        const float light = held ? -0.10f : 0.12f * hover;
-        const ImVec4 a = Mix(color::accent_hi, ImVec4{1, 1, 1, 1}, std::max(0.0f, light));
-        const ImVec4 b = Mix(color::accent, light < 0 ? color::accent_dark : ImVec4{1, 1, 1, 1}, std::fabs(light));
-        FillGradient(draw, pos, max, Col(a), Col(b), rounding, true);
-        draw->AddRect(pos, max, IM_COL32(255, 255, 255, 46), rounding, 0, Dp(1));
+        const ImVec4 fill = Mix(color::accent_hi, color::accent_ink, PrimaryShade(held, hover));
+        draw->AddRectFilled(pos, max, Col(fill), rounding);
     }
     else
     {
@@ -850,7 +910,7 @@ bool PrimaryButton(const char* id, const char* label, ImVec2 size, bool enabled,
 }
 
 SplitPress SplitPrimaryButton(const char* id, const char* label, ImVec2 size, const SplitSegment& segment,
-                              bool enabled, Icon icon, bool glow)
+                              bool enabled, Icon icon, bool)
 {
     ImGui::PushID(id);
     SplitPress result;
@@ -871,32 +931,19 @@ SplitPress SplitPrimaryButton(const char* id, const char* label, ImVec2 size, co
     auto* draw = ImGui::GetWindowDrawList();
     const float rounding = std::min(size.y * 0.5f, Dp(14));
     const ImVec2 max{split + segment.width, pos.y + size.y};
-    if (glow && enabled)
-    {
-        const float pulse = 0.5f + 0.5f * std::sin(float(ImGui::GetTime()) * 2.2f);
-        for (int i = 0; i < 6; ++i)
-        {
-            const float grow = Dp(2.0f + 2.6f * float(i));
-            const float alpha = (0.085f - 0.012f * float(i)) * (0.55f + 0.30f * pulse + 0.45f * button_hover);
-            draw->AddRectFilled(Sub(pos, {grow, grow}), Add(max, {grow, grow}), Col(color::accent, alpha),
-                                rounding + grow);
-        }
-    }
-    // Hover lightens and a press darkens only the part under the pointer.
     auto shade = [&](ImVec2 a, ImVec2 b, bool held, float hover, ImDrawFlags corners) {
-        if (held) draw->AddRectFilled(a, b, Col(color::accent_dark, 0.22f), rounding, corners);
-        else if (hover > 0.0f) draw->AddRectFilled(a, b, Col(ImVec4{1, 1, 1, 1}, 0.14f * hover), rounding, corners);
+        const float alpha = PrimaryShade(held, hover);
+        if (alpha > 0.0f) draw->AddRectFilled(a, b, Col(color::accent_ink, alpha), rounding, corners);
     };
     const ImVec2 split_top{split, pos.y};
     const ImVec2 split_bottom{split, max.y};
     if (enabled)
     {
-        FillGradient(draw, pos, max, Col(color::accent_hi), Col(color::accent), rounding, true);
+        draw->AddRectFilled(pos, max, Col(color::accent_hi), rounding);
         shade(pos, split_bottom, button_held, button_hover, ImDrawFlags_RoundCornersLeft);
         shade(split_top, max, segment_held, segment_hover, ImDrawFlags_RoundCornersRight);
-        draw->AddRect(pos, max, IM_COL32(255, 255, 255, 46), rounding, 0, Dp(1));
         draw->AddRectFilled({split - Dp(0.5f), pos.y + Dp(12)}, {split + Dp(0.5f), max.y - Dp(12)},
-                            Col(color::accent_dark, 0.45f));
+                            Col(color::accent_ink, 0.24f));
     }
     else
     {
@@ -910,7 +957,8 @@ SplitPress SplitPrimaryButton(const char* id, const char* label, ImVec2 size, co
     {
         const float inset = Dp(4);
         draw->AddRect(Add(split_top, {inset, inset}), Sub(max, {inset, inset}),
-                      enabled ? IM_COL32(255, 255, 255, 170) : Col(color::accent, 0.8f), rounding - inset, 0, Dp(1.5f));
+                      enabled ? Col(color::accent_ink, 0.55f) : Col(color::accent, 0.8f),
+                      rounding - inset, 0, Dp(1.5f));
     }
 
     const auto& fonts = CurrentFonts();
@@ -1005,7 +1053,8 @@ void DrawSwitch(ImDrawList* draw, ImVec2 pos, ImVec2 size, float on, float hover
     const float radius = size.y * 0.5f - Dp(3.5f);
     const ImVec2 knob{pos.x + size.y * 0.5f + on * (size.x - size.y), pos.y + size.y * 0.5f};
     draw->AddCircleFilled({knob.x, knob.y + Dp(1)}, radius, IM_COL32(0, 0, 0, 70));
-    draw->AddCircleFilled(knob, radius, Col(Mix(color::muted, ImVec4{1, 1, 1, 1}, std::max(on, 0.4f * hover))));
+    const ImVec4 off_knob = Mix(color::muted, color::text, 0.4f * hover);
+    draw->AddCircleFilled(knob, radius, Col(Mix(off_knob, color::accent_ink, on)));
 }
 } // namespace
 
