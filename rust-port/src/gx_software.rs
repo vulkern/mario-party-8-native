@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Diagnostic GX renderer for unlit triangles and quads.
+//! Diagnostic GX renderer for unlit triangles, strips, fans, and quads.
 
 use crate::{
     gx_framebuffer::quantize_rgba6,
@@ -697,25 +697,31 @@ fn edge(first: ScreenVertex, second: ScreenVertex, x: f64, y: f64) -> f64 {
 
 impl GxDrawSink for GxSoftwareRenderer {
     fn draw(&mut self, mut draw: GxDraw<'_>) -> Result<(), &'static str> {
-        let quads = match draw.topology {
-            GxTopology::Triangles if draw.vertices.len().is_multiple_of(3) => false,
+        let independent_triangles = match draw.topology {
+            GxTopology::Triangles if draw.vertices.len().is_multiple_of(3) => true,
             GxTopology::Triangles => {
                 return Err("GX software requires complete independent triangles");
             }
-            GxTopology::Quads => true,
-            _ => return Err("GX software supports only independent triangles and quads"),
+            GxTopology::Quads | GxTopology::TriangleStrip | GxTopology::TriangleFan => false,
+            _ => return Err("GX software supports only triangles, strips, fans, and quads"),
         };
+        // Compact suppressed indexed positions before assembling strips, fans,
+        // or quads so they do not consume a center vertex or a winding step.
         let vertices = draw
             .vertices
             .iter()
-            .filter(|vertex| !quads || vertex.position.is_some());
-        let count = if quads {
-            let count = vertices.clone().count();
-            let tail = count % 4;
-            if tail == 3 { count } else { count - tail }
-        } else {
+            .filter(|vertex| independent_triangles || vertex.position.is_some());
+        let mut count = if independent_triangles {
             draw.vertices.len()
+        } else {
+            vertices.clone().count()
         };
+        if draw.topology == GxTopology::Quads && count % 4 != 3 {
+            count -= count % 4;
+        }
+        if count < 3 {
+            count = 0;
+        }
         let state = DrawState::from_draw(&draw)?;
         self.vertices.clear();
         self.vertices
@@ -725,20 +731,38 @@ impl GxDrawSink for GxSoftwareRenderer {
             self.vertices.push(state.transform(vertex, draw.xf)?);
         }
 
-        if quads {
-            // GX uses the 0–2 diagonal and draws a final group of three as a triangle.
-            let (complete, remainder) = self.vertices.as_chunks::<4>();
-            for &[a, b, c, d] in complete {
-                state.clip_and_rasterize([a, b, c], &mut draw.target);
-                state.clip_and_rasterize([a, c, d], &mut draw.target);
+        let mut rasterize = |triangle| state.clip_and_rasterize(triangle, &mut draw.target);
+        match draw.topology {
+            GxTopology::Quads => {
+                // GX uses the 0–2 diagonal and draws a final group of three as a triangle.
+                let (complete, remainder) = self.vertices.as_chunks::<4>();
+                for &[a, b, c, d] in complete {
+                    rasterize([a, b, c]);
+                    rasterize([a, c, d]);
+                }
+                if let &[a, b, c] = remainder {
+                    rasterize([a, b, c]);
+                }
             }
-            if let &[a, b, c] = remainder {
-                state.clip_and_rasterize([a, b, c], &mut draw.target);
+            GxTopology::Triangles => {
+                for &triangle in self.vertices.as_chunks::<3>().0 {
+                    rasterize(triangle);
+                }
             }
-        } else {
-            for &triangle in self.vertices.as_chunks::<3>().0 {
-                state.clip_and_rasterize(triangle, &mut draw.target);
+            GxTopology::TriangleStrip => {
+                for (index, window) in self.vertices.windows(3).enumerate() {
+                    let [a, b, c] = [window[0], window[1], window[2]];
+                    rasterize(if index % 2 == 0 { [a, b, c] } else { [a, c, b] });
+                }
             }
+            GxTopology::TriangleFan => {
+                if let Some((&center, rim)) = self.vertices.split_first() {
+                    for edge in rim.windows(2) {
+                        rasterize([center, edge[0], edge[1]]);
+                    }
+                }
+            }
+            _ => unreachable!("unsupported GX primitive validated before transforming"),
         }
         Ok(())
     }
@@ -1201,6 +1225,95 @@ mod tests {
             render(GxTopology::Quads, &[a, b, c, d, a, b, c]),
             render(GxTopology::Triangles, &[a, b, c, a, c, d, a, b, c])
         );
+    }
+
+    #[test]
+    fn draws_strips_and_fans_in_gx_order_after_skipping_indexed_positions() {
+        let (mut bp, mut xf) = state();
+        bp[0] |= CULL_BACK << CULL_SHIFT;
+        bp[0x40] = 1 | (7 << 1) | 16;
+        bp[0x41] = 8 | 1 | (4 << 8) | (5 << 5);
+        xf[0x1010] = 1;
+        let [mut a, mut b, mut d] = triangle();
+        let mut c = d;
+        c.position = Some([0.0, -0.5, -0.5]);
+        let mut e = d;
+        e.position = Some([-0.5, -1.0, -0.5]);
+        for (vertex, color) in [&mut a, &mut b, &mut c, &mut d, &mut e].into_iter().zip([
+            [255, 0, 0, 128],
+            [0, 255, 0, 128],
+            [0, 0, 255, 128],
+            [255, 255, 255, 128],
+            [255, 128, 0, 128],
+        ]) {
+            vertex.colors = [Some(color), None];
+        }
+        let skipped = GxVertex {
+            position: None,
+            ..a
+        };
+        let extra = GxVertex {
+            position: Some([f32::NAN, 0.0, 0.0]),
+            ..a
+        };
+        let mut renderer = GxSoftwareRenderer::default();
+        let registers = GxTevRegisters::default();
+        let mut render = |topology, vertices: &[GxVertex]| {
+            let mut color = [[0; 4]; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            renderer
+                .draw(GxDraw {
+                    topology,
+                    vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    guest_ram: None,
+                    tlut: None,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+            (color, depth)
+        };
+
+        let strip = render(GxTopology::Triangles, &[a, b, d, b, c, d, d, c, e]);
+        assert_eq!(strip.1[4 * 8 + 4], 4, "odd triangle survived backface cull");
+        assert_eq!(
+            strip.1[6 * 8 + 3],
+            4,
+            "third triangle survived backface cull"
+        );
+        assert_eq!(
+            render(
+                GxTopology::TriangleStrip,
+                &[skipped, a, b, skipped, d, c, e]
+            ),
+            strip
+        );
+        // A submitted duplicate vertex creates a degenerate triangle and
+        // still advances winding, unlike a skipped position index.
+        assert_eq!(
+            render(GxTopology::TriangleStrip, &[a, b, d, d, c, e]),
+            render(GxTopology::Triangles, &[a, b, d, b, d, d, d, d, c, d, e, c])
+        );
+
+        let fan = render(GxTopology::Triangles, &[a, b, c, a, c, e, a, e, d]);
+        assert_eq!(fan.1[5 * 8 + 2], 4, "fan covers the final wedge");
+        assert_eq!(
+            render(GxTopology::TriangleFan, &[skipped, a, b, c, skipped, e, d]),
+            fan
+        );
+        for topology in [GxTopology::TriangleStrip, GxTopology::TriangleFan] {
+            assert_eq!(
+                render(topology, &[extra, skipped, extra]),
+                ([[0; 4]; 64], [MAX_DEPTH; 64])
+            );
+        }
     }
 
     #[test]
