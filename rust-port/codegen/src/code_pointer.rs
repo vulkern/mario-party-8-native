@@ -115,9 +115,13 @@ fn preserves_register(word: u32, register: u32) -> bool {
     let ra = (word >> 16) & 31;
     match word >> 26 {
         7 | 8 | 12..=15 | 32 | 34 | 40 | 42 => rt != register,
+        19 => matches!(
+            (word >> 1) & 0x3ff,
+            0 | 33 | 129 | 193 | 225 | 257 | 289 | 417 | 449
+        ),
         20 | 21 | 23..=29 => ra != register,
         31 => match (word >> 1) & 0x3ff {
-            0 | 32 => true,                        // cmp, cmpl
+            0 | 32 | 467 => true,                  // cmp, cmpl, mtspr
             11 | 75 | 266 | 778 => rt != register, // mulhwu, mulhw, add, addo
             444 => ra != register,                 // or, including mr
             _ => false,
@@ -159,6 +163,9 @@ fn stored_as_object_table(dol: &Dol<'_>, materialized: u32, register: u32) -> bo
                 pending.push(crate::branch_target(pc, word, 0x03ff_fffc, 26));
             }
             16 | 18 if register >= 14 => pending.push(next),
+            19 if register >= 14 && word & 1 != 0 && matches!((word >> 1) & 1023, 16 | 528) => {
+                pending.push(next);
+            }
             _ if preserves_register(word, register) => pending.push(next),
             _ => {}
         }
@@ -306,10 +313,16 @@ mod tests {
         code[1] = 0x3a73_1000; // addi r19,r19,0x1000
         code[2] = 0x4800_0058; // b .+88 to the loop condition
         code[4] = 0x4800_006d; // bl .+108 to a returning callee
-        code[5] = 0x927f_0000; // stw r19,0(r31)
+        code[5] = 0x4cc6_3182; // crxor 6,6,6
+        code[6] = 0x927f_0000; // stw r19,0(r31)
         code[24] = 0x4082_ffb0; // bne .-80 to the loop body
         image.extend(code.into_iter().flat_map(u32::to_be_bytes));
         image.extend(table);
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(targets(&dol, TEXT, code[0]), [TEXT + 16, TEXT + 20]);
+
+        image[0x10c..0x110].copy_from_slice(&0x7d89_03a6u32.to_be_bytes()); // mtctr r12
+        image[0x110..0x114].copy_from_slice(&0x4e80_0421u32.to_be_bytes()); // bctrl
         let dol = Dol::parse(&image).unwrap();
         assert_eq!(targets(&dol, TEXT, code[0]), [TEXT + 16, TEXT + 20]);
 
@@ -317,7 +330,7 @@ mod tests {
         // cannot prove a table installation through r3.
         image[0x100..0x104].copy_from_slice(&0x3c60_8023u32.to_be_bytes());
         image[0x104..0x108].copy_from_slice(&0x3863_1000u32.to_be_bytes());
-        image[0x114..0x118].copy_from_slice(&0x907f_0000u32.to_be_bytes());
+        image[0x118..0x11c].copy_from_slice(&0x907f_0000u32.to_be_bytes());
         let dol = Dol::parse(&image).unwrap();
         assert!(targets(&dol, TEXT, 0x3c60_8023).is_empty());
     }
