@@ -646,6 +646,28 @@ impl BootMachine {
         )
     }
 
+    /// Add the arguments from a launcher's OSExec call when starting its secondary DOL.
+    pub fn install_disc_boot_arguments(
+        &mut self,
+        dol: &crate::loader::Dol<'_>,
+        arguments: &[&str],
+    ) -> std::io::Result<()> {
+        if arguments.is_empty() {
+            return Ok(());
+        }
+        let mut info = [0; crate::loader::WII_BI2_SIZE];
+        if !self
+            .disc
+            .read_data(false, crate::loader::DISC_HEADER as u64, &mut info)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Wii disc boot information is unavailable",
+            ));
+        }
+        crate::loader::install_exec_arguments(&mut self.ram, dol, info, arguments)
+    }
+
     /// Set or disconnect a GameCube controller report for one of the four SI ports.
     pub fn set_controller_report(&mut self, port: usize, report: Option<[u8; 8]>) -> bool {
         self.serial.update_report(port, report)
@@ -829,6 +851,7 @@ mod tests {
         for region in [b'P', b'E'] {
             let mut header = [0u8; 0x20];
             header[3] = region;
+            assert!(machine.ram.write(0x8000_00f4, 4, 0x817f_3920));
             initialize_firmware(
                 &mut RustFirmware {
                     machine: &mut machine,
@@ -839,6 +862,11 @@ mod tests {
                 56,
             )
             .unwrap();
+            assert_eq!(
+                machine.ram.read(0x8000_00f4, 4),
+                Some(0),
+                "a fresh disc boot must discard a prior OSExec argument pointer",
+            );
             assert_eq!(
                 machine
                     .ram

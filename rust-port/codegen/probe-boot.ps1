@@ -10,6 +10,7 @@ param(
     [string] $FontDirectory,
     [string] $DspRomDirectory,
     [string] $DiscPath,
+    [string[]] $BootArgument = @(),
     [string] $SaveDirectory,
     [string] $FrameDumpDirectory,
     [string] $LinkedTextDumpDirectory,
@@ -59,6 +60,7 @@ if ($DspRomDirectory) {
     $probeArgs += '--dsp-rom-directory', $directory.FullName
 }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
+foreach ($argument in $BootArgument) { $probeArgs += '--boot-argument', $argument }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
 $frameDump = if ($FrameDumpDirectory) {
     $directory = Get-Item -LiteralPath $FrameDumpDirectory

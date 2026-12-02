@@ -98,6 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut trace_limit = None;
     let mut ppc_quantum = 1;
     let mut boot_from_disc = false;
+    let mut boot_arguments = Vec::new();
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
@@ -125,6 +126,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             [flag, path] if flag == "--disc" => {
                 bus.0.mount_disc(path)?;
                 boot_from_disc = true;
+            }
+            [flag, argument] if flag == "--boot-argument" => {
+                boot_arguments.push(argument.to_str().ok_or("boot argument must be UTF-8")?);
             }
             [flag, path] if flag == "--discovery-file" => discovery = Some(path),
             [flag, path] if flag == "--save-directory" => save_directory = Some(path),
@@ -192,6 +196,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !watch_words.is_empty() && watch.is_empty() {
         return Err("--watch-word requires --watch-pc".into());
     }
+    if !boot_from_disc && !boot_arguments.is_empty() {
+        return Err("--boot-argument requires --disc".into());
+    }
     #[cfg(feature = "audio-output")]
     let mut audio = play_audio.then(probe_audio::ProbeAudio::open_default).transpose()?;
     if let Some(directory) = save_directory {
@@ -208,6 +215,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     dol.load(&mut bus.0.ram);
     if boot_from_disc {
         bus.0.initialize_disc_boot()?;
+        bus.0.install_disc_boot_arguments(&dol, &boot_arguments)?;
     }
     let mut state = State {
         pc: dol.entry(),

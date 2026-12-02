@@ -13,6 +13,9 @@ const TEXT_SECTIONS: usize = 7;
 const SECTIONS: usize = 18;
 const MEM1_END: u32 = 0x81800000;
 const ARENA_HIGH_BEFORE_TABLE: u32 = 0x817fec60;
+const EXEC_INFO_POINTER: u32 = 0x800000f4;
+const EXEC_ARG_OFFSET: usize = 0x1000;
+pub(crate) const WII_BI2_SIZE: usize = 0x2000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Section {
@@ -286,6 +289,7 @@ pub fn initialize_firmware(
         (0x80000038, table_address),
         (0x8000003c, table.len() as u32),
         (0x800000f0, MEM1_SIZE),
+        (EXEC_INFO_POINTER, 0),
         (0x800000f8, 243000000),
         (0x800000fc, 729000000),
         (0x80003100, MEM1_SIZE),
@@ -317,6 +321,64 @@ pub fn initialize_firmware(
     Ok(())
 }
 
+/// Supply the argument area normally installed by the Wii SDK's OSExec.
+/// The guest CRT expands its relative string pointers in place and adopts
+/// this block as the arena ceiling before it starts the secondary DOL.
+pub(crate) fn install_exec_arguments(
+    ram: &mut crate::memory::WiiRam,
+    dol: &Dol<'_>,
+    mut boot: [u8; WII_BI2_SIZE],
+    arguments: &[&str],
+) -> io::Result<()> {
+    if arguments.is_empty() {
+        return Ok(());
+    }
+    let invalid_args = || invalid("Wii execution arguments exceed their boot block");
+    let strings = arguments
+        .len()
+        .checked_add(2)
+        .and_then(|words| words.checked_mul(4))
+        .and_then(|bytes| EXEC_ARG_OFFSET.checked_add(bytes))
+        .ok_or_else(invalid_args)?;
+    if strings > WII_BI2_SIZE {
+        return Err(invalid_args());
+    }
+    boot[EXEC_ARG_OFFSET..].fill(0);
+    boot[8..12].copy_from_slice(&(EXEC_ARG_OFFSET as u32).to_be_bytes());
+    boot[EXEC_ARG_OFFSET..EXEC_ARG_OFFSET + 4]
+        .copy_from_slice(&(arguments.len() as u32).to_be_bytes());
+    let mut cursor = strings;
+    for (index, argument) in arguments.iter().enumerate() {
+        if argument.as_bytes().contains(&0) {
+            return Err(invalid("a Wii execution argument contains an embedded NUL"));
+        }
+        if argument.len() >= WII_BI2_SIZE - cursor {
+            return Err(invalid_args());
+        }
+        let pointer = EXEC_ARG_OFFSET + 4 + index * 4;
+        let offset = cursor as u32;
+        boot[pointer..pointer + 4].copy_from_slice(&offset.to_be_bytes());
+        boot[cursor..cursor + argument.len()].copy_from_slice(argument.as_bytes());
+        cursor += argument.len() + 1;
+    }
+    let fst = ram.read(0x8000_0038, 4).ok_or_else(invalid_args)?;
+    let low = ram.read(0x8000_0030, 4).ok_or_else(invalid_args)?;
+    let base = fst
+        .checked_sub(WII_BI2_SIZE as u32)
+        .filter(|&address| fst & 31 == 0 && address >= low.max(0x8000_4000) && fst < MEM1_END)
+        .ok_or_else(|| invalid("no MEM1 space below the Wii file table for execution arguments"))?;
+    if dol.overlaps_loaded_memory(base, fst - base) {
+        return Err(invalid(
+            "the Wii execution argument block overlaps loaded DOL memory",
+        ));
+    }
+    ram.copy(base, &boot);
+    assert!(ram.write(EXEC_INFO_POINTER, 4, base));
+    assert!(ram.write(0x8000_0034, 4, base));
+    assert!(ram.write(0x8000_3110, 4, base));
+    Ok(())
+}
+
 fn table_address(bytes: usize) -> io::Result<u32> {
     let bytes = u32::try_from(bytes).map_err(|_| invalid("the file table is too large"))?;
     if bytes > ARENA_HIGH_BEFORE_TABLE - 0x80000000 {
@@ -345,6 +407,49 @@ mod tests {
     use super::*;
     use crate::PARTITION;
     use std::io::Cursor;
+
+    #[test]
+    fn exec_arguments_match_the_guest_abi_below_the_file_table() {
+        let image = [0; DOL_HEADER];
+        let dol = Dol::parse(&image).unwrap();
+        let mut ram = crate::memory::WiiRam::default();
+        let fst = 0x817f_5920;
+        let base = fst - WII_BI2_SIZE as u32;
+        let mut boot = [0; WII_BI2_SIZE];
+        boot[0x24..0x28].copy_from_slice(&5u32.to_be_bytes());
+        assert!(ram.write(0x8000_0038, 4, fst));
+        assert!(ram.write(fst, 4, 0x0100_0000));
+        install_exec_arguments(&mut ram, &dol, boot, &["/EU/sys/resort", "second"]).unwrap();
+        assert_eq!(ram.read(EXEC_INFO_POINTER, 4), Some(base));
+        assert_eq!(ram.read(0x8000_0034, 4), Some(base));
+        assert_eq!(ram.read(0x8000_3110, 4), Some(base));
+        assert_eq!(ram.read(base + 8, 4), Some(0x1000));
+        assert_eq!(ram.read(base + 0x0c, 4), Some(0));
+        assert_eq!(ram.read(base + 0x24, 4), Some(5));
+        assert_eq!(ram.read(base + 0x1000, 4), Some(2));
+        assert_eq!(ram.read(base + 0x1004, 4), Some(0x1010));
+        assert_eq!(ram.read(base + 0x1008, 4), Some(0x101f));
+        assert_eq!(ram.read(base + 0x100c, 4), Some(0));
+        assert_eq!(
+            ram.read_bytes(base + 0x1010, 22),
+            Some(b"/EU/sys/resort\0second\0".as_slice())
+        );
+        assert_eq!(ram.read(fst, 4), Some(0x0100_0000));
+
+        let mut image = image;
+        image[0xd8..0xdc].copy_from_slice(&base.to_be_bytes());
+        image[0xdc..0xe0].copy_from_slice(&4u32.to_be_bytes());
+        let conflicting = Dol::parse(&image).unwrap();
+        assert!(install_exec_arguments(&mut ram, &conflicting, boot, &["/other/path"]).is_err());
+        assert!(install_exec_arguments(&mut ram, &dol, boot, &["has\0nul"]).is_err());
+        assert!(
+            install_exec_arguments(&mut ram, &dol, boot, &[&"x".repeat(WII_BI2_SIZE)]).is_err()
+        );
+        assert_eq!(
+            ram.read_bytes(base + 0x1010, 15),
+            Some(b"/EU/sys/resort\0".as_slice())
+        );
+    }
 
     fn image(signature: u32, body: usize, system_end: usize) -> Vec<u8> {
         let partition = 0x40;

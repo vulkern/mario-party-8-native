@@ -17,6 +17,11 @@ Run the CPU boot probe against a local DOL from any Wii title:
 & ./rust-port/codegen/probe-boot.ps1 -DolPath ./main.dol -InstructionLimit 1000000
 ```
 
+When directly starting a secondary DOL, supply the mounted disc with
+`-DiscPath` and the arguments its Wii launcher passes to `OSExec` with
+`-BootArgument`. The probe reserves a boot argument block below the disc file
+table and leaves pointer setup to the guest's startup code.
+
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
 Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
