@@ -205,7 +205,7 @@ pub enum DspFault {
     Accelerator {
         pc: u16,
         format: u16,
-        word_address: u32,
+        sample_address: u32,
     },
     Dma {
         pc: u16,
@@ -234,10 +234,10 @@ impl std::fmt::Display for DspFault {
             Self::Accelerator {
                 pc,
                 format,
-                word_address,
+                sample_address,
             } => write!(
                 formatter,
-                "unsupported DSP accelerator sample at DSP PC {pc:#06x}, format {format:#06x}, word address {word_address:#010x}"
+                "unsupported DSP accelerator sample at DSP PC {pc:#06x}, format {format:#06x}, sample address {sample_address:#010x}"
             ),
             Self::Dma {
                 pc,
@@ -1035,14 +1035,11 @@ impl DspCore {
             DMA_CPU_HIGH => Ok((self.dma.cpu_address >> 16) as u16),
             DMA_CPU_LOW => Ok(self.dma.cpu_address as u16),
             DMA_MASK => Ok(self.dma.mask),
-            ACCELERATOR_SAMPLE => self
-                .accelerator
-                .read_pcm16(ram)
-                .ok_or(DspFault::Accelerator {
-                    pc,
-                    format: self.accelerator.format,
-                    word_address: self.accelerator.current,
-                }),
+            ACCELERATOR_SAMPLE => self.accelerator.read_pcm(ram).ok_or(DspFault::Accelerator {
+                pc,
+                format: self.accelerator.format,
+                sample_address: self.accelerator.current,
+            }),
             0xfffc..=0xffff => Ok(mail.dsp_read(address as u8)),
             _ => self
                 .data
@@ -1244,25 +1241,22 @@ impl DspAccelerator {
     const START_END_MASK: u32 = 0x3fff_ffff;
     const CURRENT_MASK: u32 = 0xbfff_ffff;
 
-    fn read_pcm16(&mut self, ram: &WiiRam) -> Option<u16> {
+    fn read_pcm(&mut self, ram: &WiiRam) -> Option<u16> {
         if self.reads_stopped {
             return Some(0);
         }
-        let shift = match self.format {
-            0x000a => 11,
-            0x001a => 0,
-            0x002a => 16,
+        let shift = match self.format & !3 {
+            0x0008 => 11,
+            0x0018 => 0,
+            0x0028 => 16,
             _ => return None,
         };
-        // Wii ARAM selects MEM1 or MEM2 using bit 28 of the byte address.
-        // Each bank masks unused address bits before reading.
-        let byte_address = self.current.wrapping_mul(2);
-        let physical = if byte_address & 0x1000_0000 == 0 {
-            byte_address & 0x01ff_ffff
-        } else {
-            0x1000_0000 | (byte_address & 0x03ff_ffff)
+        let raw = match self.format & 3 {
+            // The accelerator zero-extends the byte before applying signed gain.
+            1 => ram.read(Self::aram_address(self.current), 1)? as i16,
+            2 => ram.read(Self::aram_address(self.current.wrapping_mul(2)), 2)? as i16,
+            _ => return None,
         };
-        let raw = ram.read(physical, 2)? as i16;
         let predictor = usize::from(self.pred_scale >> 4) * 2;
         let scaled =
             |coefficient: i16, sample: i16| (i64::from(coefficient) * i64::from(sample)) >> shift;
@@ -1281,6 +1275,15 @@ impl DspAccelerator {
             self.current = next & Self::CURRENT_MASK;
         }
         Some(decoded as u16)
+    }
+
+    fn aram_address(byte_address: u32) -> u32 {
+        // Wii ARAM selects MEM1 or MEM2 using bit 28 of the byte address.
+        if byte_address & 0x1000_0000 == 0 {
+            byte_address & 0x01ff_ffff
+        } else {
+            0x1000_0000 | (byte_address & 0x03ff_ffff)
+        }
     }
 
     fn read_config(&self, address: u16) -> Option<u16> {
@@ -1576,17 +1579,40 @@ mod tests {
         accelerator.coefficients[4] = 1024;
         accelerator.coefficients[5] = -2048;
         // Each product is shifted independently: 6 - 3 - 3.
-        assert_eq!(accelerator.read_pcm16(&ram), Some(0));
+        assert_eq!(accelerator.read_pcm(&ram), Some(0));
         assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
         assert_eq!(accelerator.current, 0x8100_0121);
         accelerator.current = 0x00c0_0000; // Unbacked MEM1 above the real 24 MiB.
-        assert_eq!(accelerator.read_pcm16(&ram), None);
+        assert_eq!(accelerator.read_pcm(&ram), None);
         assert_eq!(accelerator.current, 0x00c0_0000);
         assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
         accelerator.format = 0x0000; // ADPCM remains unsupported.
         accelerator.current = 0x0120;
-        assert_eq!(accelerator.read_pcm16(&ram), None);
+        assert_eq!(accelerator.read_pcm(&ram), None);
         assert_eq!(accelerator.current, 0x0120);
+    }
+
+    #[test]
+    fn pcm8_uses_byte_addresses_zero_extension_and_the_configured_gain() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x1000_1235, 1, 0xf3));
+        assert!(ram.write(0x1000_1236, 1, 0x81));
+        let mut accelerator = DspAccelerator {
+            format: 0x0019,
+            start: 0x1400_1235,
+            end: 0x1400_1236,
+            current: 0x1400_1235,
+            gain: 1,
+            ..DspAccelerator::default()
+        };
+        assert_eq!(accelerator.read_pcm(&ram), Some(0x00f3));
+        assert_eq!(accelerator.current, 0x1400_1236);
+        accelerator.gain = 0x0100;
+        assert_eq!(accelerator.read_pcm(&ram), Some(0x8100));
+        assert_eq!(accelerator.current, 0x1400_1235);
+        assert_eq!((accelerator.yn1, accelerator.yn2), (-32_512, 0x00f3));
+        assert!(accelerator.sample_end_pending);
+        assert_eq!(accelerator.read_pcm(&ram), Some(0));
     }
 
     #[test]
