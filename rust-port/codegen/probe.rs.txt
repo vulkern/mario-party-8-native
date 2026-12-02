@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     bus.0.enable_ios();
     let mut discovery = None;
     let mut stop = None;
+    let mut trace_limit = None;
     let mut boot_from_disc = false;
     let mut save_directory = None;
     let mut software_graphics = false;
@@ -101,11 +102,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if address & 3 != 0 {
                     return Err("stop address must be aligned to a PowerPC instruction".into());
                 }
-                stop = Some((address, VecDeque::<u32>::with_capacity(24)));
+                stop = Some(address);
+            }
+            [flag, count] if flag == "--trace-instructions" => {
+                let count = count.to_str().ok_or("expected an instruction trace length")?
+                    .parse::<usize>()?;
+                if !(1..=256).contains(&count) {
+                    return Err("instruction trace length must be between 1 and 256".into());
+                }
+                trace_limit = Some(count);
             }
             _ => {
                 return Err(
-                    "expected --fonts DIRECTORY, --disc IMAGE, --save-directory DIRECTORY, --discovery-file PATH, --stop-at-pc ADDRESS, --graphics software or --timing gx-capture".into(),
+                    "expected --fonts DIRECTORY, --disc IMAGE, --save-directory DIRECTORY, --discovery-file PATH, --stop-at-pc ADDRESS, --trace-instructions COUNT, --graphics software or --timing gx-capture".into(),
                 );
             }
         }
@@ -133,32 +142,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut timing = measure_frames.then(|| TimingRecorder::new(TimingSource::HeadlessCapture));
     let mut last_display_copy = 0;
     let mut capture = Vec::new();
+    let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
+    let mut recent = VecDeque::with_capacity(trace_limit);
 
     for count in 0..limit {
         if count % 64 == 0 {
             bus.0.advance_dsp(8);
         }
         let start_pc = state.pc;
-        if let Some((address, recent)) = &mut stop {
-            if start_pc == *address {
-                println!(
-                    "Stopped after {count} step calls at PowerPC PC {start_pc:#010x}, LR {:#010x}",
-                    state.lr
-                );
-                println!("Recent PowerPC PCs {recent:08x?}");
-                println!("PowerPC r3-r7 {:08x?}", &state.r[3..8]);
-                report_devices(&mut bus, started, timing.as_ref());
-                return Ok(());
-            }
-            if recent.len() == 24 {
+        if stop == Some(start_pc) {
+            println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");
+            report_trace(&state, &recent);
+            report_devices(&mut bus, started, timing.as_ref());
+            return Ok(());
+        }
+        if trace_limit != 0 {
+            if recent.len() == trace_limit {
                 recent.pop_front();
             }
             recent.push_back(start_pc);
         }
-        let start_code = bus.code_address(start_pc, state.instruction_relocation_enabled());
-        let start_in_vector = state
-            .exception_vector
-            .is_some_and(|vector| start_pc.wrapping_sub(vector) < 0x100);
+        let discovery_origin = discovery.map(|_| {
+            let code = bus.code_address(start_pc, state.instruction_relocation_enabled());
+            let in_vector = state.exception_vector
+                .is_some_and(|vector| start_pc.wrapping_sub(vector) < 0x100);
+            (code, in_vector)
+        });
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
         if let Some(timing) = &mut timing {
             let copies = bus.0.gx_display_copies();
@@ -173,6 +182,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {error}"
             );
+            if trace_limit != 0 {
+                report_trace(&state, &recent);
+            }
             report_devices(&mut bus, started, timing.as_ref());
             return Ok(());
         }
@@ -181,7 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Exit::Outside(address) => {
                 let code_address =
                     bus.code_address(address, state.instruction_relocation_enabled());
-                if let Some(file) = discovery
+                if let (Some(file), Some((start_code, start_in_vector))) = (discovery, discovery_origin)
                     && dol.text_range(code_address, 4).is_ok()
                 {
                     let word = if start_in_vector {
@@ -212,6 +224,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!(
             "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {reason}"
         );
+        if trace_limit != 0 {
+            report_trace(&state, &recent);
+        }
         report_devices(&mut bus, started, timing.as_ref());
         return Ok(());
     }
@@ -219,8 +234,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         "Completed {limit} step calls; budget reached at PC {:#010x}",
         state.pc
     );
+    if trace_limit != 0 {
+        report_trace(&state, &recent);
+    }
     report_devices(&mut bus, started, timing.as_ref());
     Ok(())
+}
+
+fn report_trace(state: &State, recent: &VecDeque<u32>) {
+    println!("Recent PowerPC PCs {recent:08x?}");
+    println!("PowerPC LR {:#010x}, CTR {:#010x}, r3-r7 {:08x?}", state.lr, state.ctr, &state.r[3..8]);
 }
 
 fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingRecorder>) {

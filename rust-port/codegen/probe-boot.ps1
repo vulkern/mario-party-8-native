@@ -9,6 +9,8 @@ param(
     [string] $SaveDirectory,
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
     [string] $StopAtPc,
+    [ValidateRange(1, 256)]
+    [int] $TraceInstructions,
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0,
     [switch] $ReuseBuild,
@@ -23,6 +25,7 @@ if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontD
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
+if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
