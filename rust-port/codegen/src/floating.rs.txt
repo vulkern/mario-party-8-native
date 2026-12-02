@@ -7,6 +7,13 @@ enum FusedFloatOperation {
     NegatedSubtract,
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum FloatEstimate {
+    Reciprocal,
+    ReciprocalSquareRoot,
+}
+
 // Floating-point memory operations keep register payloads as raw bits.
 #[allow(dead_code)]
 impl State {
@@ -148,18 +155,23 @@ impl State {
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
     }
 
-    fn reciprocal_sqrt_estimate(&mut self, destination: usize, source: usize, paired: bool) {
+    fn float_estimate(&mut self, destination: usize, source: usize, paired: bool, operation: FloatEstimate) {
         let operands = self.fpr[source];
         let mut results = self.fpr[destination];
+        let sqrt = matches!(operation, FloatEstimate::ReciprocalSquareRoot);
         let mut flags = 0;
         let mut clear_fraction = false;
         for lane in 0..if paired { 2 } else { 1 } {
             let bits = operands[lane];
             let magnitude = bits & !FP64_SIGN;
-            let (estimate, exception) = reciprocal_sqrt_bits(bits);
+            let (estimate, exception) = if sqrt {
+                reciprocal_sqrt_bits(bits)
+            } else {
+                reciprocal_bits(bits)
+            };
             flags |= exception;
             clear_fraction |= exception != 0 || magnitude >= FP64_INFINITY;
-            results[lane] = if paired {
+            results[lane] = if paired && sqrt {
                 self.force_single_bits(estimate)
             } else {
                 estimate
@@ -178,8 +190,11 @@ impl State {
         {
             return;
         }
+        if !paired && !sqrt {
+            results[1] = results[0];
+        }
         self.fpr[destination] = results;
-        let class = arithmetic_class(results[0], paired);
+        let class = arithmetic_class(results[0], paired || !sqrt);
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
     }
 
@@ -425,6 +440,46 @@ fn normalize_fused_term(significand: u128, exponent: i32) -> (i32, u128) {
         let shift = significand.leading_zeros();
         (exponent + 127 - shift as i32, significand << shift)
     }
+}
+
+#[allow(dead_code)]
+fn reciprocal_bits(bits: u64) -> (u64, u32) {
+    // Gekko reciprocal estimate segments from Dolphin's hardware-derived
+    // table in Common/FloatUtils.cpp.
+    const SEGMENTS: [(u64, u64); 32] = [
+        (0x7ff800, 0x3e1), (0x783800, 0x3a7), (0x70ea00, 0x371), (0x6a0800, 0x340),
+        (0x638800, 0x313), (0x5d6200, 0x2ea), (0x579000, 0x2c4), (0x520800, 0x2a0),
+        (0x4cc800, 0x27f), (0x47ca00, 0x261), (0x430800, 0x245), (0x3e8000, 0x22a),
+        (0x3a2c00, 0x212), (0x360800, 0x1fb), (0x321400, 0x1e5), (0x2e4a00, 0x1d1),
+        (0x2aa800, 0x1be), (0x272c00, 0x1ac), (0x23d600, 0x19b), (0x209e00, 0x18b),
+        (0x1d8800, 0x17c), (0x1a9000, 0x16e), (0x17ae00, 0x15b), (0x14f800, 0x15b),
+        (0x124400, 0x143), (0x0fbe00, 0x143), (0x0d3800, 0x12d), (0x0ade00, 0x12d),
+        (0x088400, 0x11a), (0x065000, 0x11a), (0x041c00, 0x108), (0x020c00, 0x106),
+    ];
+
+    let magnitude = bits & !FP64_SIGN;
+    let sign = bits & FP64_SIGN;
+    if magnitude > FP64_INFINITY {
+        let flags = if is_signaling_nan(bits) { State::FP_SIGNALING_NAN } else { 0 };
+        return (bits | FP64_QUIET, flags);
+    }
+    if magnitude == 0 {
+        return (sign | FP64_INFINITY, State::FP_ZERO_DIVIDE);
+    }
+
+    let exponent = magnitude >> 52;
+    // The estimate saturates to max-single or zero at fixed exponent bounds.
+    if exponent < 895 {
+        return (sign | f64::from(f32::MAX).to_bits(), 0);
+    }
+    if exponent >= 1149 {
+        return (sign, 0);
+    }
+    let sample = (magnitude & FP64_FRACTION) >> 37;
+    let (base, decrement) = SEGMENTS[(sample >> 10) as usize];
+    let fraction = base - (decrement * (sample & 0x3ff)).div_ceil(2);
+    let exponent = 2 * 1023 - 1 - exponent;
+    (sign | exponent << 52 | fraction << 29, 0)
 }
 
 #[allow(dead_code)]

@@ -475,6 +475,9 @@ fn generated_rust_executes_a_synthetic_region() {
                 0xfc00_0834, // Wii Sports Resort frsqrte f0,f1.
                 0xfc40_0835, // frsqrte. f2,f1.
                 0x1040_0835, // ps_rsqrte. f2,f1.
+                0xec00_3830, // Wii Sports Resort fres f0,f7.
+                0xec40_3831, // fres. f2,f7.
+                0x1040_3831, // ps_res. f2,f7.
                 0x4e80_0020,
             ]),
             BASE,
@@ -1110,6 +1113,7 @@ fn main() {
     float_rounding_checks();
     fused_float_checks();
     reciprocal_sqrt_estimate_checks();
+    reciprocal_estimate_checks();
     paired_sum_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
@@ -1777,6 +1781,67 @@ fn reciprocal_sqrt_estimate_checks() {
     assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
     assert_eq!(state.fpr[2], [f64::NEG_INFINITY.to_bits(), 0x7ff8_0000_0000_0000]);
     assert_eq!(state.fpscr, 0xe400_9290);
+}
+
+fn reciprocal_estimate_checks() {
+    const START: u32 = 0x8000400c;
+    const FI_FR: u32 = 0x0006_0000;
+    let mut state = estimates::State::default();
+    for (input, expected, class) in [
+        (1.0_f64.to_bits(), 0x3fef_ff00_0000_0000, 0x4000),
+        (1.3_f64.to_bits(), 0x3fe8_9df5_a000_0000, 0x4000),
+        ((-3.9_f64).to_bits(), 0xbfd0_6923_8000_0000, 0x8000),
+        (1, 0x47ef_ffff_e000_0000, 0x4000),
+        (0x37e0_0000_0000_0000, 0x47ef_ffff_e000_0000, 0x4000),
+        (0x37f0_0000_0000_0000, 0x47ef_ff00_0000_0000, 0x4000),
+        (0x47c0_0000_0000_0000, 0x381f_ff00_0000_0000, 0x4000),
+        (0xc7d0_0000_0000_0000, (-0.0_f64).to_bits(), 0x12000),
+    ] {
+        state.pc = START;
+        state.fpscr = FI_FR | 3;
+        state.cr = 0x0123_4567;
+        state.fpr[7][0] = input;
+        state.fpr[0] = [0, 0xcafe];
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[0], [expected; 2]);
+        assert_eq!(state.fpscr, FI_FR | class | 3);
+        assert_eq!(state.cr, 0x0123_4567);
+    }
+
+    for (input, expected, fpscr) in [
+        (0_u64, f64::INFINITY.to_bits(), 0x8400_5000),
+        ((-0.0_f64).to_bits(), f64::NEG_INFINITY.to_bits(), 0x8400_9000),
+        (f64::INFINITY.to_bits(), 0, 0x2000),
+        (f64::NEG_INFINITY.to_bits(), (-0.0_f64).to_bits(), 0x12000),
+        (0xfff0_0000_0000_0001, 0xfff8_0000_0000_0001, 0xa101_1000),
+        (0xfff8_1234_5678_9abc, 0xfff8_1234_5678_9abc, 0x11000),
+    ] {
+        state.pc = START + 4;
+        state.fpr[7][0] = input;
+        state.fpscr = FI_FR;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[2], [expected; 2]);
+        assert_eq!(state.fpscr, fpscr);
+        assert_eq!(state.cr >> 24 & 15, fpscr >> 28);
+    }
+
+    for (input, enable, flags) in [(0, 0x10, 0xc400_0000), (0x7ff0_0000_0000_0001, 0x80, 0xe100_0000)] {
+        state.pc = START + 4;
+        state.fpr[7][0] = input;
+        state.fpr[2] = [123, 456];
+        state.fpscr = FI_FR | enable | 0x4000;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[2], [123, 456]);
+        assert_eq!(state.fpscr, flags | enable | 0x4000);
+    }
+
+    state.pc = START + 8;
+    state.fpr[7] = [0x7ff0_0000_0000_0001, (-0.0_f64).to_bits()];
+    state.fpscr = FI_FR | 0x90;
+    assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+    assert_eq!(state.fpr[2], [0x7ff8_0000_0000_0001, f64::NEG_INFINITY.to_bits()]);
+    assert_eq!(state.fpscr, 0xe501_1090);
+    assert_eq!(state.cr >> 24 & 15, 14);
 }
 
 fn paired_sum_checks() {

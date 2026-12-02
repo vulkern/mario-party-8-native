@@ -990,8 +990,9 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 "state.compare_floats({cr_shift}, state.fpr[{ra}][{lane}], state.fpr[{rb}][{lane}], {ordered});"
             );
         }
-        4 | 63 if ra == 0 && extended == 26 => {
-            line!("state.reciprocal_sqrt_estimate({rs}, {rb}, {});", opcode == 4);
+        4 | 59 | 63 if ra == 0 && matches!((opcode, extended), (4, 24 | 26) | (59, 24) | (63, 26)) => {
+            let operation = if extended == 24 { "Reciprocal" } else { "ReciprocalSquareRoot" };
+            line!("state.float_estimate({rs}, {rb}, {}, FloatEstimate::{operation});", opcode == 4);
             if word & 1 != 0 {
                 line!("state.record_fpscr();");
             }
