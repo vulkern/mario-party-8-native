@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Storage for the GX embedded framebuffer and copies to the Wii display buffer.
+//! Storage for the GX embedded framebuffer and its copies to guest RAM.
 
 use crate::memory::WiiRam;
 
@@ -158,10 +158,9 @@ impl Framebuffer {
         let stride = ((bp[0x4d] & 0x3ff) as usize) << 5;
         let format = bp[0x43] & 7;
 
-        if stride != 0 {
-            if control & COPY_TO_DISPLAY == 0 {
-                return Err("texture copy");
-            }
+        if stride != 0 && control & COPY_TO_DISPLAY == 0 {
+            self.copy_rgb565_texture(bp, [left, top], [width, height], stride, ram)?;
+        } else if stride != 0 {
             if control & (3 << 12) != 0 {
                 return Err("frame-to-field copy");
             }
@@ -210,17 +209,8 @@ impl Framebuffer {
                     let x = left + pair * 2;
                     let other = (x + 1).min(left + width - 1);
                     let sample = |column: usize| {
-                        let rows = [above, y, below].map(|row| self.color[row * WIDTH + column]);
-                        std::array::from_fn(|channel: usize| {
-                            let sum: u32 = rows
-                                .iter()
-                                .zip(filter)
-                                .map(|(pixel, weight)| {
-                                    u32::from(pixel[channel]) * u32::from(weight)
-                                })
-                                .sum();
-                            gamma_lut[((sum >> 6) & 0x1ff).min(255) as usize]
-                        })
+                        self.filtered_rgb(column, [above, y, below], filter)
+                            .map(|sample| gamma_lut[usize::from(sample)])
                     };
                     let [y0, u0, v0] = yuv(sample(x));
                     let [y1, u1, v1] = yuv(sample(other));
@@ -279,6 +269,82 @@ impl Framebuffer {
             }
         }
         Ok(())
+    }
+
+    fn copy_rgb565_texture(
+        &self,
+        bp: &[u32; 256],
+        [left, top]: [usize; 2],
+        [width, height]: [usize; 2],
+        stride: usize,
+        ram: &mut WiiRam,
+    ) -> Result<(), &'static str> {
+        let control = bp[0x52];
+        // Copy-format bit 3 is the high bit of the format code.
+        let copy_format = ((control >> 4) & 7) | (control & 8);
+        if copy_format != 4 {
+            return Err("unsupported EFB texture copy format");
+        }
+        if bp[0x43] & 7 > 1 || bp[0] & (1 << 9) != 0 {
+            return Err("EFB texture copy requires an RGB8 or RGBA6 non-multisampled source");
+        }
+        if control & (7 << 7 | 3 << 12) != 0 {
+            return Err("EFB texture copy gamma, half-scale or frame-to-field mode");
+        }
+        if control & (3 << 15) == 3 << 15 {
+            return Err("unsupported EFB texture copy intensity conversion");
+        }
+
+        // RGB565 tiles are 4x4, stored as sixteen big-endian words. BP gives
+        // the stride between tile rows, including padding or overlap.
+        let tiles_wide = width.div_ceil(4);
+        let tiles_high = height.div_ceil(4);
+        let row_bytes = tiles_wide * 32;
+        let address = (bp[0x4b] & 0x00ff_ffff) << 5;
+        let span = (tiles_high - 1) * stride + row_bytes;
+        let target = ram
+            .dma_bytes(address, span)
+            .ok_or("unmapped EFB texture copy destination")?;
+        let weights = filter_weights(bp[0x53], bp[0x54]);
+        let first_row = if control & 1 != 0 { top } else { 0 };
+        let last_row = if control & 2 != 0 {
+            top + height - 1
+        } else {
+            HEIGHT - 1
+        };
+        for tile_y in 0..tiles_high {
+            let rows: [[usize; 3]; 4] = std::array::from_fn(|line| {
+                let y = top + tile_y * 4 + line;
+                [y.saturating_sub(1), y, y + 1].map(|y| y.clamp(first_row, last_row))
+            });
+            let start = tile_y * stride;
+            for (tile_x, tile) in target[start..start + row_bytes]
+                .chunks_exact_mut(32)
+                .enumerate()
+            {
+                for (rows, line) in rows.into_iter().zip(tile.chunks_exact_mut(8)) {
+                    for (column, word) in line.chunks_exact_mut(2).enumerate() {
+                        let x = (left + tile_x * 4 + column).min(WIDTH - 1);
+                        let [r, g, b] = self.filtered_rgb(x, rows, weights).map(u16::from);
+                        let packed = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
+                        word.copy_from_slice(&packed.to_be_bytes());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn filtered_rgb(&self, column: usize, rows: [usize; 3], weights: [u16; 3]) -> [u8; 3] {
+        let pixels = rows.map(|row| self.color[row * WIDTH + column]);
+        std::array::from_fn(|channel| {
+            let sum: u32 = pixels
+                .iter()
+                .zip(weights)
+                .map(|(pixel, weight)| u32::from(pixel[channel]) * u32::from(weight))
+                .sum();
+            ((sum >> 6) & 0x1ff).min(255) as u8
+        })
     }
 }
 
@@ -404,5 +470,114 @@ mod tests {
             assert_eq!(ram.read_bytes(row, 4), Some([82, 90, 82, 240].as_slice()));
             assert_eq!(ram.read(row + 4, 4), Some(0xaaaa_aaaa));
         }
+    }
+
+    #[test]
+    fn copies_rgb565_to_padded_tiles_before_clearing_the_efb() {
+        let mut ram = WiiRam::default();
+        let mut framebuffer = Framebuffer::default();
+        let address = 0x1000_2000;
+        ram.dma_bytes(address, 192).unwrap().fill(0xaa);
+        framebuffer.color.fill([0, 0, 255, 255]);
+        for (x, y, pixel) in [
+            (2, 3, [255, 0, 0, 255]),
+            (5, 3, [0, 255, 0, 255]),
+            (6, 3, [255, 255, 255, 255]),
+            (7, 3, [255, 255, 0, 255]),
+            (2, 4, [255, 0, 255, 255]),
+            (2, 7, [0, 255, 255, 255]),
+            (2, 8, [128, 0, 0, 255]),
+        ] {
+            framebuffer.color[y * WIDTH + x] = pixel;
+        }
+
+        let mut bp = [0; 256];
+        bp[0x40] = 0x10;
+        bp[0x41] = 8;
+        bp[0x49] = 2 | (3 << 10);
+        bp[0x4a] = 4 | (4 << 10);
+        bp[0x4b] = address >> 5;
+        bp[0x4d] = 3;
+        bp[0x51] = 0x34_5678;
+        bp[0x52] = COPY_CLEAR | (4 << 4);
+        bp[0x53] = (32 << 12) | (32 << 18);
+        framebuffer.copy(&bp, &mut ram).unwrap();
+
+        for (offset, expected) in [
+            (0, 0xf800),
+            (6, 0x07e0),
+            (8, 0xf81f),
+            (32, 0xffff),
+            (34, 0xffe0),
+            (96, 0x07ff),
+            (104, 0x8000),
+        ] {
+            assert_eq!(
+                ram.read(address + offset, 2),
+                Some(expected),
+                "offset {offset}"
+            );
+        }
+        assert_eq!(ram.read_bytes(address + 64, 32), Some(&[0xaa; 32][..]));
+        assert_eq!(ram.read_bytes(address + 160, 32), Some(&[0xaa; 32][..]));
+        assert_eq!(framebuffer.color[3 * WIDTH + 2][..3], [0; 3]);
+        assert_eq!(framebuffer.depth[3 * WIDTH + 2], 0x34_5678);
+        assert_eq!(framebuffer.color[3 * WIDTH + 7], [255, 255, 0, 255]);
+        assert_eq!(framebuffer.latest_display, None);
+        assert_eq!(framebuffer.display_copies, 0);
+
+        // A 32-byte stride overlaps this 64-byte encoded row. The next tile row wins.
+        bp[0x4d] = 1;
+        bp[0x52] &= !COPY_CLEAR;
+        framebuffer.color[3 * WIDTH + 6] = [255, 255, 255, 255];
+        framebuffer.color[7 * WIDTH + 2] = [0, 255, 255, 255];
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        assert_eq!(ram.read(address + 32, 2), Some(0x07ff));
+    }
+
+    #[test]
+    fn applies_the_efb_texture_copy_filter_and_preserves_ram_on_rejection() {
+        let mut ram = WiiRam::default();
+        let mut framebuffer = Framebuffer::default();
+        for (y, pixel) in [
+            (2, [255, 0, 0, 255]),
+            (3, [0, 255, 0, 255]),
+            (4, [0, 0, 255, 255]),
+        ] {
+            framebuffer.color[y * WIDTH + 2] = pixel;
+        }
+
+        let address = 0x2000;
+        let mut bp = [0; 256];
+        bp[0x49] = 2 | (3 << 10);
+        bp[0x4b] = address >> 5;
+        bp[0x4d] = 1;
+        bp[0x52] = 4 << 4;
+        bp[0x53] = 12 | (4 << 6) | (8 << 12) | (12 << 18);
+        bp[0x54] = 12 | (7 << 6) | (9 << 12);
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        assert_eq!(ram.read(address, 2), Some(0x3be7));
+        bp[0x52] |= 3;
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        assert_eq!(ram.read(address, 2), Some(0x07e0));
+
+        bp[0x52] |= 1 << 9;
+        assert_eq!(
+            framebuffer.copy(&bp, &mut ram),
+            Err("EFB texture copy gamma, half-scale or frame-to-field mode")
+        );
+        assert_eq!(ram.read(address, 2), Some(0x07e0));
+
+        let bank_edge = 0x017f_ffe0;
+        ram.dma_bytes(bank_edge, 32).unwrap().fill(0x44);
+        bp[0x49] = 0;
+        bp[0x4a] = 4;
+        bp[0x4b] = bank_edge >> 5;
+        bp[0x52] &= !(1 << 9);
+        assert_eq!(
+            framebuffer.copy(&bp, &mut ram),
+            Err("unmapped EFB texture copy destination")
+        );
+        assert_eq!(ram.read_bytes(bank_edge, 32), Some(&[0x44; 32][..]));
     }
 }
