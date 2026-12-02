@@ -232,7 +232,9 @@ impl BootMachine {
             return Some(self.serial.read(register));
         }
         let word = match physical & !3 {
-            PI_CAUSE => Some(self.active_interrupt_sources() | PI_RESET_BUTTON_UP),
+            PI_CAUSE => {
+                Some(self.active_interrupt_sources(self.host_time_base()) | PI_RESET_BUTTON_UP)
+            }
             PI_MASK => Some(self.interrupt_mask),
             register => self.processor.read_word(register),
         };
@@ -379,17 +381,35 @@ impl BootMachine {
     }
 
     pub fn external_interrupt_pending(&mut self) -> bool {
-        self.active_interrupt_sources() & self.interrupt_mask != 0
+        self.active_interrupt_sources(self.host_time_base()) & self.interrupt_mask != 0
     }
 
     pub fn take_decrementer_interrupt(&mut self) -> bool {
         self.decrementer.take_interrupt(self.host_time_base())
     }
 
+    /// Return the pending PowerPC external or decrementer exception vector.
+    /// External interrupts take priority and leave the decrementer latched.
+    pub fn pending_interrupt_vector(&mut self) -> Option<u32> {
+        self.pending_interrupt_vector_at(self.host_time_base())
+    }
+
+    fn pending_interrupt_vector_at(&mut self, now: u64) -> Option<u32> {
+        if self.active_interrupt_sources(now) & self.interrupt_mask != 0 {
+            Some(0x500)
+        } else {
+            self.decrementer.take_interrupt(now).then_some(0x900)
+        }
+    }
+
     fn advance_audio_dma(&mut self) {
+        self.advance_audio_dma_at(None);
+    }
+
+    fn advance_audio_dma_at(&mut self, now: Option<u64>) {
         if (self.audio_dma.enabled() || self.audio_dma.has_start_interrupt())
             && self.audio_dma.advance(
-                self.host_time_base(),
+                now.unwrap_or_else(|| self.host_time_base()),
                 self.audio.dma_blocks_per_second(),
                 &self.ram,
             )
@@ -404,8 +424,8 @@ impl BootMachine {
         self.audio_dma.pop_pcm()
     }
 
-    fn active_interrupt_sources(&mut self) -> u32 {
-        self.advance_audio_dma();
+    fn active_interrupt_sources(&mut self, now: u64) -> u32 {
+        self.advance_audio_dma_at(Some(now));
         let mut sources = self.interrupt_sources | self.pixel.interrupt_sources();
         if self.ipc.interrupt_pending() {
             sources |= PI_IPC;
@@ -413,7 +433,7 @@ impl BootMachine {
         if self.dsp.interrupt_pending() {
             sources |= PI_DSP;
         }
-        if self.audio.interrupt_pending(self.host_time_base()) {
+        if self.audio.interrupt_pending(now) {
             sources |= PI_AUDIO;
         }
         if self.exi.interrupt_pending() {
@@ -422,7 +442,7 @@ impl BootMachine {
         if self.disc.interrupt_pending() {
             sources |= PI_DI;
         }
-        if self.video.interrupt_pending(self.host_time_base()) {
+        if self.video.interrupt_pending(now) {
             sources |= PI_VIDEO;
         }
         if self.serial.interrupt_pending() {
@@ -1358,6 +1378,19 @@ mod tests {
         timer.write(22 + (1 << 32), 0x7fff_ffff);
         assert!(timer.take_interrupt(22 + (1 << 32)));
         assert!(!timer.take_interrupt(23 + (1 << 32)));
+    }
+
+    #[test]
+    fn interrupt_poll_prioritizes_external_and_preserves_the_decrementer() {
+        let mut machine = BootMachine::default();
+        machine.decrementer.write(10, 3);
+        machine.interrupt_mask = PI_EXI;
+        assert_eq!(machine.pending_interrupt_vector_at(13), None);
+        machine.set_interrupt_sources(PI_EXI, true);
+        assert_eq!(machine.pending_interrupt_vector_at(14), Some(0x500));
+        machine.set_interrupt_sources(PI_EXI, false);
+        assert_eq!(machine.pending_interrupt_vector_at(15), Some(0x900));
+        assert_eq!(machine.pending_interrupt_vector_at(15), None);
     }
 
     #[test]

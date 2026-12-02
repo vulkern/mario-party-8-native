@@ -124,6 +124,15 @@ pub trait Bus {
         false
     }
 
+    /// Return the external or decrementer vector, in that priority order.
+    fn pending_interrupt_vector(&mut self) -> Option<u32> {
+        if self.external_interrupt_pending() {
+            Some(0x500)
+        } else {
+            self.take_decrementer_interrupt().then_some(0x900)
+        }
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
 

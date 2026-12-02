@@ -16,10 +16,8 @@ impl State {
         if budget == 0 || self.msr & EXTERNAL_INTERRUPT_ENABLE == 0 {
             return;
         }
-        if bus.external_interrupt_pending() {
-            self.enter_exception(0x500, self.pc);
-        } else if bus.take_decrementer_interrupt() {
-            self.enter_exception(0x900, self.pc);
+        if let Some(vector) = bus.pending_interrupt_vector() {
+            self.enter_exception(vector, self.pc);
         }
     }
 

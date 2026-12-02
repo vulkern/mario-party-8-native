@@ -21,11 +21,22 @@ const CLOCK: usize = 0x6c / 2;
 const DTV_STATUS: usize = 0x6e / 2;
 const FLAG: u32 = 0x8000_0000;
 const ENABLE: u32 = 0x1000_0000;
+// Outside this range, f64 tick arithmetic can round by more than one tick.
+const MAX_CACHED_TICK: u64 = 1 << 52;
+
+enum InterruptPoll {
+    Uncached,
+    Disabled,
+    Clear { checked_at: u64, recheck_at: u64 },
+    Pending { checked_at: u64 },
+}
 
 pub(crate) struct VideoInterface {
     words: [u16; LAST as usize / 2 + 1],
     timing: Timing,
     beam: Beam,
+    last_write_tick: u64,
+    interrupt_poll: InterruptPoll,
 }
 
 impl Default for VideoInterface {
@@ -36,6 +47,8 @@ impl Default for VideoInterface {
             words,
             timing: Timing::from_registers(0, 0, 0, 0, 0),
             beam: Beam::from_tick(1),
+            last_write_tick: 1,
+            interrupt_poll: InterruptPoll::Disabled,
         }
     }
 }
@@ -97,9 +110,12 @@ impl VideoInterface {
         }
     }
 
-    fn project(&self, now: u64) -> (Beam, [u32; 4]) {
+    fn interrupt_words(&self) -> [u32; 4] {
+        std::array::from_fn(|index| self.word(INTERRUPTS + index * 2))
+    }
+
+    fn project(&self, now: u64, mut interrupts: [u32; 4]) -> (Beam, [u32; 4]) {
         let mut beam = self.beam;
-        let mut interrupts = std::array::from_fn(|index| self.word(INTERRUPTS + index * 2));
         let events = beam.advance(self.timing, now.max(1), interrupts);
         for (index, register) in interrupts.iter_mut().enumerate() {
             if events & (2 << index) != 0 {
@@ -120,7 +136,7 @@ impl VideoInterface {
                 }
             }
             INTERRUPTS..=LAST_INTERRUPT if index & 1 == 0 => {
-                (self.project(now).1[(index - INTERRUPTS) / 2] >> 16) as u16
+                (self.project(now, self.interrupt_words()).1[(index - INTERRUPTS) / 2] >> 16) as u16
             }
             _ => self.words[index],
         }
@@ -147,7 +163,7 @@ impl VideoInterface {
         {
             return false;
         }
-        let (beam, interrupts) = self.project(now);
+        let (beam, interrupts) = self.project(now, self.interrupt_words());
         self.beam = beam;
         for (index, register) in interrupts.into_iter().enumerate() {
             self.words[INTERRUPTS + index * 2] = (register >> 16) as u16;
@@ -159,6 +175,9 @@ impl VideoInterface {
         } else {
             self.write_half(index, value as u16, now);
         }
+        // Writes commit the projected beam and flags as well as changing registers.
+        self.last_write_tick = now.max(1);
+        self.interrupt_poll = InterruptPoll::Uncached;
         true
     }
 
@@ -189,17 +208,146 @@ impl VideoInterface {
         }
     }
 
-    pub(crate) fn interrupt_pending(&self, now: u64) -> bool {
-        self.project(now)
-            .1
-            .iter()
-            .any(|word| word & (ENABLE | FLAG) == ENABLE | FLAG)
+    pub(crate) fn interrupt_pending(&mut self, now: u64) -> bool {
+        let now = now.max(1);
+        match self.interrupt_poll {
+            InterruptPoll::Disabled => return false,
+            InterruptPoll::Pending { checked_at } if now >= checked_at => return true,
+            InterruptPoll::Clear {
+                checked_at,
+                recheck_at,
+            } if now == checked_at || (checked_at..recheck_at).contains(&now) => return false,
+            _ => {}
+        }
+
+        let interrupts = self.interrupt_words();
+        if !interrupts.iter().any(|word| word & ENABLE != 0) {
+            self.interrupt_poll = InterruptPoll::Disabled;
+            return false;
+        }
+        let any_pending = |words: [u32; 4]| {
+            words
+                .into_iter()
+                .any(|word| word & (ENABLE | FLAG) == ENABLE | FLAG)
+        };
+        if any_pending(interrupts) {
+            self.interrupt_poll = InterruptPoll::Pending { checked_at: 0 };
+            return true;
+        }
+
+        let (beam, projected) = self.project(now, interrupts);
+        let pending = any_pending(projected);
+        if now >= self.last_write_tick && now < MAX_CACHED_TICK {
+            // Leave the real beam and register flags untouched. next_due rounds
+            // up even on an exact tick, so recheck early to cover that tick and
+            // rounding in the fractional half-line calculation.
+            self.interrupt_poll = if pending {
+                InterruptPoll::Pending { checked_at: now }
+            } else {
+                let recheck_at = beam
+                    .next_due(self.timing, now, interrupts)
+                    .saturating_sub(2);
+                InterruptPoll::Clear {
+                    checked_at: now,
+                    recheck_at,
+                }
+            };
+        }
+        pending
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_pending(video: &VideoInterface, tick: u64) -> bool {
+        video
+            .project(tick, video.interrupt_words())
+            .1
+            .iter()
+            .any(|word| word & (ENABLE | FLAG) == ENABLE | FLAG)
+    }
+
+    fn compare_poll(video: &mut VideoInterface, tick: u64) {
+        assert_eq!(
+            video.interrupt_pending(tick),
+            reference_pending(video, tick),
+            "tick {tick}"
+        );
+    }
+
+    fn set_pal_timing(video: &mut VideoInterface, now: u64) {
+        assert!(video.write(4, 4, 432, now));
+        assert!(video.write(0x0c, 4, 625, now));
+        assert!(video.write(0x10, 4, 625, now));
+        assert_eq!(video.timing.field_rate(), 50.0);
+    }
+
+    #[test]
+    fn polls_simultaneous_pal_deadlines_on_the_exact_tick_and_keeps_reads_lazy() {
+        let start = 10_000_000;
+        let mut video = VideoInterface::default();
+        set_pal_timing(&mut video, start);
+        // Both interrupts point to the second half of line 1. Exactly one PAL
+        // half-line is 1,944 time-base ticks in this mode.
+        assert!(video.write(0x30, 4, 0x1001_01b1, start));
+        assert!(video.write(0x34, 4, 0x1001_01b1, start));
+        compare_poll(&mut video, start);
+        compare_poll(&mut video, start + 100);
+        assert!(
+            matches!(video.interrupt_poll, InterruptPoll::Clear { checked_at, .. } if checked_at == start)
+        );
+        compare_poll(&mut video, start + 1_943);
+        assert!(!video.interrupt_pending(start + 1_943));
+        let due = start + 1_944;
+        compare_poll(&mut video, due);
+        assert!(video.interrupt_pending(due));
+        assert_eq!(video.interrupt_words()[..2], [0x1001_01b1; 2]); // A poll never commits flags.
+        assert_eq!(video.read(0x30, 4, due), Some(0x9001_01b1));
+        assert_eq!(video.read(0x34, 4, due), Some(0x9001_01b1));
+        assert!(video.write(0x30, 2, 0x1001, due));
+        compare_poll(&mut video, due);
+        assert!(video.interrupt_pending(due));
+        assert!(video.write(0x34, 2, 1, due));
+        compare_poll(&mut video, due);
+        assert!(!video.interrupt_pending(due));
+        assert_eq!(video.read(0x30, 4, due), Some(0x1001_01b1));
+    }
+
+    #[test]
+    fn matches_original_projection_across_timing_changes_rewrites_and_sparse_polls() {
+        let mut video = VideoInterface::default();
+        let mut tick = 10;
+        let mut sequence = 42_u64;
+        for step in 0..2_000 {
+            sequence = sequence.wrapping_mul(6364136223846793005).wrapping_add(1);
+            tick += (sequence >> 40) % 5_000;
+            if step % 17 == 0 {
+                let register = 0x30 + 4 * ((sequence >> 32) as u32 & 3);
+                let line = (sequence >> 24) as u32 & 0x3ff;
+                let horizontal = sequence as u32 & 0x3ff;
+                let enable = if sequence >> 63 == 0 { ENABLE } else { 0 };
+                assert!(video.write(register, 4, enable | (line << 16) | horizontal, tick));
+            }
+            match step % 211 {
+                30 => set_pal_timing(&mut video, tick),
+                60 => assert!(video.write(0x6c, 2, 1, tick)),
+                90 => {
+                    assert!(video.write(2, 2, 3, tick));
+                    assert!(!video.interrupt_pending(tick));
+                    assert!(matches!(video.interrupt_poll, InterruptPoll::Disabled));
+                }
+                120 => tick += 20_000_000,
+                150 => assert!(video.write(0x6c, 2, 0, tick)),
+                _ => {}
+            }
+            compare_poll(&mut video, tick);
+            compare_poll(&mut video, tick.saturating_sub(7));
+            compare_poll(&mut video, tick + 1);
+        }
+        compare_poll(&mut video, MAX_CACHED_TICK + 1);
+    }
 
     #[test]
     fn beam_progress_interrupt_and_acknowledgment_use_guest_time() {
