@@ -633,6 +633,12 @@ impl DspCore {
                 self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], operand);
                 self.apply_extension(writes);
             }
+            0x5800..=0x5bff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let operand = self.secondary_accumulator(usize::from((op >> 9) & 1));
+                self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], operand);
+                self.apply_extension(writes);
+            }
             0x5c00..=0x5dff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 self.accumulators[acc] =
@@ -2161,6 +2167,69 @@ mod tests {
             assert!(!accelerator.sample_end_pending);
             assert!(!accelerator.reads_stopped);
         }
+    }
+
+    #[test]
+    fn resort_subax_subtracts_the_full_signed_ax_and_uses_40_bit_status() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 2, 0x5a00)); // Resort cubic SRC at DSP PC 0x0749.
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0x0749,
+                entry: 0x0749,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_40_BIT | SR_MUL_UNSIGNED | SR_LOGIC_ZERO;
+        for (left, operand, expected, flags) in [
+            (0x1_0000, -0x1_8001_i32, 0x2_8001, SR_TOP_EQUAL),
+            (0x1_0001, 0x1_0001, 0, SR_CARRY | SR_ZERO | SR_TOP_EQUAL),
+            (
+                0x7f_ffff_ffff,
+                -1,
+                -0x80_0000_0000,
+                SR_SIGN | SR_OVERFLOW | SR_STICKY | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.pc = 0x0749;
+            core.registers[SR] = modes;
+            core.accumulators = [left, 123];
+            core.registers[0x19] = operand as u16;
+            core.registers[0x1b] = (operand >> 16) as u16;
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, 0x074a);
+            assert_eq!(core.accumulators, [expected, 123]);
+            assert_eq!(core.registers[SR], modes | flags);
+        }
+    }
+
+    #[test]
+    fn subax_and_parallel_move_both_use_the_previous_register_values() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 2, 0x5919)); // SUBAX AC1, AX0 + MV AX0.H, AC1.L.
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.accumulators = [123, 0x2_0042];
+        core.registers[0x18] = 0x0013;
+        core.registers[0x1a] = 1;
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators, [123, 0x1_002f]);
+        assert_eq!(core.registers[0x1a], 0x0042);
+        assert_eq!(core.registers[SR], SR_INT_ENABLE | SR_CARRY | SR_TOP_EQUAL);
     }
 
     #[test]
