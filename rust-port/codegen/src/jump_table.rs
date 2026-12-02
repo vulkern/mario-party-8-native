@@ -871,7 +871,7 @@ fn earlier_scale(dol: &Dol<'_>, compare: u32, index: u32, scaled: u32) -> Option
 fn scheduling_writes(instruction: u32) -> Option<u32> {
     match instruction >> 26 {
         14 | 15 | 32 => Some(1 << rs(instruction)), // addi, addis, lwz
-        36 => Some(0),                              // stw
+        36 | 38 | 44 => Some(0),                    // stw, stb, sth
         20 | 21 if instruction & 1 == 0 => Some(1 << ra(instruction)), // rlwimi, rlwinm
         31 if instruction & 1 == 0 => match (instruction >> 1) & 0x3ff {
             24 | 444 => Some(1 << ra(instruction)),  // slw, or
@@ -1204,7 +1204,14 @@ mod tests {
     #[test]
     fn discovers_switch_after_independent_local_initializers() {
         let mut words = WORDS.to_vec();
-        words.splice(1..1, [0x3960_0000, 0x3980_0000, 0x3940_0005]);
+        words.splice(
+            1..1,
+            [
+                0x3960_0000, // li r11,0
+                0x9801_000c, // stb r0,12(r1)
+                0xb001_0010, // sth r0,16(r1)
+            ],
+        );
         let entries = [TEXT + 44, TEXT + 48];
         let bytes = image(&words, &entries);
         let dol = Dol::parse(&bytes).unwrap();
