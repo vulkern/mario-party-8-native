@@ -110,6 +110,21 @@ pub(crate) struct Ios {
 }
 
 impl Ios {
+    pub(crate) fn set_wii_remote_enabled(
+        &mut self,
+        slot: usize,
+        enabled: bool,
+        ipc: &mut Ipc,
+        ram: &mut WiiRam,
+    ) -> bool {
+        if !self.bluetooth.set_remote_enabled(slot, enabled) {
+            return false;
+        }
+        self.sysconf = None;
+        self.finish_bluetooth_interrupt(ipc, ram, None);
+        true
+    }
+
     pub(crate) fn set_save_directory(
         &mut self,
         root: &Path,
@@ -320,7 +335,9 @@ impl Ios {
                 let Some(output) = ram.dma_bytes(address, size) else {
                     return FS_INVALID;
                 };
-                let image = self.sysconf.get_or_insert_with(sysconf::default_image);
+                let image = self
+                    .sysconf
+                    .get_or_insert_with(|| sysconf::image(&self.bluetooth.bt_dinf()));
                 output.copy_from_slice(&image[position..position + size]);
                 position + size
             }
@@ -364,7 +381,7 @@ impl Ios {
             // The guest can reclaim the old requests and destinations after close.
             self.bluetooth_interrupt = None;
             self.bluetooth_acl_in = None;
-            self.bluetooth = WiiBluetooth::default();
+            self.bluetooth.close_transport();
         }
         if self.event_hook.is_some_and(|(owner, _)| owner == fd) {
             self.event_hook = None;
@@ -387,20 +404,34 @@ impl Ios {
                         }
                     });
                 }
-                if let Some(armed) = self.bluetooth_interrupt.take() {
-                    let result = if armed.output.overlaps(Buffer::request(request)) {
-                        INVALID
-                    } else {
-                        deliver_bluetooth_event(&mut self.bluetooth, ram, armed.output)
-                            .unwrap_or(INVALID)
-                    };
-                    complete(ipc, ram, armed.request, IOCTLV, result);
-                }
+                self.finish_bluetooth_interrupt(ipc, ram, Some(request));
                 Some(length)
             }
             Some(USB_INTERRUPT) => self.bluetooth_receive(ram, request, USB_HCI_EVENT_IN),
             Some(USB_BULK) => self.bluetooth_receive(ram, request, USB_ACL_DATA_IN),
             _ => Some(INVALID),
+        }
+    }
+
+    fn finish_bluetooth_interrupt(
+        &mut self,
+        ipc: &mut Ipc,
+        ram: &mut WiiRam,
+        current_request: Option<u32>,
+    ) {
+        let Some(armed) = self.bluetooth_interrupt else {
+            return;
+        };
+        let result = if current_request
+            .is_some_and(|request| armed.output.overlaps(Buffer::request(request)))
+        {
+            Some(INVALID)
+        } else {
+            deliver_bluetooth_event(&mut self.bluetooth, ram, armed.output)
+        };
+        if let Some(result) = result {
+            self.bluetooth_interrupt = None;
+            complete(ipc, ram, armed.request, IOCTLV, result);
         }
     }
 
@@ -1191,6 +1222,129 @@ mod tests {
         assert!(ram.write(0x1b80, 1, USB_ACL_DATA_IN));
         assert!(ram.write(0x1b84, 2, size));
         [IOCTLV, 0, fd, USB_BULK, 2, 1, table, 0]
+    }
+
+    #[test]
+    fn virtual_remote_opt_in_updates_sysconf_and_offers_one_valid_hci_connection() {
+        let mut machine = BootMachine::default();
+        assert!(!machine.set_wii_remote_enabled(4, true));
+        machine.enable_ios();
+        let ctrl_request = 0x1400;
+        let irq_request = 0x1800;
+        let event_buffer = 0x1a00;
+        let open_path = 0x1200;
+        write_nand_path(&mut machine.ram, open_path, SYSCONF_PATH);
+        let settings_fd =
+            submit_ipc(&mut machine, 0x1000, &[OPEN, 0, 0, open_path, 1, 0, 0, 0]) as u32;
+        assert_eq!(settings_fd, FIRST_FD as u32);
+        let settings_buffer = 0x3000;
+        let settings_read = [
+            READ,
+            0,
+            settings_fd,
+            settings_buffer,
+            sysconf::SIZE as u32,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(
+            submit_ipc(&mut machine, 0x1000, &settings_read),
+            sysconf::SIZE as i32
+        );
+        let first_offset = machine.ram.read(settings_buffer + 6, 2).unwrap();
+        let first_entry = settings_buffer + first_offset;
+        assert_eq!(
+            machine.ram.read_bytes(first_entry + 1, 7),
+            Some(b"BT.DINF".as_slice())
+        );
+        assert_eq!(machine.ram.read(first_entry + 8, 2), Some(0x460));
+        let dinf = first_entry + 10;
+        assert_eq!(machine.ram.read(dinf, 1), Some(0));
+
+        let bt = open_bluetooth(&mut machine);
+        let interrupt = bluetooth_interrupt(&mut machine.ram, bt, event_buffer, 32);
+        let scan = bluetooth_control(&mut machine.ram, bt, &[0x1a, 0x0c, 1, 2]);
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &scan), 4);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+        send_ipc(&mut machine, irq_request, &interrupt);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+
+        assert!(machine.set_wii_remote_enabled(2, true));
+        assert_eq!(read_ipc_reply(&mut machine, irq_request, IOCTLV), 12);
+        let address = [1, 0, 0x1f, 0x19, 0, 2];
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 12).unwrap(),
+            &[4, 10, 1, 0, 0x1f, 0x19, 0, 2, 4, 0x25, 0, 1]
+        );
+        let seek = [SEEK, 0, settings_fd, 0, 0, 0, 0, 0];
+        assert_eq!(submit_ipc(&mut machine, 0x1000, &seek), 0);
+        assert_eq!(
+            submit_ipc(&mut machine, 0x1000, &settings_read),
+            sysconf::SIZE as i32
+        );
+        assert_eq!(machine.ram.read(dinf, 1), Some(1));
+        let mut stored_address = address;
+        stored_address.reverse();
+        assert_eq!(
+            machine.ram.read_bytes(dinf + 1, 6).unwrap(),
+            &stored_address
+        );
+        assert_eq!(
+            machine.ram.read_bytes(dinf + 7, 19).unwrap(),
+            b"Nintendo RVL-CNT-01"
+        );
+        assert_eq!(
+            machine.ram.read_bytes(dinf + 841, 6).unwrap(),
+            &stored_address
+        );
+
+        for (packet, status) in [
+            (&[0x09, 4, 6, 1, 0, 0x1f, 0x19, 0, 2][..], 0x12),
+            (&[0x09, 4, 7, 1, 0, 0x1f, 0x19, 0, 3, 0][..], 0x02),
+        ] {
+            let command = bluetooth_control(&mut machine.ram, bt, packet);
+            assert_eq!(
+                submit_ipc(&mut machine, ctrl_request, &command),
+                packet.len() as i32
+            );
+            assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+            assert_eq!(
+                machine.ram.read_bytes(event_buffer, 6).unwrap(),
+                &[0x0f, 4, status, 1, 9, 4]
+            );
+        }
+
+        let accept = bluetooth_control(
+            &mut machine.ram,
+            bt,
+            &[0x09, 4, 7, 1, 0, 0x1f, 0x19, 0, 2, 0],
+        );
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &accept), 10);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 6).unwrap(),
+            &[0x0f, 4, 0, 1, 9, 4]
+        );
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 13);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 13).unwrap(),
+            &[3, 11, 0, 2, 1, 1, 0, 0x1f, 0x19, 0, 2, 1, 0]
+        );
+
+        send_ipc(&mut machine, irq_request, &interrupt);
+        assert!(machine.set_wii_remote_enabled(2, false));
+        assert_eq!(read_ipc_reply(&mut machine, irq_request, IOCTLV), 6);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 6).unwrap(),
+            &[5, 4, 0, 2, 1, 0x13]
+        );
+        assert_eq!(submit_ipc(&mut machine, 0x1000, &seek), 0);
+        assert_eq!(
+            submit_ipc(&mut machine, 0x1000, &settings_read),
+            sysconf::SIZE as i32
+        );
+        assert_eq!(machine.ram.read(dinf, 1), Some(0));
     }
 
     #[test]

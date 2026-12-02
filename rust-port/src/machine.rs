@@ -603,6 +603,23 @@ impl BootMachine {
         self.serial.update_report(port, report)
     }
 
+    /// Configure a virtual Wii Remote in one of four zero-based slots.
+    ///
+    /// Built-in IOS projects enabled slots into SYSCONF and offers them when
+    /// Bluetooth page scan is enabled. Input reports are handled separately.
+    /// Returns false for an invalid slot or a full Bluetooth event queue.
+    pub fn set_wii_remote_enabled(&mut self, slot: usize, enabled: bool) -> bool {
+        if slot >= crate::wii_remote_identity::REMOTE_SLOTS {
+            return false;
+        }
+        if !enabled && self.ios.is_none() {
+            return true;
+        }
+        self.ios
+            .get_or_insert_with(Ios::default)
+            .set_wii_remote_enabled(slot, enabled, &mut self.ipc, &mut self.ram)
+    }
+
     /// Transfer ownership of a pending shared-memory request to the IOS host.
     pub fn take_ipc_request(&mut self) -> Option<u32> {
         self.ipc.take_request()

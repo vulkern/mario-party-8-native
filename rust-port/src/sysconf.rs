@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Default Wii system settings in the on-console SYSCONF file format.
 
+use crate::wii_remote_identity::BT_DINF_LEN;
+
 pub(crate) const SIZE: usize = 0x4000;
 const NICKNAME: [u8; 22] = [
     0, b'W', 0, b'i', 0, b'i', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
@@ -8,7 +10,7 @@ const NICKNAME: [u8; 22] = [
 
 // Entries whose values are shorter than the wire size are zero-padded.
 const SETTINGS: &[(u8, &str, usize, &[u8])] = &[
-    (1, "BT.DINF", 0x461, &[]),
+    (1, "BT.DINF", BT_DINF_LEN, &[]),
     (1, "BT.CDIF", 0x205, &[]),
     (5, "BT.SENS", 4, &[0, 0, 0, 3]),
     (3, "BT.BAR", 1, &[1]),
@@ -38,12 +40,17 @@ const SETTINGS: &[(u8, &str, usize, &[u8])] = &[
     (7, "MPLS.MOVIE", 1, &[1]),
 ];
 
-pub(crate) fn default_image() -> Box<[u8]> {
+pub(crate) fn image(bt_dinf: &[u8; BT_DINF_LEN]) -> Box<[u8]> {
     let mut image = vec![0; SIZE].into_boxed_slice();
     image[..4].copy_from_slice(b"SCv0");
     image[4..6].copy_from_slice(&(SETTINGS.len() as u16).to_be_bytes());
     let mut offset = 6 + (SETTINGS.len() + 1) * 2;
     for (index, &(kind, name, size, value)) in SETTINGS.iter().enumerate() {
+        let value = if name == "BT.DINF" {
+            &bt_dinf[..]
+        } else {
+            value
+        };
         put_offset(&mut image, index, offset);
         image[offset] = kind << 5 | (name.len() as u8 - 1);
         offset += 1;

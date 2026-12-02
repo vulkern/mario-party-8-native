@@ -3,13 +3,18 @@
 //!
 //! The Wii USB control and interrupt transfers carry raw HCI packets.
 //! The IOS USB adapter submits commands and retrieves their events independently.
-//! This module has no radio, link, or remote-controller state.
+//! Virtual connections use explicitly configured remote identities.
 //!
 //! Packet framing follows Bluetooth Core Specification Volume 4 Part E.
 //! The virtual adapter's initialization values use Dolphin's Wii profile.
 //! <https://github.com/dolphin-emu/dolphin/tree/master/Source/Core/Core/IOS/USB/Bluetooth>
 
+use std::collections::VecDeque;
+
+use crate::wii_remote_identity::{BT_DINF_LEN, REMOTE_SLOTS, WiiRemoteIdentities};
+
 const RESET: u16 = 0x0c03;
+const ACCEPT_CONNECTION: u16 = 0x0409;
 const READ_SCAN_ENABLE: u16 = 0x0c19;
 const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 const READ_LOCAL_VERSION: u16 = 0x1001;
@@ -18,14 +23,23 @@ const READ_BUFFER_SIZE: u16 = 0x1005;
 const READ_BD_ADDR: u16 = 0x1009;
 
 const COMMAND_COMPLETE: u8 = 0x0e;
+const COMMAND_STATUS: u8 = 0x0f;
+const CONNECTION_COMPLETE: u8 = 0x03;
+const CONNECTION_REQUEST: u8 = 0x04;
+const DISCONNECTION_COMPLETE: u8 = 0x05;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
+const UNKNOWN_CONNECTION: u8 = 0x02;
 const INVALID_COMMAND_PARAMETERS: u8 = 0x12;
 const COMMAND_CREDITS: u8 = 1;
 const COMMAND_HEADER_LEN: usize = 3;
 pub(crate) const MAX_COMMAND_LEN: usize = COMMAND_HEADER_LEN + u8::MAX as usize;
 const COMPLETE_HEADER_LEN: usize = 6;
 const MAX_COMPLETE_LEN: usize = COMPLETE_HEADER_LEN + 8;
+const MAX_EVENTS: usize = 16;
+const PAGE_SCAN: u8 = 2;
+const ACL_LINK: u8 = 1;
+const FIRST_REMOTE_HANDLE: u16 = 0x100;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
 const LOCAL_VERSION: [u8; 8] = [
@@ -55,13 +69,21 @@ pub(crate) struct EventBufferTooSmall {
     pub(crate) required: usize,
 }
 
-struct CompleteEvent {
-    bytes: [u8; MAX_COMPLETE_LEN],
-    len: usize,
+#[derive(Clone, Copy)]
+enum EventKind {
+    CommandResponse,
+    RemoteOffer(usize),
+    Other,
 }
 
-impl CompleteEvent {
-    fn new(opcode: u16, status: u8, data: &[u8]) -> Self {
+struct HciEvent {
+    bytes: [u8; MAX_COMPLETE_LEN],
+    len: usize,
+    kind: EventKind,
+}
+
+impl HciEvent {
+    fn complete(opcode: u16, status: u8, data: &[u8]) -> Self {
         let len = COMPLETE_HEADER_LEN + data.len();
         let mut bytes = [0; MAX_COMPLETE_LEN];
         bytes[0] = COMMAND_COMPLETE;
@@ -70,17 +92,90 @@ impl CompleteEvent {
         bytes[3..5].copy_from_slice(&opcode.to_le_bytes());
         bytes[5] = status;
         bytes[COMPLETE_HEADER_LEN..len].copy_from_slice(data);
-        Self { bytes, len }
+        Self {
+            bytes,
+            len,
+            kind: EventKind::CommandResponse,
+        }
     }
+
+    fn from_payload(code: u8, payload: &[u8], kind: EventKind) -> Self {
+        let mut bytes = [0; MAX_COMPLETE_LEN];
+        let len = 2 + payload.len();
+        bytes[0] = code;
+        bytes[1] = payload.len() as u8;
+        bytes[2..len].copy_from_slice(payload);
+        Self { bytes, len, kind }
+    }
+
+    fn command_status(opcode: u16, status: u8) -> Self {
+        let [low, high] = opcode.to_le_bytes();
+        Self::from_payload(
+            COMMAND_STATUS,
+            &[status, COMMAND_CREDITS, low, high],
+            EventKind::CommandResponse,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RemoteLink {
+    #[default]
+    Idle,
+    OfferQueued,
+    AwaitingAccept,
+    Connected,
 }
 
 #[derive(Default)]
 pub(crate) struct WiiBluetooth {
-    pending: Option<CompleteEvent>,
+    events: VecDeque<HciEvent>,
+    command_pending: bool,
     scan_enable: u8,
+    remotes: WiiRemoteIdentities,
+    links: [RemoteLink; REMOTE_SLOTS],
 }
 
 impl WiiBluetooth {
+    pub(crate) fn bt_dinf(&self) -> [u8; BT_DINF_LEN] {
+        self.remotes.bt_dinf()
+    }
+
+    pub(crate) fn set_remote_enabled(&mut self, slot: usize, enabled: bool) -> bool {
+        let Some(link) = self.links.get_mut(slot) else {
+            return false;
+        };
+        if !enabled && *link == RemoteLink::Connected && self.events.len() == MAX_EVENTS {
+            return false;
+        }
+        if self.remotes.set_enabled(slot, enabled).is_err() {
+            return false;
+        }
+        if !enabled {
+            self.events.retain(
+                |event| !matches!(event.kind, EventKind::RemoteOffer(owner) if owner == slot),
+            );
+            if std::mem::take(link) == RemoteLink::Connected {
+                let [low, high] = remote_handle(slot).to_le_bytes();
+                self.events.push_back(HciEvent::from_payload(
+                    DISCONNECTION_COMPLETE,
+                    &[SUCCESS, low, high, 0x13],
+                    EventKind::Other,
+                ));
+            }
+        }
+        self.offer_remote();
+        true
+    }
+
+    /// Close the guest transport and keep the host's explicitly configured remotes.
+    pub(crate) fn close_transport(&mut self) {
+        self.events.clear();
+        self.links.fill(RemoteLink::Idle);
+        self.command_pending = false;
+        self.scan_enable = 0;
+    }
+
     /// Submit one complete HCI command without a USB setup header or H4 packet type.
     ///
     /// A malformed packet or an outstanding event leaves controller state intact.
@@ -98,15 +193,20 @@ impl WiiBluetooth {
                 actual: parameters.len(),
             });
         }
-        if self.pending.is_some() {
+        if self.command_pending || self.events.len() > MAX_EVENTS - 2 {
             return Err(CommandError::EventPending);
         }
 
         let opcode = u16::from_le_bytes([low, high]);
+        if opcode == ACCEPT_CONNECTION {
+            self.accept_connection(parameters);
+            self.command_pending = true;
+            return Ok(());
+        }
         let scan_enable = [self.scan_enable];
         let (status, data): (u8, &[u8]) = match (opcode, parameters) {
             (RESET, []) => {
-                self.scan_enable = 0;
+                self.close_transport();
                 (SUCCESS, &[])
             }
             (READ_SCAN_ENABLE, []) => (SUCCESS, &scan_enable),
@@ -125,8 +225,79 @@ impl WiiBluetooth {
             ) => (INVALID_COMMAND_PARAMETERS, &[]),
             _ => (UNKNOWN_COMMAND, &[]),
         };
-        self.pending = Some(CompleteEvent::new(opcode, status, data));
+        self.events
+            .push_back(HciEvent::complete(opcode, status, data));
+        self.command_pending = true;
+        self.offer_remote();
         Ok(())
+    }
+
+    fn offer_remote(&mut self) {
+        if self.scan_enable & PAGE_SCAN == 0
+            || self.events.len() == MAX_EVENTS
+            || self
+                .links
+                .iter()
+                .any(|link| matches!(link, RemoteLink::OfferQueued | RemoteLink::AwaitingAccept))
+        {
+            return;
+        }
+        for (slot, link) in self.links.iter_mut().enumerate() {
+            if *link != RemoteLink::Idle {
+                continue;
+            }
+            let Some(remote) = self.remotes.identity(slot) else {
+                continue;
+            };
+            let mut request = [0; 10];
+            request[..6].copy_from_slice(&remote.address);
+            request[6..9].copy_from_slice(&remote.class_of_device);
+            request[9] = ACL_LINK;
+            self.events.push_back(HciEvent::from_payload(
+                CONNECTION_REQUEST,
+                &request,
+                EventKind::RemoteOffer(slot),
+            ));
+            *link = RemoteLink::OfferQueued;
+            return;
+        }
+    }
+
+    fn accept_connection(&mut self, parameters: &[u8]) {
+        let Some((address, &[0 | 1])) = parameters.split_first_chunk::<6>() else {
+            self.events.push_back(HciEvent::command_status(
+                ACCEPT_CONNECTION,
+                INVALID_COMMAND_PARAMETERS,
+            ));
+            return;
+        };
+        let slot = self.links.iter().enumerate().position(|(slot, link)| {
+            *link == RemoteLink::AwaitingAccept
+                && self
+                    .remotes
+                    .identity(slot)
+                    .is_some_and(|remote| remote.address == *address)
+        });
+        let Some(slot) = slot else {
+            self.events.push_back(HciEvent::command_status(
+                ACCEPT_CONNECTION,
+                UNKNOWN_CONNECTION,
+            ));
+            return;
+        };
+
+        self.links[slot] = RemoteLink::Connected;
+        self.events
+            .push_back(HciEvent::command_status(ACCEPT_CONNECTION, SUCCESS));
+        let mut result = [0; 11];
+        result[1..3].copy_from_slice(&remote_handle(slot).to_le_bytes());
+        result[3..9].copy_from_slice(address);
+        result[9] = ACL_LINK;
+        self.events.push_back(HciEvent::from_payload(
+            CONNECTION_COMPLETE,
+            &result,
+            EventKind::Other,
+        ));
     }
 
     /// Copy and consume the oldest event, or return None while the endpoint is idle.
@@ -136,7 +307,7 @@ impl WiiBluetooth {
         &mut self,
         output: &mut [u8],
     ) -> Result<Option<usize>, EventBufferTooSmall> {
-        let Some(event) = &self.pending else {
+        let Some(event) = self.events.front() else {
             return Ok(None);
         };
         let Some(destination) = output.get_mut(..event.len) else {
@@ -146,21 +317,75 @@ impl WiiBluetooth {
         };
         destination.copy_from_slice(&event.bytes[..event.len]);
         let len = event.len;
-        self.pending = None;
+        match event.kind {
+            EventKind::CommandResponse => self.command_pending = false,
+            EventKind::RemoteOffer(slot) => self.links[slot] = RemoteLink::AwaitingAccept,
+            EventKind::Other => {}
+        }
+        self.events.pop_front();
+        self.offer_remote();
         Ok(Some(len))
     }
+}
+
+fn remote_handle(slot: usize) -> u16 {
+    FIRST_REMOTE_HANDLE + slot as u16
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn expect_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
+    fn expect_next_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
         let mut output = [0xcc; MAX_COMPLETE_LEN + 1];
         assert_eq!(adapter.read_event(&mut output), Ok(Some(bytes.len())));
         assert_eq!(&output[..bytes.len()], bytes);
         assert!(output[bytes.len()..].iter().all(|byte| *byte == 0xcc));
+    }
+
+    fn expect_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
+        expect_next_event(adapter, bytes);
+        let mut output = [0; MAX_COMPLETE_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn hides_or_removes_undelivered_offers_and_preserves_opt_in_across_reset() {
+        let mut adapter = WiiBluetooth::default();
+        assert!(adapter.set_remote_enabled(1, true));
+        assert!(adapter.set_remote_enabled(3, true));
+        assert_eq!(adapter.read_event(&mut [0; 16]), Ok(None));
+
+        let scan = [0x1a, 0x0c, 1, 2];
+        let scan_reply = [0x0e, 4, 1, 0x1a, 0x0c, 0];
+        adapter.submit_command(&scan).unwrap();
+        expect_next_event(&mut adapter, &scan_reply);
+        assert_eq!(
+            adapter.read_event(&mut [0; 5]),
+            Err(EventBufferTooSmall { required: 12 })
+        );
+        let accept_undelivered = [0x09, 0x04, 7, 1, 0, 0x1f, 0x19, 0, 1, 0];
+        adapter.submit_command(&accept_undelivered).unwrap();
+        expect_next_event(
+            &mut adapter,
+            &[4, 10, 1, 0, 0x1f, 0x19, 0, 1, 4, 0x25, 0, 1],
+        );
+        expect_event(&mut adapter, &[0x0f, 4, 2, 1, 0x09, 0x04]);
+
+        adapter.submit_command(&[3, 0x0c, 0]).unwrap();
+        expect_event(&mut adapter, &[0x0e, 4, 1, 3, 0x0c, 0]);
+        assert_eq!(adapter.bt_dinf()[0], 2);
+
+        adapter.submit_command(&scan).unwrap();
+        expect_next_event(&mut adapter, &scan_reply);
+        assert!(adapter.set_remote_enabled(1, false));
+        expect_event(
+            &mut adapter,
+            &[4, 10, 1, 0, 0x1f, 0x19, 0, 3, 4, 0x25, 0, 1],
+        );
+        adapter.close_transport();
+        assert_eq!(adapter.bt_dinf()[0], 1);
+        assert_eq!(adapter.read_event(&mut [0; 16]), Ok(None));
     }
 
     #[test]
