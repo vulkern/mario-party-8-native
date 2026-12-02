@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use wii_ppc_rust::{Error, translate};
+use wii_ppc_rust::{Error, translate, translate_dol};
 
 const BASE: u32 = 0x8000_4000;
 
@@ -351,6 +351,28 @@ fn generated_rust_executes_a_synthetic_region() {
         String::from_utf8_lossy(&link.stderr)
     );
 
+    let budget_words: Vec<_> = (0..80)
+        .map(|index| d(36, 3, 0, 0x200 + 4 * index))
+        .collect();
+    let budget_text = encode(&budget_words);
+    let budget_base = BASE + 0xf00;
+    let mut budget_image = vec![0; 0x100];
+    for (field, value) in [
+        (0x00, 0x100),
+        (0x48, budget_base),
+        (0x90, budget_text.len() as u32),
+        (0xe0, budget_base),
+    ] {
+        budget_image[field..field + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    budget_image.extend_from_slice(&budget_text);
+    let budget_dol = mp8_disc::loader::Dol::parse(&budget_image).unwrap();
+    fs::write(
+        fixture.0.join("budget.rs"),
+        translate_dol(&budget_dol, &[]).unwrap(),
+    )
+    .unwrap();
+
     let executable = fixture
         .0
         .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
@@ -403,6 +425,7 @@ fn generated_rust_executes_a_synthetic_region() {
         r#"
 mod generated;
 mod linked;
+mod budget;
 
 #[derive(Default)]
 struct WiiCodeMap {
@@ -439,6 +462,116 @@ impl linked::Bus for WiiCodeMap {
         self.saved_pc = Some(value);
         true
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BudgetBus {
+    writes: Vec<(u32, u32)>,
+    restored: Vec<(u32, u32)>,
+    serviced: Vec<usize>,
+    external: bool,
+    decrementer: bool,
+    rejected_store: Option<u32>,
+}
+
+impl budget::Bus for BudgetBus {
+    fn external_interrupt_pending(&mut self) -> bool { self.external }
+    fn take_decrementer_interrupt(&mut self) -> bool { std::mem::take(&mut self.decrementer) }
+
+    fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
+        assert_eq!(bytes, 4);
+        match address {
+            0x500 | 0x900 => Some(0x7ce002a6 | (26 << 16)), // mfsrr0 r7
+            0x504 => Some(0x90e00600), // stw r7,0x600(0), acknowledge external IRQ
+            0x904 => Some(0x90e00604), // stw r7,0x604(0)
+            0x508 | 0x908 => Some(0x4c000064), // rfi
+            _ => None,
+        }
+    }
+
+    fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
+        assert_eq!(bytes, 4);
+        if self.rejected_store == Some(address) {
+            return false;
+        }
+        self.writes.push((address, value));
+        match address {
+            0x220 => self.decrementer = true,
+            0x2fc => {
+                self.external = true;
+                self.decrementer = true;
+            }
+            0x600 => self.external = false,
+            _ => {}
+        }
+        true
+    }
+
+    fn machine_state_changed(&mut self, state: &mut budget::State) {
+        self.restored.push((state.pc, state.msr));
+    }
+}
+
+fn run_budget_fixture(quantum: usize, rejected_store: Option<u32>) -> (budget::State, BudgetBus, budget::Exit, usize) {
+    let mut state = budget::State { pc: 0x80004f00, msr: 0x8030, ..Default::default() };
+    state.r[3] = 0x12345678;
+    let mut bus = BudgetBus { rejected_store, ..BudgetBus::default() };
+    let mut used = 0;
+    loop {
+        if used % 64 == 0 {
+            bus.serviced.push(used);
+        }
+        let granted = quantum.min(64 - used % 64);
+        let mut remaining = granted;
+        let exit = budget::run_with_bus_remaining(&mut state, &mut bus, &mut remaining);
+        used += granted - remaining;
+        if exit != budget::Exit::Budget {
+            return (state, bus, exit, used);
+        }
+        assert_eq!(remaining, 0);
+        assert!(used < 128);
+    }
+}
+
+fn budget_checks() {
+    let one = run_budget_fixture(1, None);
+    let batched = run_budget_fixture(64, None);
+    assert_eq!(one, batched);
+    let (state, bus, exit, used) = batched;
+    assert_eq!(exit, budget::Exit::Outside(0x80005040));
+    assert_eq!(used, 89); // 80 title instructions and three 3-instruction handlers.
+    assert_eq!(state.pc, 0x80005040);
+    assert_eq!(state.srr0, 0x80005000);
+    assert_eq!(bus.serviced, [0, 64]);
+    assert_eq!(bus.restored, [(0x80004f24, 0x8030), (0x80005000, 0x8030), (0x80005000, 0x8030)]);
+    assert_eq!(&bus.writes[8..11], &[(0x220, 0x12345678), (0x604, 0x80004f24), (0x224, 0x12345678)]);
+    let boundary = bus.writes.iter().position(|(address, _)| *address == 0x2fc).unwrap();
+    assert_eq!(&bus.writes[boundary..boundary + 4], &[
+        (0x2fc, 0x12345678), (0x600, 0x80005000), (0x604, 0x80005000), (0x300, 0x12345678),
+    ]);
+
+    let one = run_budget_fixture(1, Some(0x250));
+    let batched = run_budget_fixture(64, Some(0x250));
+    assert_eq!(one, batched);
+    assert_eq!(batched.2, budget::Exit::Memory { pc: 0x80004f50, address: 0x250, bytes: 4 });
+    assert_eq!(batched.3, 24); // The failing store consumed a compiled budget slot.
+
+    let mut state = linked::State { pc: 0x80004000, ..Default::default() };
+    let mut bus = WiiCodeMap::default();
+    let mut remaining = 64;
+    assert_eq!(linked::run_with_bus_remaining(&mut state, &mut bus, &mut remaining),
+        linked::Exit::Unsupported { pc: 0x80004004, word: 0x44000000 });
+    assert_eq!(remaining, 61); // An unsupported static arm uses no slot.
+
+    // A known instruction with an exhausted budget must not poll devices or
+    // enter a pending asynchronous vector before the next call.
+    state.pc = 0x80005008;
+    state.msr = 0x8030;
+    bus.interrupt = true;
+    remaining = 0;
+    assert_eq!(linked::run_with_bus_remaining(&mut state, &mut bus, &mut remaining), linked::Exit::Budget);
+    assert_eq!(state.pc, 0x80005008);
+    assert!(bus.interrupt);
 }
 mod devices;
 mod floats;
@@ -694,6 +827,7 @@ fn float_checks() {
 }
 
 fn main() {
+    budget_checks();
     float_checks();
     float_compare_checks();
     float_conversion_checks();
@@ -1202,6 +1336,7 @@ impl Drop for Fixture {
             "fixture.dol",
             "linked.rs",
             "linked.dol",
+            "budget.rs",
             "devices.rs",
             "floats.rs",
             "comparisons.rs",

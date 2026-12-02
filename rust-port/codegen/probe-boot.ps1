@@ -3,6 +3,8 @@ param(
     [string] $DolPath,
     [ValidateRange(1, 2147483647)]
     [int] $InstructionLimit = 1000000,
+    [ValidateRange(1, 64)]
+    [int] $PpcQuantum = 1,
     [string[]] $Root = @(),
     [string] $FontDirectory,
     [string] $DiscPath,
@@ -29,6 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $dol = (Get-Item -LiteralPath $DolPath).FullName
 $probeArgs = @()
+if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }

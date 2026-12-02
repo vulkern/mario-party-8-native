@@ -72,6 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut discovery = None;
     let mut stop = None;
     let mut trace_limit = None;
+    let mut ppc_quantum = 1;
     let mut boot_from_disc = false;
     let mut save_directory = None;
     let mut software_graphics = false;
@@ -139,6 +140,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 trace_limit = Some(count);
             }
+            [flag, size] if flag == "--ppc-quantum" => {
+                ppc_quantum = size.to_str().ok_or("expected a PowerPC quantum size")?.parse::<u64>()?;
+                if !(1..=64).contains(&ppc_quantum) {
+                    return Err("PowerPC quantum size must be between 1 and 64".into());
+                }
+            }
             _ => {
                 return Err(
                     "unknown probe option; see rust-port/codegen/README.md".into(),
@@ -181,8 +188,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
     let mut recent = VecDeque::with_capacity(trace_limit);
+    let precise_observation = capture_requested || discovery.is_some() || trace_limit != 0;
+    #[cfg(feature = "audio-output")]
+    let precise_observation = precise_observation || audio.is_some();
+    if precise_observation && ppc_quantum > 1 {
+        println!("PowerPC quantum set to one for precise tracing or host output");
+        ppc_quantum = 1;
+    }
 
-    for count in 0..limit {
+    let mut count = 0;
+    while count < limit {
         if count % 64 == 0 {
             bus.0.advance_dsp(8);
             bus.0.poll_wii_remotes();
@@ -206,7 +221,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .is_some_and(|vector| start_pc.wrapping_sub(vector) < 0x100);
             (code, in_vector)
         });
-        let exit = generated::run_with_bus(&mut state, &mut bus, 1);
+        let quantum = ppc_quantum.min(64 - count % 64).min(limit - count) as usize;
+        let mut remaining = quantum;
+        let exit = generated::run_with_bus_remaining(&mut state, &mut bus, &mut remaining);
+        let consumed = (quantum - remaining) as u64;
         #[cfg(feature = "audio-output")]
         if count % 1024 == 0
             && let Some(audio) = &mut audio
@@ -243,9 +261,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         if let Some(error) = bus.0.gx_decode_error() {
-            println!(
-                "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {error}"
-            );
+            if ppc_quantum == 1 {
+                println!("Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {error}");
+            } else {
+                println!("GX error in a batch starting at PowerPC PC {start_pc:#010x} after {count} slots: {error}");
+            }
             if trace_limit != 0 {
                 report_trace(&state, &recent);
             }
@@ -253,7 +273,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
         let reason = match exit {
-            Exit::Budget => continue,
+            Exit::Budget => {
+                if consumed == 0 {
+                    return Err("PowerPC execution made no progress".into());
+                }
+                count += consumed;
+                continue;
+            }
             Exit::Outside(address) => {
                 let code_address =
                     bus.code_address(address, state.instruction_relocation_enabled());
@@ -285,9 +311,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 format!("invalid quantization type {kind} in SPR {number}")
             }
         };
-        println!(
-            "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {reason}"
-        );
+        if ppc_quantum == 1 {
+            println!("Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {reason}");
+        } else {
+            println!("Stopped after {} PowerPC budget slots, PC {:#010x}: {reason}", count + consumed, state.pc);
+        }
         if trace_limit != 0 {
             report_trace(&state, &recent);
         }

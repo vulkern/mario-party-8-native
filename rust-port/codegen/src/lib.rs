@@ -168,7 +168,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
         }
     }
     dispatcher_end(&mut source);
-    writeln!(source, "#[allow(dead_code)]\npub fn run_with_bus(state: &mut State, bus: &mut impl Bus, mut budget: usize) -> Exit {{\n    let budget = &mut budget;\n    loop {{").unwrap();
+    write_run_start(&mut source);
     write_exception_dispatch(&mut source);
     writeln!(
         source,
@@ -197,14 +197,24 @@ fn module_header() -> String {
 
 fn module_start() -> String {
     let mut source = module_header();
-    source.push_str(concat!(
-        "\n#[allow(dead_code, unused_variables, unused_mut)]\n",
-        "pub fn run_with_bus(state: &mut State, bus: &mut impl Bus, mut budget: usize) -> Exit {\n",
-        "    let budget = &mut budget;\n    loop {\n",
-    ));
+    write_run_start(&mut source);
     write_exception_dispatch(&mut source);
     source.push_str("        match state.code_address(bus) {\n");
     source
+}
+
+fn write_run_start(source: &mut String) {
+    source.push_str(concat!(
+        "\n#[allow(dead_code)]\n",
+        "pub fn run_with_bus(state: &mut State, bus: &mut impl Bus, mut budget: usize) -> Exit {\n",
+        "    run_with_bus_remaining(state, bus, &mut budget)\n",
+        "}\n\n",
+        "/// Execute with an in/out instruction budget and report the unused slots on exit.\n",
+        "/// Budget slots are not a count of retired instructions when an operation faults.\n",
+        "#[allow(unused_variables, unused_mut)]\n",
+        "pub fn run_with_bus_remaining(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {\n",
+        "    loop {\n",
+    ));
 }
 
 fn write_exception_dispatch(source: &mut String) {

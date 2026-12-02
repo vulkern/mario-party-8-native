@@ -22,6 +22,9 @@ Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
+For headless performance comparisons, `-PpcQuantum 64` runs up to 64 PPC
+instructions per dispatch while preserving the device service schedule.
+Detailed tracing, frame capture and host audio keep single-instruction dispatch.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
@@ -54,8 +57,8 @@ Pass `-VirtualRemoteSlot @(1)` to exercise the virtual Wii Remote identity
 and Bluetooth connection for slot 1. Slots 1–4 are available. With `-Present`,
 the first selected slot uses the focused window's buttons, pointer and shake key
 once the guest establishes the Bluetooth HID transport.
-The probe translates, compiles and executes a bounded number of single-step
-calls, then prints the stop reason and guest PC. Its generated title code and
+The probe translates, compiles and executes within a bounded PowerPC budget,
+then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.
 
 Give the emitted `run` function the initial guest PC, registers, a mutable RAM
