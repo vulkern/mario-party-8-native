@@ -5,6 +5,7 @@ mod aram;
 mod audio_dma;
 mod audio_interface;
 mod boot_ffi;
+mod command_processor;
 mod disc_interface;
 mod dsp_control;
 mod dsp_mailbox;

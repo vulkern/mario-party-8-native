@@ -37,6 +37,14 @@ impl Default for ProcessorInterface {
 }
 
 impl ProcessorInterface {
+    pub(crate) fn fifo_window(&self) -> (u32, u32, u32) {
+        (self.fifo_start, self.fifo_end, self.fifo_write)
+    }
+
+    pub(crate) fn set_fifo_write(&mut self, pointer: u32) {
+        self.fifo_write = pointer & FIFO_ADDRESS_MASK;
+    }
+
     pub(crate) fn read_word(&self, address: u32) -> Option<u32> {
         Some(match address {
             FIFO_BASE => self.fifo_start,

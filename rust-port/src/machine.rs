@@ -7,6 +7,7 @@ use crate::TIME_BASE_HZ;
 use crate::aram::Aram;
 use crate::audio_dma::AudioDma;
 use crate::audio_interface::AudioInterface;
+use crate::command_processor::CommandProcessor;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
@@ -34,6 +35,7 @@ const L2_INVALIDATE_IN_PROGRESS: u32 = 1;
 const GQR0: u16 = 912;
 const GQR7: u16 = 919;
 const HID2: u16 = 920;
+const WPAR: u16 = 921;
 const HID2_LOCKED_CACHE_ENABLE: u32 = 1 << 28;
 const PI_CAUSE: u32 = 0x0c00_3000;
 const PI_MASK: u32 = 0x0c00_3004;
@@ -45,12 +47,15 @@ const PI_EXI: u32 = 1 << 4;
 const PI_DI: u32 = 1 << 2;
 const PI_VIDEO: u32 = 1 << 8;
 const PI_SERIAL: u32 = 1 << 3;
+const PI_GX: u32 = 1 << 11;
+const PI_FIFO_RESET: u32 = 0x0c00_3018;
 
 #[derive(Default)]
 pub struct BootMachine {
     pub ram: WiiRam,
     hid0: u32,
     hid2: u32,
+    wpar: u32,
     hid4: u32,
     l2cr: u32,
     bat: [u32; 32],
@@ -62,6 +67,7 @@ pub struct BootMachine {
     interrupt_sources: u32,
     interrupt_mask: u32,
     processor: ProcessorInterface,
+    gx: CommandProcessor,
     ipc: Ipc,
     ios: Option<Ios>,
     memory_interface: MemoryInterface,
@@ -121,6 +127,9 @@ impl BootMachine {
     /// Route CPU reads to RAM or the implemented Wii device registers.
     pub fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         let physical = address & 0x3fff_ffff;
+        if let Some(register) = CommandProcessor::register(physical) {
+            return self.gx.read(register, bytes);
+        }
         if let Some(register) = VideoInterface::offset(physical) {
             return self.video.read(register, bytes, self.host_time_base());
         }
@@ -184,6 +193,15 @@ impl BootMachine {
 
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
+        if let Some(register) = CommandProcessor::register(physical) {
+            return self.gx.write(register, bytes, value);
+        }
+        if CommandProcessor::is_pipe(physical) {
+            return bytes <= 4
+                && self
+                    .gx
+                    .write_pipe(bytes, u64::from(value), &mut self.processor, &mut self.ram);
+        }
         if (0x0c00_5030..=0x0c00_503a).contains(&physical) {
             self.advance_audio_dma();
             return self
@@ -234,6 +252,11 @@ impl BootMachine {
         match (bytes, physical) {
             (4, PI_CAUSE) => self.interrupt_sources &= !value,
             (4, PI_MASK) => self.interrupt_mask = value,
+            (4, PI_FIFO_RESET) => {
+                if value & 1 != 0 {
+                    self.gx.reset_fifo();
+                }
+            }
             (4, physical) if self.processor.write_word(physical, value) => {}
             (2, DSP_CONTROL) => {
                 self.advance_audio_dma();
@@ -268,6 +291,9 @@ impl BootMachine {
     pub fn write_wide(&mut self, address: u32, bytes: u8, value: u64) -> bool {
         if bytes <= 4 {
             self.write(address, bytes, value as u32)
+        } else if CommandProcessor::is_pipe(address & 0x3fff_ffff) {
+            self.gx
+                .write_pipe(bytes, value, &mut self.processor, &mut self.ram)
         } else {
             self.ram.write_wide(address, bytes, value)
         }
@@ -320,11 +346,19 @@ impl BootMachine {
         if self.serial.interrupt_pending() {
             sources |= PI_SERIAL;
         }
+        if self.gx.interrupt_pending() {
+            sources |= PI_GX;
+        }
         sources
     }
 
     pub fn signal_dsp_interrupt(&mut self, source: DspInterrupt) {
         self.dsp.signal(source);
+    }
+
+    /// Fetch the next GX FIFO burst while the command processor is enabled.
+    pub fn take_gx_fifo_burst(&mut self) -> Option<[u8; 32]> {
+        self.gx.take_burst(&mut self.ram)
     }
 
     /// The DSP ROM accepted a program upload and is waiting for the DSP core to run it.
@@ -392,6 +426,7 @@ impl BootMachine {
             SPRG0..=SPRG3 => Some(self.scratch[usize::from(number - SPRG0)]),
             HID0 => Some(self.hid0),
             HID2 => Some(self.hid2),
+            WPAR => Some(self.wpar | u32::from(self.gx.gather_pending())),
             HID4 => Some(self.hid4),
             L2CR => Some(self.l2cr),
             936..=942 => Some(self.performance[usize::from(number - 936)]),
@@ -411,6 +446,10 @@ impl BootMachine {
             SPRG0..=SPRG3 => self.scratch[usize::from(number - SPRG0)] = value,
             HID0 => self.hid0 = value,
             HID2 => self.hid2 = value,
+            WPAR => {
+                self.wpar = value & !31;
+                self.gx.reset_gather_pipe();
+            }
             HID4 => self.hid4 = value,
             // RAM is coherent in the boot machine, so invalidation completes
             // immediately and the read-only busy bit stays clear.
@@ -475,6 +514,71 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gx_gather_pipe_transfers_two_bursts_and_wraps_the_linked_fifo() {
+        let mut machine = BootMachine::default();
+        let cp = 0xcc00_0000;
+        let pi = 0xcc00_3000;
+        let pipe = 0xcc00_8000;
+        for (register, value) in [(0x0c, 0x1000), (0x10, 0x1020), (0x14, 0x1000)] {
+            assert!(machine.write(pi + register, 4, value));
+        }
+        for (register, value) in [
+            (0x20, 0x1000),
+            (0x24, 0x1020),
+            (0x28, 64),
+            (0x34, 0x1000),
+            (0x38, 0x1000),
+        ] {
+            assert!(machine.write(cp + register, 2, value));
+        }
+        assert!(machine.write(pi + 4, 4, 1 << 11));
+        assert!(machine.write(cp + 2, 2, 0x15));
+        assert!(machine.write(pipe, 1, 0xaa));
+        assert_eq!(machine.read_spr(921), Some(1));
+        assert!(machine.write_spr(921, 0x0c00_8000));
+        assert_eq!(machine.read_spr(921), Some(0x0c00_8000));
+
+        for word in [0x0123_4567_89ab_cdefu64, 0xffee_ddcc_bbaa_9988] {
+            for _ in 0..4 {
+                assert!(machine.write_wide(pipe, 8, word));
+            }
+        }
+        assert_eq!(machine.read(pi + 0x14, 4), Some(0x1000));
+        assert_eq!(machine.read(cp + 0x30, 2), Some(64));
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(
+            machine.take_gx_fifo_burst(),
+            Some(
+                0x0123_4567_89ab_cdefu64
+                    .to_be_bytes()
+                    .repeat(4)
+                    .try_into()
+                    .unwrap()
+            )
+        );
+        assert_eq!(machine.read(cp + 0x38, 2), Some(0x1020));
+        assert!(machine.write(cp + 0x3c, 2, 0x1020));
+        assert!(machine.write(cp + 2, 2, 0x33));
+        assert_eq!(machine.read(cp, 2), Some(0x1d));
+        assert!(machine.take_gx_fifo_burst().is_none());
+        assert!(machine.write(cp + 2, 2, 0x15));
+        assert_eq!(
+            machine.take_gx_fifo_burst(),
+            Some(
+                0xffee_ddcc_bbaa_9988u64
+                    .to_be_bytes()
+                    .repeat(4)
+                    .try_into()
+                    .unwrap()
+            )
+        );
+        assert_eq!(machine.read(cp + 0x38, 2), Some(0x1000));
+        assert!(machine.write(cp + 4, 2, 1));
+        assert!(!machine.external_interrupt_pending());
+        assert_eq!(machine.read(cp, 2), Some(0x0c));
+    }
 
     #[test]
     fn exception_scratch_registers_are_independent() {
