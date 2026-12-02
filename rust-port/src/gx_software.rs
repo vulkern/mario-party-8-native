@@ -4,7 +4,7 @@
 use crate::{
     gx_framebuffer::quantize_rgba6,
     gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
-    gx_texture::{GxRgba8Texture, GxTexCoord0, GxTextureError},
+    gx_texture::{GxTexCoord0, GxTexture, GxTextureError},
     gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
 };
 
@@ -93,7 +93,7 @@ struct RasterSource {
 
 struct RasterTexture<'a> {
     layout: GxTexCoord0,
-    image: GxRgba8Texture<'a>,
+    image: GxTexture<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -256,7 +256,7 @@ impl<'a> DrawState<'a> {
                 .ok_or("GX software texture requires guest RAM")?;
             Some(RasterTexture {
                 layout: GxTexCoord0::from_state(bp, xf)?,
-                image: GxRgba8Texture::from_bp(bp, 0, ram).map_err(GxTextureError::message)?,
+                image: GxTexture::from_bp(bp, 0, ram).map_err(GxTextureError::message)?,
             })
         } else {
             None

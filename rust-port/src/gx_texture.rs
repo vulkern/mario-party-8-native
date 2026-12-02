@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only RGBA8 sampling for an unfiltered, RAM-backed GX texture unit.
+//! Read-only sampling of tiled, unpaletted textures from a RAM-backed GX unit.
 //!
 //! The tiled layout and sampler conventions are documented by Dolphin's
 //! [texel decoder](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureDecoder_Common.cpp)
@@ -9,10 +9,84 @@ use std::fmt;
 
 use crate::memory::WiiRam;
 
-const RGBA8_FORMAT: u8 = 6;
-const TILE_WIDTH: usize = 4;
 const PLANE_BYTES: usize = 32;
-const TILE_BYTES: usize = 2 * PLANE_BYTES;
+
+#[derive(Clone, Copy)]
+enum TextureFormat {
+    I4,
+    I8,
+    Rgb565,
+    Rgb5A3,
+    Rgba8,
+}
+
+impl TextureFormat {
+    fn from_bp(format: u8) -> Result<Self, GxTextureError> {
+        match format {
+            0 => Ok(Self::I4),
+            1 => Ok(Self::I8),
+            4 => Ok(Self::Rgb565),
+            5 => Ok(Self::Rgb5A3),
+            6 => Ok(Self::Rgba8),
+            _ => Err(GxTextureError::Format(format)),
+        }
+    }
+
+    // Log2 width, log2 height and byte length of a complete tile.
+    fn tile_layout(self) -> (usize, usize, usize) {
+        match self {
+            Self::I4 => (3, 3, 32),
+            Self::I8 => (3, 2, 32),
+            Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
+            Self::Rgba8 => (2, 2, 64),
+        }
+    }
+
+    fn decode(self, tile: &[u8], index: usize) -> [u8; 4] {
+        let expand_5 = |value: u16| ((value << 3) | (value >> 2)) as u8;
+        match self {
+            Self::I4 => {
+                let shift = 4 * (1 - index % 2);
+                let intensity = ((tile[index / 2] >> shift) & 15) * 17;
+                [intensity; 4]
+            }
+            Self::I8 => [tile[index]; 4],
+            Self::Rgb565 | Self::Rgb5A3 => {
+                let word = u16::from_be_bytes([tile[2 * index], tile[2 * index + 1]]);
+                if matches!(self, Self::Rgb565) {
+                    let green = (word >> 5) & 63;
+                    [
+                        expand_5(word >> 11),
+                        ((green << 2) | (green >> 4)) as u8,
+                        expand_5(word & 31),
+                        255,
+                    ]
+                } else if word & 0x8000 != 0 {
+                    [
+                        expand_5((word >> 10) & 31),
+                        expand_5((word >> 5) & 31),
+                        expand_5(word & 31),
+                        255,
+                    ]
+                } else {
+                    let nibble = |shift: usize| (((word >> shift) & 15) * 17) as u8;
+                    let alpha = (word >> 12) as u8;
+                    [
+                        nibble(8),
+                        nibble(4),
+                        nibble(0),
+                        (alpha << 5) | (alpha << 2) | (alpha >> 1),
+                    ]
+                }
+            }
+            Self::Rgba8 => {
+                let ar = index * 2;
+                let gb = ar + PLANE_BYTES;
+                [tile[ar + 1], tile[gb], tile[gb + 1], tile[ar]]
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GxTextureError {
@@ -28,7 +102,7 @@ impl GxTextureError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::TextureUnit(_) => "GX texture unit exceeds BP range",
-            Self::Format(_) => "GX texture sampler requires RGBA8",
+            Self::Format(_) => "unsupported GX texture format",
             Self::WrapMode => "GX texture sampler requires clamp on both axes",
             Self::Filter => {
                 "GX texture sampler requires nearest filtering without mipmaps or anisotropy"
@@ -57,14 +131,21 @@ impl std::error::Error for GxTextureError {}
 
 /// A level-zero texture view, including the final padded tile on each axis.
 /// The RAM borrow covers the draw, so its image cannot change while sampling.
-pub struct GxRgba8Texture<'a> {
+pub struct GxTexture<'a> {
     bytes: &'a [u8],
+    format: TextureFormat,
     width: usize,
     height: usize,
     tiles_per_row: usize,
+    tile_x_shift: usize,
+    tile_y_shift: usize,
+    tile_bytes: usize,
 }
 
-impl<'a> GxRgba8Texture<'a> {
+/// The name originally used when the sampler supported only RGBA8.
+pub type GxRgba8Texture<'a> = GxTexture<'a>;
+
+impl<'a> GxTexture<'a> {
     /// Validate the unit's complete base image before accessing any texels.
     pub fn from_bp(bp: &[u32; 256], unit: u8, ram: &'a WiiRam) -> Result<Self, GxTextureError> {
         if unit >= 8 {
@@ -82,14 +163,12 @@ impl<'a> GxRgba8Texture<'a> {
             return Err(GxTextureError::ManualTextureMemory);
         }
         let image = bp[0x88 + unit_offset];
-        let format = ((image >> 20) & 15) as u8;
-        if format != RGBA8_FORMAT {
-            return Err(GxTextureError::Format(format));
-        }
+        let format = TextureFormat::from_bp(((image >> 20) & 15) as u8)?;
+        let (tile_x_shift, tile_y_shift, tile_bytes) = format.tile_layout();
         let width = (image & 0x3ff) as usize + 1;
         let height = ((image >> 10) & 0x3ff) as usize + 1;
-        let tiles_per_row = width.div_ceil(TILE_WIDTH);
-        let byte_count = tiles_per_row * height.div_ceil(TILE_WIDTH) * TILE_BYTES;
+        let tiles_per_row = width.div_ceil(1 << tile_x_shift);
+        let byte_count = tiles_per_row * height.div_ceil(1 << tile_y_shift) * tile_bytes;
         let address = (bp[0x94 + unit_offset] & 0x00ff_ffff) << 5;
         let bytes = ram
             .read_bytes(address, byte_count)
@@ -99,9 +178,13 @@ impl<'a> GxRgba8Texture<'a> {
             })?;
         Ok(Self {
             bytes,
+            format,
             width,
             height,
             tiles_per_row,
+            tile_x_shift,
+            tile_y_shift,
+            tile_bytes,
         })
     }
 
@@ -109,16 +192,13 @@ impl<'a> GxRgba8Texture<'a> {
     pub fn sample_nearest(&self, s: i32, t: i32) -> [u8; 4] {
         let x = (s >> 7).clamp(0, self.width as i32 - 1) as usize;
         let y = (t >> 7).clamp(0, self.height as i32 - 1) as usize;
-        let tile = (y / TILE_WIDTH) * self.tiles_per_row + (x / TILE_WIDTH);
-        let texel = (y % TILE_WIDTH) * TILE_WIDTH + (x % TILE_WIDTH);
-        let ar = tile * TILE_BYTES + texel * 2;
-        let gb = ar + PLANE_BYTES;
-        [
-            self.bytes[ar + 1],
-            self.bytes[gb],
-            self.bytes[gb + 1],
-            self.bytes[ar],
-        ]
+        let tile = (y >> self.tile_y_shift) * self.tiles_per_row + (x >> self.tile_x_shift);
+        let in_tile_x = x & ((1 << self.tile_x_shift) - 1);
+        let in_tile_y = y & ((1 << self.tile_y_shift) - 1);
+        let texel = (in_tile_y << self.tile_x_shift) | in_tile_x;
+        let start = tile * self.tile_bytes;
+        self.format
+            .decode(&self.bytes[start..start + self.tile_bytes], texel)
     }
 }
 
@@ -203,6 +283,63 @@ mod tests {
     const ADDRESS: u32 = 0x2000;
 
     #[test]
+    fn decodes_i4_and_i8_with_their_distinct_tile_heights() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 128).unwrap();
+        bytes.fill(0xee);
+        for (offset, byte) in [
+            (0, 0x2d),
+            (1, 55),
+            (4, 0xba),
+            (8, 91),
+            (32, 0x34),
+            (64, 0x78),
+            (96, 0x6f),
+        ] {
+            bytes[offset] = byte;
+        }
+        let mut bp = [0; 256];
+        bp[0x94] = ADDRESS >> 5;
+        for (format, height, expected) in [
+            (0, 9, [34, 221, 187, 51, 119, 102]),
+            (1, 5, [45, 55, 91, 52, 120, 111]),
+        ] {
+            bp[0x88] = (format << 20) | ((height - 1) << 10) | 8;
+            let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+            let coords = [
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (8, 0),
+                (0, height - 1),
+                (8, height - 1),
+            ];
+            for ((x, y), gray) in coords.into_iter().zip(expected) {
+                assert_eq!(texture.sample_nearest(x << 7, (y << 7) as i32), [gray; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_big_endian_rgb565_and_both_rgb5a3_layouts() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 64).unwrap();
+        bytes[..2].copy_from_slice(&[0x6c, 0xe3]);
+        bytes[2..4].copy_from_slice(&[0xe4, 0xa9]);
+        bytes[32..34].copy_from_slice(&[0x5a, 0x3c]); // First pixel of the second 4×4 tile.
+        let mut bp = [0; 256];
+        bp[0x94] = ADDRESS >> 5;
+        bp[0x88] = (4 << 20) | 4;
+        let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(texture.sample_nearest(0, 0), [107, 158, 24, 255]);
+
+        bp[0x88] = (5 << 20) | 4;
+        let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(texture.sample_nearest(128, 0), [206, 41, 74, 255]);
+        assert_eq!(texture.sample_nearest(4 << 7, 0), [170, 51, 204, 182]);
+    }
+
+    #[test]
     fn reads_both_rgba8_planes_across_padded_tiles_and_clamps_to_valid_texels() {
         let mut ram = WiiRam::default();
         let bytes = ram.dma_bytes(ADDRESS, 256).unwrap();
@@ -222,7 +359,7 @@ mod tests {
         let mut bp = [0; 256];
         bp[0x88] = (6 << 20) | (4 << 10) | 4; // 5×5 pixels, four tiles.
         bp[0x94] = ADDRESS >> 5;
-        let texture = GxRgba8Texture::from_bp(&bp, 0, &ram).unwrap();
+        let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
         assert_eq!(texture.sample_nearest(127, 0), [11, 22, 33, 44]);
         assert_eq!(texture.sample_nearest(128, 0), [16, 27, 38, 49]);
         assert_eq!(texture.sample_nearest(3 << 7, 1 << 7), [1, 2, 3, 4]);
@@ -241,10 +378,10 @@ mod tests {
         let mut bp = [0; 256];
         bp[0xab] = 6 << 20;
         bp[0xb7] = address >> 5;
-        let texture = GxRgba8Texture::from_bp(&bp, 7, &ram).unwrap();
+        let texture = GxTexture::from_bp(&bp, 7, &ram).unwrap();
         assert_eq!(texture.sample_nearest(0, 0), [25, 50, 100, 75]);
         assert!(matches!(
-            GxRgba8Texture::from_bp(&bp, 8, &ram),
+            GxTexture::from_bp(&bp, 8, &ram),
             Err(GxTextureError::TextureUnit(8))
         ));
     }
@@ -256,35 +393,37 @@ mod tests {
         bp[0x88] = 6 << 20; // Even a 1×1 image requires a complete tile.
         bp[0x94] = 0x017f_ffe0 >> 5;
         assert!(matches!(
-            GxRgba8Texture::from_bp(&bp, 0, &ram),
+            GxTexture::from_bp(&bp, 0, &ram),
             Err(GxTextureError::UnmappedImage {
                 address: 0x017f_ffe0,
                 bytes: 64
             })
         ));
+        bp[0x88] = 0; // A complete padded I4 tile is 32 bytes and fits here.
+        assert!(GxTexture::from_bp(&bp, 0, &ram).is_ok());
         bp[0x94] = ADDRESS >> 5;
         bp[0x88] = 14 << 20;
         assert!(matches!(
-            GxRgba8Texture::from_bp(&bp, 0, &ram),
+            GxTexture::from_bp(&bp, 0, &ram),
             Err(GxTextureError::Format(14))
         ));
         bp[0x88] = 6 << 20;
         bp[0x80] = 1;
         assert!(matches!(
-            GxRgba8Texture::from_bp(&bp, 0, &ram),
+            GxTexture::from_bp(&bp, 0, &ram),
             Err(GxTextureError::WrapMode)
         ));
         for filter in [1 << 4, 1 << 5, 1 << 7, 1 << 19] {
             bp[0x80] = filter;
             assert!(matches!(
-                GxRgba8Texture::from_bp(&bp, 0, &ram),
+                GxTexture::from_bp(&bp, 0, &ram),
                 Err(GxTextureError::Filter)
             ));
         }
         bp[0x80] = 0;
         bp[0x8c] = 1 << 21;
         assert!(matches!(
-            GxRgba8Texture::from_bp(&bp, 0, &ram),
+            GxTexture::from_bp(&bp, 0, &ram),
             Err(GxTextureError::ManualTextureMemory)
         ));
     }
