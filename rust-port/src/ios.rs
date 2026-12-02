@@ -8,7 +8,8 @@ use crate::ipc::Ipc;
 use crate::memory::{WiiRam, contains};
 use crate::nand_save::{NandSave, SaveAttributes, SaveError, SaveMetadata};
 use crate::sysconf;
-use crate::wii_bluetooth::{CommandError, MAX_COMMAND_LEN, WiiBluetooth};
+use crate::wii_bluetooth::{AclSubmitError, CommandError, MAX_COMMAND_LEN, WiiBluetooth};
+use crate::wii_bluetooth_acl::MAX_FRAME_LEN;
 
 const OPEN: u32 = 1;
 const CLOSE: u32 = 2;
@@ -57,6 +58,7 @@ const USB_INTERRUPT: u32 = 2;
 const USB_HCI_COMMAND_OUT: u32 = 0x20;
 const USB_HCI_EVENT_IN: u32 = 0x81;
 const USB_ACL_DATA_IN: u32 = 0x82;
+const USB_ACL_DATA_OUT: u32 = 0x02;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Device {
@@ -121,7 +123,7 @@ impl Ios {
             return false;
         }
         self.sysconf = None;
-        self.finish_bluetooth_interrupt(ipc, ram, None);
+        self.finish_bluetooth_reads(ipc, ram, None);
         true
     }
 
@@ -404,42 +406,76 @@ impl Ios {
                         }
                     });
                 }
-                self.finish_bluetooth_interrupt(ipc, ram, Some(request));
+                self.finish_bluetooth_reads(ipc, ram, Some(request));
                 Some(length)
             }
-            Some(USB_INTERRUPT) => self.bluetooth_receive(ram, request, USB_HCI_EVENT_IN),
-            Some(USB_BULK) => self.bluetooth_receive(ram, request, USB_ACL_DATA_IN),
+            Some(op @ (USB_INTERRUPT | USB_BULK)) => {
+                let Some((endpoint, data)) = usb_data_buffer(ram, request) else {
+                    return Some(INVALID);
+                };
+                match (op, endpoint) {
+                    (USB_INTERRUPT, USB_HCI_EVENT_IN) => {
+                        self.bluetooth_receive(ram, request, data, true)
+                    }
+                    (USB_BULK, USB_ACL_DATA_IN) => {
+                        self.bluetooth_receive(ram, request, data, false)
+                    }
+                    (USB_BULK, USB_ACL_DATA_OUT) => {
+                        if data.size > MAX_FRAME_LEN {
+                            return Some(INVALID);
+                        }
+                        let Some(packet) = ram.read_bytes(data.address, data.size) else {
+                            return Some(INVALID);
+                        };
+                        let result = match self.bluetooth.submit_acl(packet) {
+                            Ok(()) => data.size as i32,
+                            Err(AclSubmitError::InvalidPacket) => return Some(INVALID),
+                            Err(AclSubmitError::EventQueueFull) => return Some(QUEUE_FULL),
+                        };
+                        self.finish_bluetooth_reads(ipc, ram, Some(request));
+                        Some(result)
+                    }
+                    _ => Some(INVALID),
+                }
+            }
             _ => Some(INVALID),
         }
     }
 
-    fn finish_bluetooth_interrupt(
+    fn finish_bluetooth_reads(
         &mut self,
         ipc: &mut Ipc,
         ram: &mut WiiRam,
         current_request: Option<u32>,
     ) {
-        let Some(armed) = self.bluetooth_interrupt else {
-            return;
-        };
-        let result = if current_request
-            .is_some_and(|request| armed.output.overlaps(Buffer::request(request)))
-        {
-            Some(INVALID)
-        } else {
-            deliver_bluetooth_event(&mut self.bluetooth, ram, armed.output)
-        };
-        if let Some(result) = result {
-            self.bluetooth_interrupt = None;
-            complete(ipc, ram, armed.request, IOCTLV, result);
+        for (pending, wants_event) in [
+            (&mut self.bluetooth_interrupt, true),
+            (&mut self.bluetooth_acl_in, false),
+        ] {
+            let Some(armed) = *pending else {
+                continue;
+            };
+            let result = if current_request
+                .is_some_and(|request| armed.output.overlaps(Buffer::request(request)))
+            {
+                Some(INVALID)
+            } else {
+                deliver_bluetooth_data(&mut self.bluetooth, ram, armed.output, wants_event)
+            };
+            if let Some(result) = result {
+                *pending = None;
+                complete(ipc, ram, armed.request, IOCTLV, result);
+            }
         }
     }
 
-    fn bluetooth_receive(&mut self, ram: &mut WiiRam, request: u32, endpoint: u32) -> Option<i32> {
-        let Some(output) = usb_receive_buffer(ram, request, endpoint) else {
-            return Some(INVALID);
-        };
-        let wants_event = endpoint == USB_HCI_EVENT_IN;
+    fn bluetooth_receive(
+        &mut self,
+        ram: &mut WiiRam,
+        request: u32,
+        output: Buffer,
+        wants_event: bool,
+    ) -> Option<i32> {
         let (pending, other) = if wants_event {
             (&mut self.bluetooth_interrupt, self.bluetooth_acl_in)
         } else {
@@ -452,8 +488,7 @@ impl Ios {
         if other.is_some_and(|other| transfer.overlaps(other)) {
             return Some(INVALID);
         }
-        if wants_event
-            && let Some(result) = deliver_bluetooth_event(&mut self.bluetooth, ram, output)
+        if let Some(result) = deliver_bluetooth_data(&mut self.bluetooth, ram, output, wants_event)
         {
             return Some(result);
         }
@@ -690,13 +725,12 @@ fn usb_command_packet(ram: &WiiRam, request: u32) -> Option<&[u8]> {
     ram.read_bytes(data.address, data.size)
 }
 
-fn usb_receive_buffer(ram: &WiiRam, request: u32, expected_endpoint: u32) -> Option<Buffer> {
+fn usb_data_buffer(ram: &WiiRam, request: u32) -> Option<(u32, Buffer)> {
     let [Some(endpoint), Some(length), Some(output)] = vectors(ram, request, 2)? else {
         return None;
     };
     if endpoint.size != 1
         || length.size != 2
-        || ram.read(endpoint.address, 1)? != expected_endpoint
         || output.size == 0
         || output.size != ram.read(length.address, 2)? as usize
     {
@@ -708,21 +742,25 @@ fn usb_receive_buffer(ram: &WiiRam, request: u32, expected_endpoint: u32) -> Opt
         address: ram.read(request + 24, 4)?,
         size: 3 * 8,
     };
-    (!output.overlaps(header) && !output.overlaps(vector_table)).then_some(output)
+    (!output.overlaps(header) && !output.overlaps(vector_table))
+        .then_some((ram.read(endpoint.address, 1)?, output))
 }
 
-fn deliver_bluetooth_event(
+fn deliver_bluetooth_data(
     device: &mut WiiBluetooth,
     ram: &mut WiiRam,
     output: Buffer,
+    wants_event: bool,
 ) -> Option<i32> {
     let Some(output) = output.output(ram, output.size) else {
         return Some(INVALID);
     };
-    match device.read_event(output) {
-        Ok(result) => result.map(|length| length as i32),
-        Err(_) => Some(INVALID),
-    }
+    let result = if wants_event {
+        device.read_event(output).map_err(|_| INVALID)
+    } else {
+        device.read_acl(output).map_err(|_| INVALID)
+    };
+    result.map_or_else(Some, |length| length.map(|length| length as i32))
 }
 
 // None denotes a directory. These entries are virtual, with read-only system data.
@@ -1222,6 +1260,138 @@ mod tests {
         assert!(ram.write(0x1b80, 1, USB_ACL_DATA_IN));
         assert!(ram.write(0x1b84, 2, size));
         [IOCTLV, 0, fd, USB_BULK, 2, 1, table, 0]
+    }
+
+    fn bluetooth_acl_out(ram: &mut WiiRam, fd: u32, packet: &[u8]) -> [u32; 8] {
+        let table = 0x1d00;
+        write_words(
+            ram,
+            table,
+            &[0x1d80, 1, 0x1d84, 2, 0x1e00, packet.len() as u32],
+        );
+        assert!(ram.write(0x1d80, 1, USB_ACL_DATA_OUT));
+        assert!(ram.write(0x1d84, 2, packet.len() as u32));
+        ram.dma_bytes(0x1e00, packet.len())
+            .unwrap()
+            .copy_from_slice(packet);
+        [IOCTLV, 0, fd, USB_BULK, 2, 1, table, 0]
+    }
+
+    #[test]
+    fn bluetooth_acl_delivers_real_l2cap_control_signaling_only_after_matching_responses() {
+        let mut machine = BootMachine::default();
+        assert!(machine.set_wii_remote_enabled(0, true));
+        let fd = open_bluetooth(&mut machine);
+        let control_request = 0x1400;
+        let interrupt_request = 0x1800;
+        let bulk_in_request = 0x1840;
+        let bulk_out_request = 0x1860;
+        let interrupt = bluetooth_interrupt(&mut machine.ram, fd, 0x1a00, 32);
+        let bulk_in = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
+        send_ipc(&mut machine, bulk_in_request, &bulk_in);
+
+        let policy_bytes = [0x0d, 0x08, 4, 0, 1, 0x0f, 0];
+        let policy = bluetooth_control(&mut machine.ram, fd, &policy_bytes);
+        assert_eq!(submit_ipc(&mut machine, control_request, &policy), 7);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 8);
+        assert_eq!(
+            machine.ram.read_bytes(0x1a00, 8).unwrap(),
+            &[0x0e, 6, 1, 0x0d, 8, 2, 0, 1]
+        );
+        assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
+
+        let scan = bluetooth_control(&mut machine.ram, fd, &[0x1a, 0x0c, 1, 2]);
+        assert_eq!(submit_ipc(&mut machine, control_request, &scan), 4);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 6);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 12);
+        let accept = bluetooth_control(&mut machine.ram, fd, &[9, 4, 7, 1, 0, 0x1f, 0x19, 0, 0, 0]);
+        assert_eq!(submit_ipc(&mut machine, control_request, &accept), 10);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 6);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 13);
+
+        let invalid_policy = bluetooth_control(&mut machine.ram, fd, &[0x0d, 8, 4, 0, 1, 0x10, 0]);
+        assert_eq!(
+            submit_ipc(&mut machine, control_request, &invalid_policy),
+            7
+        );
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 8);
+        assert_eq!(machine.ram.read(0x1a05, 1), Some(0x12));
+        assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
+
+        let policy = bluetooth_control(&mut machine.ram, fd, &policy_bytes);
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        send_ipc(&mut machine, control_request, &policy);
+        assert_eq!(read_ipc_reply(&mut machine, interrupt_request, IOCTLV), 8);
+        assert_eq!(read_ipc_reply(&mut machine, bulk_in_request, IOCTLV), 16);
+        assert_eq!(read_ipc_reply(&mut machine, control_request, IOCTLV), 7);
+        assert_eq!(
+            machine.ram.read_bytes(0x1c00, 16).unwrap(),
+            &[0, 0x21, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 0x11, 0, 0x40, 0]
+        );
+
+        assert_eq!(submit_ipc(&mut machine, control_request, &policy), 7);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 8);
+        let read_policy = bluetooth_control(&mut machine.ram, fd, &[0x0c, 8, 2, 0, 1]);
+        assert_eq!(submit_ipc(&mut machine, control_request, &read_policy), 5);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 10);
+        assert_eq!(
+            machine.ram.read_bytes(0x1a00, 10).unwrap(),
+            &[0x0e, 8, 1, 0x0c, 8, 0, 0, 1, 0x0f, 0]
+        );
+
+        let mut response = [
+            0, 0x21, 16, 0, 12, 0, 1, 0, 3, 0x55, 8, 0, 0x50, 0, 0x40, 0, 0, 0, 0, 0,
+        ];
+        let wrong_id = bluetooth_acl_out(&mut machine.ram, fd, &response);
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        assert_eq!(
+            submit_ipc(&mut machine, bulk_out_request, &wrong_id),
+            INVALID
+        );
+        assert_eq!(machine.ram.read(interrupt_request, 4), Some(IOCTLV));
+
+        let short = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 8);
+        machine.ram.dma_bytes(0x1c00, 32).unwrap().fill(0xcc);
+        send_ipc(&mut machine, bulk_in_request, &short);
+        response[9] = 1;
+        response[16] = 1;
+        response[18] = 1;
+        let pending = bluetooth_acl_out(&mut machine.ram, fd, &response);
+        send_ipc(&mut machine, bulk_out_request, &pending);
+        assert_eq!(read_ipc_reply(&mut machine, interrupt_request, IOCTLV), 7);
+        assert_eq!(read_ipc_reply(&mut machine, bulk_out_request, IOCTLV), 20);
+        assert_eq!(
+            machine.ram.read_bytes(0x1a00, 7).unwrap(),
+            &[0x13, 5, 1, 0, 1, 1, 0]
+        );
+        assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
+        assert_eq!(machine.ram.read_bytes(0x1c00, 32).unwrap(), &[0xcc; 32]);
+
+        response[16] = 0;
+        response[18] = 0;
+        let accepted = bluetooth_acl_out(&mut machine.ram, fd, &response);
+        send_ipc(&mut machine, bulk_out_request, &accepted);
+        assert_eq!(
+            read_ipc_reply(&mut machine, bulk_in_request, IOCTLV),
+            INVALID
+        );
+        assert_eq!(read_ipc_reply(&mut machine, bulk_out_request, IOCTLV), 20);
+        assert_eq!(machine.ram.read_bytes(0x1c00, 32).unwrap(), &[0xcc; 32]);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 7);
+        let bulk_in = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
+        assert_eq!(submit_ipc(&mut machine, bulk_in_request, &bulk_in), 16);
+        assert_eq!(
+            machine.ram.read_bytes(0x1c00, 16).unwrap(),
+            &[0, 0x21, 12, 0, 8, 0, 1, 0, 4, 2, 4, 0, 0x50, 0, 0, 0]
+        );
+
+        let reset = bluetooth_control(&mut machine.ram, fd, &[3, 0x0c, 0]);
+        assert_eq!(submit_ipc(&mut machine, control_request, &reset), 3);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 6);
+        assert_eq!(
+            submit_ipc(&mut machine, bulk_out_request, &accepted),
+            INVALID
+        );
     }
 
     #[test]

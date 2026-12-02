@@ -11,10 +11,17 @@
 
 use std::collections::VecDeque;
 
+use crate::wii_bluetooth_acl::{AclError, AclPacket, Boundary};
 use crate::wii_remote_identity::{BT_DINF_LEN, REMOTE_SLOTS, WiiRemoteIdentities};
+
+mod l2cap;
+
+use l2cap::ControlChannel;
 
 const RESET: u16 = 0x0c03;
 const ACCEPT_CONNECTION: u16 = 0x0409;
+const READ_LINK_POLICY: u16 = 0x080c;
+const WRITE_LINK_POLICY: u16 = 0x080d;
 const READ_SCAN_ENABLE: u16 = 0x0c19;
 const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 const READ_LOCAL_VERSION: u16 = 0x1001;
@@ -27,6 +34,7 @@ const COMMAND_STATUS: u8 = 0x0f;
 const CONNECTION_COMPLETE: u8 = 0x03;
 const CONNECTION_REQUEST: u8 = 0x04;
 const DISCONNECTION_COMPLETE: u8 = 0x05;
+const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
@@ -40,6 +48,7 @@ const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
 const ACL_LINK: u8 = 1;
 const FIRST_REMOTE_HANDLE: u16 = 0x100;
+const LINK_POLICY_MASK: u16 = 0x000f;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
 const LOCAL_VERSION: [u8; 8] = [
@@ -62,6 +71,12 @@ pub(crate) enum CommandError {
     MissingHeader,
     LengthMismatch { declared: usize, actual: usize },
     EventPending,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AclSubmitError {
+    InvalidPacket,
+    EventQueueFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +142,12 @@ enum RemoteLink {
     Connected,
 }
 
+#[derive(Clone, Copy, Default)]
+struct LinkData {
+    policy: u16,
+    control_channel: ControlChannel,
+}
+
 #[derive(Default)]
 pub(crate) struct WiiBluetooth {
     events: VecDeque<HciEvent>,
@@ -134,6 +155,8 @@ pub(crate) struct WiiBluetooth {
     scan_enable: u8,
     remotes: WiiRemoteIdentities,
     links: [RemoteLink; REMOTE_SLOTS],
+    link_data: [LinkData; REMOTE_SLOTS],
+    acl_outgoing: VecDeque<usize>,
 }
 
 impl WiiBluetooth {
@@ -163,6 +186,8 @@ impl WiiBluetooth {
                     EventKind::Other,
                 ));
             }
+            self.link_data[slot] = LinkData::default();
+            self.acl_outgoing.retain(|&owner| owner != slot);
         }
         self.offer_remote();
         true
@@ -172,6 +197,8 @@ impl WiiBluetooth {
     pub(crate) fn close_transport(&mut self) {
         self.events.clear();
         self.links.fill(RemoteLink::Idle);
+        self.link_data.fill(LinkData::default());
+        self.acl_outgoing.clear();
         self.command_pending = false;
         self.scan_enable = 0;
     }
@@ -198,8 +225,16 @@ impl WiiBluetooth {
         }
 
         let opcode = u16::from_le_bytes([low, high]);
-        if opcode == ACCEPT_CONNECTION {
-            self.accept_connection(parameters);
+        if matches!(
+            opcode,
+            ACCEPT_CONNECTION | READ_LINK_POLICY | WRITE_LINK_POLICY
+        ) {
+            if opcode == ACCEPT_CONNECTION {
+                self.accept_connection(parameters);
+            } else {
+                let event = self.link_policy(opcode, parameters);
+                self.events.push_back(event);
+            }
             self.command_pending = true;
             return Ok(());
         }
@@ -229,6 +264,95 @@ impl WiiBluetooth {
             .push_back(HciEvent::complete(opcode, status, data));
         self.command_pending = true;
         self.offer_remote();
+        Ok(())
+    }
+
+    fn lookup_link(&self, handle: u16) -> Option<usize> {
+        let slot = usize::from(handle.checked_sub(FIRST_REMOTE_HANDLE)?);
+        (self.links.get(slot) == Some(&RemoteLink::Connected)).then_some(slot)
+    }
+
+    fn link_policy(&mut self, opcode: u16, parameters: &[u8]) -> HciEvent {
+        let Some((handle_bytes, settings)) = parameters.split_first_chunk::<2>() else {
+            return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, &[]);
+        };
+        let policy = match (opcode, settings) {
+            (READ_LINK_POLICY, []) => None,
+            (WRITE_LINK_POLICY, &[low, high]) => {
+                let policy = u16::from_le_bytes([low, high]);
+                if policy & !LINK_POLICY_MASK != 0 {
+                    return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, handle_bytes);
+                }
+                Some(policy)
+            }
+            _ => return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, handle_bytes),
+        };
+        let handle = u16::from_le_bytes(*handle_bytes);
+        let Some(slot) = self.lookup_link(handle) else {
+            return HciEvent::complete(opcode, UNKNOWN_CONNECTION, handle_bytes);
+        };
+        let link = &mut self.link_data[slot];
+        if let Some(policy) = policy {
+            link.policy = policy;
+            if link.control_channel.start() {
+                self.acl_outgoing.push_back(slot);
+            }
+            HciEvent::complete(opcode, SUCCESS, handle_bytes)
+        } else {
+            let [low, high] = link.policy.to_le_bytes();
+            HciEvent::complete(
+                opcode,
+                SUCCESS,
+                &[handle_bytes[0], handle_bytes[1], low, high],
+            )
+        }
+    }
+
+    /// Deliver one queued ACL packet. A short destination retains it.
+    pub(crate) fn read_acl(&mut self, output: &mut [u8]) -> Result<Option<usize>, AclError> {
+        let Some(&slot) = self.acl_outgoing.front() else {
+            return Ok(None);
+        };
+        let channel = &mut self.link_data[slot].control_channel;
+        let payload = channel
+            .outgoing()
+            .expect("only channels with outgoing signaling are queued");
+        let size = AclPacket {
+            handle: remote_handle(slot),
+            boundary: Boundary::Start,
+            payload: &payload,
+        }
+        .encode(output)?;
+        self.acl_outgoing.pop_front();
+        channel.mark_sent();
+        Ok(Some(size))
+    }
+
+    /// Consume supported guest signaling on a live ACL link.
+    pub(crate) fn submit_acl(&mut self, frame: &[u8]) -> Result<(), AclSubmitError> {
+        let packet = AclPacket::decode(frame).map_err(|_| AclSubmitError::InvalidPacket)?;
+        let slot = self
+            .lookup_link(packet.handle)
+            .ok_or(AclSubmitError::InvalidPacket)?;
+        if packet.boundary != Boundary::Start {
+            return Err(AclSubmitError::InvalidPacket);
+        }
+        if self.events.len() >= MAX_EVENTS {
+            return Err(AclSubmitError::EventQueueFull);
+        }
+        let channel = &mut self.link_data[slot].control_channel;
+        if channel
+            .receive(packet.payload)
+            .map_err(|_| AclSubmitError::InvalidPacket)?
+        {
+            self.acl_outgoing.push_back(slot);
+        }
+        let [low, high] = packet.handle.to_le_bytes();
+        self.events.push_back(HciEvent::from_payload(
+            NUMBER_OF_COMPLETED_PACKETS,
+            &[1, low, high, 1, 0],
+            EventKind::Other,
+        ));
         Ok(())
     }
 
