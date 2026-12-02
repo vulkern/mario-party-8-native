@@ -244,6 +244,7 @@ pub(crate) struct DspCore {
     stacks: [DspStack; 4],
     accumulators: [i64; 2],
     dma: DspDma,
+    accelerator: DspAccelerator,
     pub(crate) pc: u16,
     pub(crate) halted: bool,
     pub(crate) interrupt: bool,
@@ -298,6 +299,7 @@ impl DspCore {
             stacks: std::array::from_fn(|_| DspStack::default()),
             accumulators: [0; 2],
             dma: DspDma::default(),
+            accelerator: DspAccelerator::default(),
             pc: upload.entry,
             halted: false,
             interrupt: false,
@@ -1008,6 +1010,7 @@ impl DspCore {
                 .data
                 .get(usize::from(address))
                 .copied()
+                .or_else(|| self.accelerator.read_config(address))
                 .ok_or(DspFault::Data { pc, address }),
         }
     }
@@ -1037,10 +1040,11 @@ impl DspCore {
             0xfffb => self.interrupt |= value & 1 != 0,
             0xfffc..=0xffff => mail.dsp_write(address as u8, value),
             _ => {
-                *self
-                    .data
-                    .get_mut(usize::from(address))
-                    .ok_or(DspFault::Data { pc, address })? = value
+                if let Some(word) = self.data.get_mut(usize::from(address)) {
+                    *word = value;
+                } else if !self.accelerator.write_config(address, value) {
+                    return Err(DspFault::Data { pc, address });
+                }
             }
         }
         Ok(())
@@ -1183,6 +1187,75 @@ impl DspStack {
 }
 
 #[derive(Default)]
+struct DspAccelerator {
+    coefficients: [i16; 16],
+    format: u16,
+    start: u32,
+    end: u32,
+    current: u32,
+    pred_scale: u16,
+    yn1: i16,
+    yn2: i16,
+    gain: i16,
+    input: u16,
+}
+
+impl DspAccelerator {
+    const START_END_MASK: u32 = 0x3fff_ffff;
+    const CURRENT_MASK: u32 = 0xbfff_ffff;
+
+    fn read_config(&self, address: u16) -> Option<u16> {
+        let shift = Self::half_shift(address);
+        match address {
+            0xffa0..=0xffaf => Some(self.coefficients[usize::from(address - 0xffa0)] as u16),
+            0xffd1 => Some(self.format),
+            0xffd4..=0xffd5 => Some((self.start >> shift) as u16),
+            0xffd6..=0xffd7 => Some((self.end >> shift) as u16),
+            0xffd8..=0xffd9 => Some((self.current >> shift) as u16),
+            0xffda => Some(self.pred_scale),
+            0xffdb => Some(self.yn1 as u16),
+            0xffdc => Some(self.yn2 as u16),
+            0xffde => Some(self.gain as u16),
+            0xffdf => Some(self.input),
+            _ => None,
+        }
+    }
+
+    fn write_config(&mut self, address: u16, value: u16) -> bool {
+        match address {
+            0xffa0..=0xffaf => self.coefficients[usize::from(address - 0xffa0)] = value as i16,
+            0xffd1 => self.format = value,
+            0xffd4..=0xffd5 => {
+                Self::write_half(&mut self.start, address, value, Self::START_END_MASK)
+            }
+            0xffd6..=0xffd7 => {
+                Self::write_half(&mut self.end, address, value, Self::START_END_MASK)
+            }
+            0xffd8..=0xffd9 => {
+                Self::write_half(&mut self.current, address, value, Self::CURRENT_MASK)
+            }
+            0xffda => self.pred_scale = value & 0x7f,
+            0xffdb => self.yn1 = value as i16,
+            0xffdc => self.yn2 = value as i16,
+            0xffde => self.gain = value as i16,
+            0xffdf => self.input = value,
+            // ACDRAW and ACDSAMP need sample memory access and cursor effects.
+            _ => return false,
+        }
+        true
+    }
+
+    fn half_shift(address: u16) -> u16 {
+        16 * (1 - (address & 1))
+    }
+
+    fn write_half(target: &mut u32, address: u16, value: u16, mask: u32) {
+        let shift = Self::half_shift(address);
+        *target = ((*target & !(0xffff << shift)) | (u32::from(value) << shift)) & mask;
+    }
+}
+
+#[derive(Default)]
 struct DspDma {
     control: u16,
     cpu_address: u32,
@@ -1264,6 +1337,84 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_voice_setup_programs_accelerator_configuration_with_hardware_masks() {
+        let mut ram = WiiRam::default();
+        let mut configuration = vec![
+            (0xffd1, 0xa5ca, 0xa5ca),
+            (0xffd4, 0xffff, 0x3fff),
+            (0xffd5, 0x1234, 0x1234),
+            (0xffd6, 0xc123, 0x0123),
+            (0xffd7, 0xa5a5, 0xa5a5),
+            (0xffd8, 0xffff, 0xbfff),
+            (0xffd9, 0xfedc, 0xfedc),
+        ];
+        configuration.extend((0..16_u16).map(|index| {
+            let value = 0x8001 + index * 17;
+            (0xffa0 + index, value, value)
+        }));
+        configuration.extend([
+            (0xffde, 0x8000, 0x8000),
+            (0xffda, 0xffc5, 0x0045),
+            (0xffdb, 0xdead, 0xdead),
+            (0xffdc, 0xbeef, 0xbeef),
+            (0xffdf, 0xf00d, 0xf00d),
+        ]);
+
+        let mut program = vec![0x0092, 0x00ff, 0x0082, 0x0200];
+        for &(address, _, _) in &configuration {
+            // AX's 08df–0913 prefix uses LRRI AC0.M and SRS through CR=0xff.
+            program.extend([0x195e, 0x2e00 | (address & 0xff)]);
+        }
+        for (index, word) in program.iter().copied().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, u32::from(word)));
+        }
+        let upload = DspProgramUpload {
+            source: 0x100,
+            length: program.len() as u16 * 2,
+            destination: 0x08dc,
+            entry: 0x08dc,
+        };
+        let mut core = DspCore::load(upload, &ram).unwrap();
+        let mut mail = DspMailbox::default();
+        for (slot, &(_, value, _)) in configuration.iter().enumerate() {
+            core.data[0x200 + slot] = value;
+        }
+        for _ in 0..2 + 2 * configuration.len() {
+            core.step(&mut mail, &mut ram).unwrap();
+        }
+        assert_eq!(core.pc, 0x08dc + program.len() as u16);
+        assert_eq!(usize::from(core.registers[2]), 0x200 + configuration.len());
+        for &(address, _, expected) in &configuration {
+            assert_eq!(
+                core.read_data(core.pc, address, &mut mail),
+                Ok(expected),
+                "{address:#06x}"
+            );
+        }
+        assert_eq!(core.accelerator.start, 0x3fff_1234);
+        assert_eq!(core.accelerator.end, 0x0123_a5a5);
+        assert_eq!(core.accelerator.current, 0xbfff_fedc);
+        assert_eq!(core.accelerator.coefficients[0], -32_767);
+        assert_eq!(core.accelerator.gain, i16::MIN);
+
+        for address in [0xffd2, 0xffd3, 0xffdd] {
+            let fault = Err(DspFault::Data {
+                pc: core.pc,
+                address,
+            });
+            assert_eq!(core.read_data(core.pc, address, &mut mail), fault);
+            assert_eq!(
+                core.write_data(core.pc, address, 0x1234, &mut mail, &mut ram),
+                fault.map(|_| ())
+            );
+        }
+        let reset = DspCore::load(upload, &ram).unwrap();
+        for &(address, _, _) in &configuration {
+            assert_eq!(reset.read_data(reset.pc, address, &mut mail), Ok(0));
+        }
+    }
 
     #[test]
     fn ax_voice_subr_sign_extends_the_register_and_addarn_uses_selected_signed_indices() {
