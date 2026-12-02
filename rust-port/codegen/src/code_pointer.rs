@@ -62,8 +62,8 @@ pub(crate) fn small_data_targets(
     if table & 3 != 0 || dol.data_range(table, 8).is_err() {
         return None;
     }
-    let methods = virtual_methods(dol, table).or_else(|| method_run(dol, table, 0))?;
-    stored_as_object_table(dol, address, destination).then_some(methods)
+    let methods = virtual_methods(dol, table).or_else(|| method_run(dol, table, 0, false))?;
+    stores_table_pointer(dol, address, destination, TablePlacement::Object).then_some(methods)
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
@@ -96,7 +96,12 @@ pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
             if dol.text_range(target, 4).is_ok() {
                 targets.push(target);
             } else if let Some(methods) = virtual_methods(dol, target)
-                && stored_as_object_table(dol, next, destination)
+                && stores_table_pointer(dol, next, destination, TablePlacement::Object)
+            {
+                targets.extend(methods);
+            } else if target & 3 == 0
+                && let Some(methods) = method_run(dol, target, 0, true)
+                && stores_table_pointer(dol, next, destination, TablePlacement::SmallDataGlobal)
             {
                 targets.extend(methods);
             }
@@ -131,7 +136,17 @@ fn preserves_register(word: u32, register: u32) -> bool {
     }
 }
 
-fn stored_as_object_table(dol: &Dol<'_>, materialized: u32, register: u32) -> bool {
+enum TablePlacement {
+    Object,
+    SmallDataGlobal,
+}
+
+fn stores_table_pointer(
+    dol: &Dol<'_>,
+    materialized: u32,
+    register: u32,
+    placement: TablePlacement,
+) -> bool {
     // EABI nonvolatile registers often hold a shared table at a loop's entry.
     // Follow their value across local branches and returning calls.
     const WINDOW: usize = 256;
@@ -150,7 +165,13 @@ fn stored_as_object_table(dol: &Dol<'_>, materialized: u32, register: u32) -> bo
         };
         let rt = (word >> 21) & 31;
         let ra = (word >> 16) & 31;
-        if word >> 26 == 36 && rt == register && ra != 0 && ra != register && word as u16 == 0 {
+        let matches_store = match placement {
+            TablePlacement::Object => ra != 0 && ra != register && word as u16 == 0,
+            // r13 is the EABI writable small-data anchor. Require a
+            // null-terminated callback table when a global receives it.
+            TablePlacement::SmallDataGlobal => ra == 13 && ra != register,
+        };
+        if word >> 26 == 36 && rt == register && matches_store {
             return true;
         }
         let next = pc.wrapping_add(4);
@@ -180,17 +201,21 @@ fn virtual_methods(dol: &Dol<'_>, address: u32) -> Option<Vec<u32>> {
     if address & 3 != 0 || dol.data_range(address, 8).ok()? != [0; 8] {
         return None;
     }
-    method_run(dol, address, 8)
+    method_run(dol, address, 8, false)
 }
 
-fn method_run(dol: &Dol<'_>, address: u32, prefix: usize) -> Option<Vec<u32>> {
+fn method_run(dol: &Dol<'_>, address: u32, prefix: usize, require_null: bool) -> Option<Vec<u32>> {
     let mut methods = Vec::new();
     for index in 0..=128 {
         let offset = prefix + 4 * index;
         let entry = dol.data_range(address, offset + 4).ok()?;
         let pointer = u32::from_be_bytes(entry[offset..].try_into().ok()?);
-        if pointer & 3 != 0 || dol.text_range(pointer, 4).is_err() {
-            return (methods.len() >= 2).then_some(methods);
+        if pointer == 0 || pointer & 3 != 0 || dol.text_range(pointer, 4).is_err() {
+            return if require_null {
+                (pointer == 0 && methods.len() >= 3).then_some(methods)
+            } else {
+                (methods.len() >= 2).then_some(methods)
+            };
         }
         methods.push(pointer);
     }
@@ -298,6 +323,24 @@ mod tests {
         image[last..].copy_from_slice(b"NW4R");
         let dol = Dol::parse(&image).unwrap();
         assert_eq!(targets(&dol, TEXT, 0x3c60_8023), [TEXT + 16, TEXT + 20]);
+    }
+
+    #[test]
+    fn discovers_headerless_callbacks_installed_in_a_small_data_global() {
+        let mut image = fixture(0x900d_9a28, TEXT + 16); // stw r0,-26072(r13)
+        for (index, entry) in [TEXT + 12, TEXT + 16, TEXT + 20, 0].into_iter().enumerate() {
+            let offset = 0x118 + index * 4;
+            image[offset..offset + 4].copy_from_slice(&entry.to_be_bytes());
+        }
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(
+            targets(&dol, TEXT, 0x3c60_8023),
+            [TEXT + 12, TEXT + 16, TEXT + 20]
+        );
+
+        image[0x124..0x128].copy_from_slice(b"NW4R");
+        let dol = Dol::parse(&image).unwrap();
+        assert!(targets(&dol, TEXT, 0x3c60_8023).is_empty());
     }
 
     #[test]
