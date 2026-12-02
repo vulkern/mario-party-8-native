@@ -64,7 +64,109 @@ pub(crate) fn constructor_targets(dol: &Dol<'_>, call: u32) -> Option<Vec<u32>> 
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
-    local_table_targets(dol, branch).or_else(|| hoisted_table_targets(dol, branch))
+    local_table_targets(dol, branch)
+        .or_else(|| hoisted_table_targets(dol, branch))
+        .or_else(|| byte_dispatch_targets(dol, branch))
+}
+
+fn byte_dispatch_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+    let start = branch.checked_sub(28)?;
+    let mut words = dol.text_range(start, 32).ok()?.chunks_exact(4).map(word);
+    let [
+        byte_load,
+        compare,
+        guard,
+        scale,
+        argument,
+        load,
+        counter,
+        call,
+    ] = std::array::from_fn(|_| words.next().unwrap());
+    let selector = rs(byte_load);
+    let table_register = ra(load);
+    let index = ra(scale);
+    let guard_pc = start + 8;
+    let entries = usize::from(compare as u16);
+    // This dispatcher reads a byte selector, skips the sentinel and calls an
+    // absolute function pointer. The byte table follows the function table.
+    if byte_load >> 26 != 31
+        || byte_load & 0x7ff != 87 << 1
+        || compare >> 26 != 10
+        || compare & 0x0060_0000 != 0
+        || ra(compare) != selector
+        || !(1..=255).contains(&entries)
+        || guard >> 26 != 16
+        || rs(guard) != 12
+        || ra(guard) != 4 * ((compare >> 23) & 7) + 2
+        || guard & 3 != 0
+        || (start..=branch).contains(&branch_target(guard_pc, guard, 0xfffc, 16))
+        || scale >> 26 != 21
+        || scale & 0x7ff != 0x5ba
+        || rb(scale) != 2
+        || rs(scale) != selector
+        || argument >> 26 != 31
+        || argument & 0x7ff != 444 << 1
+        || rs(argument) != rb(argument)
+        || ra(argument) == table_register
+        || ra(argument) == index
+        || load >> 26 != 31
+        || load & 0x7ff != 23 << 1
+        || table_register == 0
+        || table_register == index
+        || rb(load) != index
+        || counter & 0xfc1f_ffff != 0x7c09_03a6
+        || rs(counter) != rs(load)
+        || call != 0x4e80_0421
+    {
+        return None;
+    }
+
+    let table = materialized_address(dol, start + 20, table_register, Some(guard_pc))?;
+    let byte_table = table.checked_add((entries * 4) as u32)?;
+    let has_lookup_base = [ra(byte_load), rb(byte_load)].into_iter().any(|register| {
+        let Some((pc, add)) = prior_write(dol, start, register, None) else {
+            return false;
+        };
+        add >> 26 == 31
+            && add & 0x7ff == 266 << 1
+            && [ra(add), rb(add)]
+                .into_iter()
+                .any(|base| materialized_address(dol, pc, base, None) == Some(byte_table))
+    });
+    if !has_lookup_base
+        || !dol
+            .data_range(byte_table, 1)
+            .ok()?
+            .iter()
+            .all(|&index| usize::from(index) <= entries)
+    {
+        return None;
+    }
+    absolute_entries(dol, table, entries)
+}
+
+fn materialized_address(dol: &Dol<'_>, at: u32, reg: u32, guard: Option<u32>) -> Option<u32> {
+    let (pc, low) = prior_write(dol, at, reg, guard)?;
+    if low >> 26 != 14 || ra(low) != reg {
+        return None;
+    }
+    let (_, high) = prior_write(dol, pc, reg, guard)?;
+    (high >> 26 == 15 && ra(high) == 0)
+        .then_some((high << 16).wrapping_add(low as i16 as i32 as u32))
+}
+
+fn prior_write(dol: &Dol<'_>, at: u32, reg: u32, guard: Option<u32>) -> Option<(u32, u32)> {
+    for distance in 1..=32 {
+        let pc = at.checked_sub(distance * 4)?;
+        if guard == Some(pc) {
+            continue;
+        }
+        let instruction = instruction(dol, pc)?;
+        if loop_writes(instruction)? & (1 << reg) != 0 {
+            return Some((pc, instruction));
+        }
+    }
+    None
 }
 
 fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
@@ -151,15 +253,21 @@ fn switch_default(address: u32, compare: u32, guard: u32) -> Option<u32> {
 
 fn table_entries(dol: &Dol<'_>, high: u32, low: u32, compare: u32) -> Option<Vec<u32>> {
     let table = (high << 16).wrapping_add(low as i16 as i32 as u32);
+    absolute_entries(dol, table, usize::from(compare as u16) + 1)
+}
+
+fn absolute_entries(dol: &Dol<'_>, table: u32, entries: usize) -> Option<Vec<u32>> {
     if table & 3 != 0 {
         return None;
     }
-    let entries = usize::from(compare as u16) + 1;
     let bytes = dol.data_range(table, entries * 4).ok()?;
     bytes
         .chunks_exact(4)
         .map(|bytes| {
             let target = word(bytes);
+            if target & 3 != 0 {
+                return None;
+            }
             dol.text_range(target, 4).ok()?;
             Some(target)
         })
@@ -276,11 +384,11 @@ fn earlier_table_base(dol: &Dol<'_>, entry: u32, base: u32) -> Option<(u32, u32)
 
 fn loop_writes(value: u32) -> Option<u32> {
     match value >> 26 {
-        10 | 11 => Some(0),                                     // cmplwi, cmpwi
-        20 | 21 | 24 | 25 => Some(1 << ra(value)),              // rotate/mask, ori, oris
-        34 => Some(1 << rs(value)),                             // lbz
-        31 if value & 0xfc1f_ffff == 0x7c09_03a6 => Some(0),    // mtctr
-        31 if value & 0x7ff == 23 << 1 => Some(1 << rs(value)), // lwzx
+        10 | 11 => Some(0),                                  // cmplwi, cmpwi
+        20 | 21 | 24 | 25 => Some(1 << ra(value)),           // rotate/mask, ori, oris
+        34 | 40 | 42 => Some(1 << rs(value)),                // lbz, lhz, lha
+        31 if value & 0xfc1f_ffff == 0x7c09_03a6 => Some(0), // mtctr
+        31 if matches!(value & 0x7ff, 46 | 80 | 174 | 1104) => Some(1 << rs(value)), // lwzx, subf, lbzx, subfo
         _ => scheduling_writes(value),
     }
 }
@@ -427,6 +535,43 @@ mod tests {
         words[0] = 0x2800_0002; // table size must fit the initialized data section
         let bytes = image(&words, &entries);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+    }
+
+    #[test]
+    fn discovers_calls_selected_through_an_adjacent_byte_table() {
+        let words = [
+            0x3fe0_8002, // lis r31,0x8002
+            0x3bff_8040, // addi r31,r31,-32704
+            0x3fc0_8002, // lis r30,0x8002
+            0x3bde_8048, // addi r30,r30,-32696
+            0x7c1d_f214, // add r0,r29,r30
+            0x7c03_00ae, // lbzx r0,r3,r0
+            0x2800_0002, // cmplwi r0,2
+            0x4182_0018, // beq sentinel case
+            0x5400_15ba, // rlwinm r0,r0,2,22,29
+            0x7f83_e378, // mr r3,r28
+            0x7d9f_002e, // lwzx r12,r31,r0
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0421, // bctrl
+            0x4e80_0020, // sentinel / return
+            0x4e80_0020, // first callback
+            0x4e80_0020, // second callback
+        ];
+        let branch = TEXT + 48;
+        let entries = [TEXT + 56, TEXT + 60];
+        let bytes = image(&words, &[entries[0], entries[1], 0x0001_0202]);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, branch), Some(entries.to_vec()));
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x80004038 =>"));
+        assert!(translated.contains("0x8000403c =>"));
+
+        let mut clobbered = words;
+        clobbered[9] = 0x7f9f_e378; // mr r31,r28 discards the proven pointer table
+        let bytes = image(&clobbered, &[entries[0], entries[1], 0x0001_0202]);
+        assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
+        let bytes = image(&words, &[entries[0], entries[1], 0x0301_0202]);
+        assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
     }
 
     #[test]
