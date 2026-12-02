@@ -347,6 +347,13 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     }
     report_audio(bus);
     report_dsp_dma(&bus.0);
+    if let Some(activity) = bus.0.gx_activity() {
+        println!(
+            "GX activity: {} display copies, {} accepted draw packets out of {}, {} vertices submitted",
+            activity.display_copies, activity.accepted_draws, activity.draw_packets,
+            activity.submitted_vertices,
+        );
+    }
     let mut rgba = Vec::new();
     if let Some((width, height)) = bus.0.capture_vi_rgba(&mut rgba) {
         report_image("VI-selected scanout", width, height, &rgba);

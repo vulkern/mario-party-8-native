@@ -70,6 +70,15 @@ impl std::fmt::Display for GxDecodeError {
     }
 }
 
+/// Graphics FIFO activity since initialization of the command decoder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GxActivity {
+    pub draw_packets: u64,
+    pub accepted_draws: u64,
+    pub submitted_vertices: u64,
+    pub display_copies: u64,
+}
+
 pub(crate) struct GxCommands {
     cp: [u32; 256],
     bp: [u32; 256],
@@ -79,6 +88,7 @@ pub(crate) struct GxCommands {
     pending: Vec<u8>,
     draw_vertices: Vec<GxVertex>,
     draw_sink: Option<Box<dyn GxDrawSink>>,
+    activity: GxActivity,
     pub(crate) error: Option<GxDecodeError>,
 }
 
@@ -95,6 +105,7 @@ impl Default for GxCommands {
             pending: Vec::new(),
             draw_vertices: Vec::new(),
             draw_sink: None,
+            activity: GxActivity::default(),
             error: None,
         }
     }
@@ -108,6 +119,13 @@ impl GxCommands {
 
     pub(crate) fn set_draw_sink(&mut self, sink: Box<dyn GxDrawSink>) {
         self.draw_sink = Some(sink);
+    }
+
+    pub(crate) fn activity(&self) -> GxActivity {
+        GxActivity {
+            display_copies: self.framebuffer.display_copies,
+            ..self.activity
+        }
     }
 
     pub(crate) fn push_burst(
@@ -249,6 +267,7 @@ impl GxCommands {
         let Some(vertices) = command.get(3..size) else {
             return Ok(None);
         };
+        self.activity.draw_packets += 1;
         layout
             .decode(vertices, count, &self.cp, ram, &mut self.draw_vertices)
             .map_err(vertex_error)?;
@@ -270,6 +289,8 @@ impl GxCommands {
             target: self.framebuffer.render_target(),
         })
         .map_err(GxDecodeError::DrawRejected)?;
+        self.activity.accepted_draws += 1;
+        self.activity.submitted_vertices += u64::from(count);
         Ok(Some(size))
     }
 }
@@ -390,6 +411,15 @@ mod tests {
             gx.push_burst(burst.try_into().unwrap(), &mut pixel, &mut ram);
             assert_eq!(gx.error, None);
         }
+        assert_eq!(
+            gx.activity(),
+            GxActivity {
+                draw_packets: 1,
+                accepted_draws: 1,
+                submitted_vertices: 3,
+                display_copies: 0,
+            }
+        );
         let target = gx.framebuffer.render_target();
         assert_eq!(target.color[2 * target.width + 2], [97, 32, 64, 255]);
         assert_eq!(target.color[2 * target.width + 3], [192, 65, 16, 255]);

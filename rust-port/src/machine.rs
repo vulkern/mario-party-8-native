@@ -16,7 +16,7 @@ pub use crate::dsp_core::{DspDmaWritebackReport, DspFault};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::gx_commands::GxCommands;
-pub use crate::gx_commands::GxDecodeError;
+pub use crate::gx_commands::{GxActivity, GxDecodeError};
 pub use crate::gx_framebuffer::DisplayBuffer;
 use crate::gx_framebuffer::read_display_rgba;
 use crate::gx_vertex::GxDrawSink;
@@ -490,6 +490,11 @@ impl BootMachine {
         self.gx_commands
             .as_ref()
             .and_then(|commands| commands.error)
+    }
+
+    /// Summarize decoded draw packets and display copies when GX decoding is active.
+    pub fn gx_activity(&self) -> Option<GxActivity> {
+        self.gx_commands.as_ref().map(GxCommands::activity)
     }
 
     /// Most recent completed GX copy to a packed display buffer in guest RAM.

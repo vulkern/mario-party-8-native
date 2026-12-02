@@ -28,6 +28,8 @@ Detailed tracing, frame capture and host audio keep single-instruction dispatch.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
+The GX summary counts complete draw packets, packets accepted by the renderer,
+and display copies. An accepted packet can still be culled or masked.
 Use `-MeasureFrames` to report wall-clock intervals between captured GX display
 copies. Headless captures measure the probe and its readback work. On-screen
 presentation needs its own timing source.
