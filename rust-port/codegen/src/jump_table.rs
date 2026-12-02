@@ -241,8 +241,8 @@ fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     let [mut guard, mut high, mut scale, mut low, load, counter, jump] =
         std::array::from_fn(|_| words.next().unwrap());
 
-    // cmplwi index, max; bgt default. Only the fall-through uses the table.
-    let scale_before_compare = high >> 26 == 16;
+    // cmplwi index, max; bgt default or bgtlr. Only the fall-through uses the table.
+    let scale_before_compare = high >> 26 == 16 || is_unlinked_lr_branch(high);
     let guard_address = if scale_before_compare {
         guard = high;
         high = scale;
@@ -254,7 +254,11 @@ fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     if jump & !1 != 0x4e80_0420 {
         return None;
     }
-    let default = switch_default(guard_address, compare, guard)?;
+    let default = if is_unlinked_lr_branch(guard) && switch_guard_condition(compare, guard) {
+        None
+    } else {
+        Some(switch_default(guard_address, compare, guard)?)
+    };
     // Some schedules put the independent index scaling before the table base
     // or before the comparison. Verify that neither the comparison nor the
     // load observes an index clobbered by instructions in between.
@@ -276,7 +280,7 @@ fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     } else if low >> 26 == 21 {
         std::mem::swap(&mut low, &mut scale);
     }
-    if (start..=branch).contains(&default)
+    if default.is_some_and(|target| (start..=branch).contains(&target))
         || high >> 26 != 15
         || ra(high) != 0
         || low >> 26 != 14
@@ -304,13 +308,17 @@ fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
 }
 
 fn switch_default(address: u32, compare: u32, guard: u32) -> Option<u32> {
-    let field = (compare >> 23) & 7;
-    (compare & 0x0060_0000 == 0
-        && guard >> 26 == 16
-        && rs(guard) == 12
-        && ra(guard) == 4 * field + 1
-        && guard & 3 == 0)
+    (guard >> 26 == 16 && guard & 3 == 0 && switch_guard_condition(compare, guard))
         .then(|| branch_target(address, guard, 0xfffc, 16))
+}
+
+fn is_unlinked_lr_branch(word: u32) -> bool {
+    word & 0xfc00_ffff == 0x4c00_0020
+}
+
+fn switch_guard_condition(compare: u32, guard: u32) -> bool {
+    let field = (compare >> 23) & 7;
+    compare & 0x0060_0000 == 0 && rs(guard) == 12 && ra(guard) == 4 * field + 1
 }
 
 fn table_entries(dol: &Dol<'_>, high: u32, low: u32, compare: u32) -> Option<Vec<u32>> {
@@ -597,6 +605,25 @@ mod tests {
         words[0] = 0x2800_0002; // table size must fit the initialized data section
         let bytes = image(&words, &entries);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+    }
+
+    #[test]
+    fn discovers_switch_with_conditional_return_for_out_of_range_selectors() {
+        let entries = [TEXT + 32, TEXT + 36];
+        let mut words = WORDS;
+        words[1] = 0x4d81_0020; // bgtlr
+        let bytes = image(&words, &entries);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 28), Some(entries.to_vec()));
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x80004020 =>"));
+        assert!(translated.contains("0x80004024 =>"));
+
+        for guard in [0x4d82_0020, 0x4d85_0020, 0x4d81_0021] {
+            words[1] = guard; // wrong CR bit or field, or writes LR
+            let bytes = image(&words, &entries);
+            assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+        }
     }
 
     #[test]
