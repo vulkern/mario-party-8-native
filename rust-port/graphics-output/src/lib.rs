@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host presentation of tightly packed RGBA8 frames.
 
+pub mod pacing;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
