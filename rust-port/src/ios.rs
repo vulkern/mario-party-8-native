@@ -1754,6 +1754,14 @@ mod tests {
         submit_signal(&mut machine, &configure_report, 12);
         assert_signal(&mut machine, &[6, 0, 0x51, 0, 0xa1, 0x22, 0, 0, 0x12, 0]);
 
+        send_ipc(&mut machine, bulk_in_request, &bulk_in);
+        machine.poll_wii_remotes_at(0);
+        assert_eq!(read_ipc_reply(&mut machine, bulk_in_request, IOCTLV), 12);
+        assert_eq!(
+            machine.ram.read_bytes(0x1c00, 12).unwrap(),
+            &[0, 0x21, 8, 0, 4, 0, 0x51, 0, 0xa1, 0x30, 0, 0]
+        );
+
         assert!(!machine.set_wii_remote_sample(1, RemoteSample::default()));
         let mut sample = RemoteSample {
             buttons: 0x0800,
@@ -1761,7 +1769,7 @@ mod tests {
         };
         assert!(machine.set_wii_remote_sample(0, sample));
         send_ipc(&mut machine, bulk_in_request, &bulk_in);
-        machine.poll_wii_remotes_at(0);
+        machine.poll_wii_remotes_at(607_500);
         assert_eq!(read_ipc_reply(&mut machine, bulk_in_request, IOCTLV), 12);
         assert_eq!(
             machine.ram.read_bytes(0x1c00, 12).unwrap(),
@@ -1770,15 +1778,15 @@ mod tests {
 
         sample.buttons = 0x0400;
         assert!(machine.set_wii_remote_sample(0, sample));
-        machine.poll_wii_remotes_at(607_499);
-        machine.poll_wii_remotes_at(607_500);
+        machine.poll_wii_remotes_at(1_214_999);
+        machine.poll_wii_remotes_at(1_215_000);
         sample.buttons = 0x0080;
         assert!(machine.set_wii_remote_sample(0, sample));
-        machine.poll_wii_remotes_at(1_215_000);
+        machine.poll_wii_remotes_at(1_822_500);
         assert_signal(&mut machine, &[4, 0, 0x51, 0, 0xa1, 0x30, 0, 0x80]);
         let live = machine.wii_bluetooth_diagnostics();
-        assert_eq!(live.hid_input_reports_delivered, 5);
-        assert_eq!(live.hid_sample_reports_delivered, 2);
+        assert_eq!(live.hid_input_reports_delivered, 6);
+        assert_eq!(live.hid_sample_reports_delivered, 3);
         assert_eq!(live.hid_output_reports_processed, 2);
         assert_eq!(
             live.recent_hci_opcodes(),
@@ -1802,7 +1810,7 @@ mod tests {
             machine.ram.read_bytes(0x1a00, 6).unwrap(),
             &[5, 4, 0, 0, 1, 0x16]
         );
-        machine.poll_wii_remotes_at(1_822_500);
+        machine.poll_wii_remotes_at(2_430_000);
         assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
         assert_eq!(machine.ram.read_bytes(0x1c00, 32).unwrap(), &[0xcc; 32]);
         let disconnected = machine.wii_bluetooth_diagnostics();

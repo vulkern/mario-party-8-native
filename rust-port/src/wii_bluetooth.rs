@@ -415,7 +415,9 @@ impl WiiBluetooth {
         if self.remotes.set_enabled(slot, enabled).is_err() {
             return false;
         }
-        if !enabled {
+        if enabled {
+            self.remote_samples[slot].get_or_insert_with(RemoteSample::default);
+        } else {
             self.events.retain(
                 |event| !matches!(event.kind, EventKind::RemoteOffer(owner) if owner == slot),
             );

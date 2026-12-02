@@ -34,8 +34,8 @@ Use `-InstructionClock` for a repeatable diagnostic run with one Wii time-base
 tick per twelve PowerPC instructions. This nominal schedule isolates game and
 device timing from host load. Frame timing reports still measure host elapsed
 time. Use the default clock for real-time output.
-`-ProfilePpc` samples the guest instruction page every 4,096 CPU steps and
-reports the eight most visited pages. It helps locate a persistent startup loop
+`-ProfilePpc` samples the guest instruction address every 4,096 CPU steps and
+reports the eight most visited pages and instruction addresses. It helps locate a persistent startup loop
 when an interrupt handler happens to be running at the end of the test.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
@@ -101,7 +101,8 @@ With `-DiscPath`, pass `-SaveDirectory` to enable persistent virtual NAND for
 the mounted title. Use an existing directory dedicated to the Rust probe.
 A boot replay with this option reads and writes the same per-title snapshot.
 Pass `-VirtualRemoteSlot @(1)` to exercise the virtual Wii Remote identity
-and Bluetooth connection for slot 1. Slots 1–4 are available. With `-Present`,
+and Bluetooth connection for slot 1. Slots 1–4 are available. An enabled slot
+provides neutral controller reports before receiving host input. With `-Present`,
 the first selected slot uses the focused window's buttons, pointer and shake key
 once the guest establishes the Bluetooth HID transport.
 The probe reports connection and HID counts and up to 16 recent HCI opcodes.

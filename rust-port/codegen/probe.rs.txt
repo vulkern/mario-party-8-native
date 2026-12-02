@@ -276,8 +276,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         if count % PPC_SAMPLE_STRIDE == 0
             && let Some(samples) = &mut output.ppc_samples
         {
-            let page = bus.code_address(start_pc, state.instruction_relocation_enabled()) & !0xfff;
-            *samples.entry(page).or_default() += 1;
+            let address = bus.code_address(start_pc, state.instruction_relocation_enabled());
+            *samples.entry(address).or_default() += 1;
         }
         if !watch.is_empty() && watch.remove(&start_pc) {
             let bluetooth = bus.0.wii_bluetooth_diagnostics();
@@ -444,11 +444,20 @@ fn report_devices(
     let elapsed = started.elapsed();
     if let Some(samples) = &output.ppc_samples {
         let total: u64 = samples.values().sum();
-        let mut pages: Vec<_> = samples.iter().collect();
-        pages.sort_unstable_by_key(|(page, hits)| (std::cmp::Reverse(**hits), **page));
+        let mut page_counts = BTreeMap::<u32, u64>::new();
+        for (&address, &hits) in samples {
+            *page_counts.entry(address & !0xfff).or_default() += hits;
+        }
+        let mut pages: Vec<_> = page_counts.into_iter().collect();
+        pages.sort_unstable_by_key(|&(page, hits)| (std::cmp::Reverse(hits), page));
         println!("PowerPC profile: {total} samples across {} code pages, stride {PPC_SAMPLE_STRIDE}", pages.len());
         for (page, hits) in pages.into_iter().take(8) {
             println!("  PowerPC page {page:#010x}: {hits} samples");
+        }
+        let mut addresses: Vec<_> = samples.iter().map(|(&address, &hits)| (address, hits)).collect();
+        addresses.sort_unstable_by_key(|&(address, hits)| (std::cmp::Reverse(hits), address));
+        for (address, hits) in addresses.into_iter().take(8) {
+            println!("  PowerPC PC {address:#010x}: {hits} samples");
         }
     }
     if let Some(timing) = timing {
