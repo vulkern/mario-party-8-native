@@ -426,6 +426,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn report_trace(state: &State, recent: &VecDeque<u32>) {
     println!("Recent PowerPC PCs {recent:08x?}");
     println!("PowerPC LR {:#010x}, CTR {:#010x}, r3-r7 {:08x?}", state.lr, state.ctr, &state.r[3..8]);
+    println!("PowerPC exception context: SRR0 {:#010x}, SRR1 {:#010x}, active vector {:03x?}", state.srr0, state.srr1, state.exception_vector);
 }
 
 fn report_devices(
