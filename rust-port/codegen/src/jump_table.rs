@@ -67,6 +67,68 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     local_table_targets(dol, branch)
         .or_else(|| hoisted_table_targets(dol, branch))
         .or_else(|| byte_dispatch_targets(dol, branch))
+        .or_else(|| masked_byte_call_targets(dol, branch))
+}
+
+fn masked_byte_call_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+    let start = branch.checked_sub(28)?;
+    let mut words = dol.text_range(start, 32).ok()?.chunks_exact(4).map(word);
+    let [byte_load, mask, scale, high, low, load, counter, call] =
+        std::array::from_fn(|_| words.next().unwrap());
+    let selector = rs(byte_load);
+    let masked = ra(mask);
+    let index = ra(scale);
+    let table_register = rs(high);
+    let mask_begin = (mask >> 6) & 31;
+    // lbz, clrlwi and slwi produce a bounded byte index. The base must
+    // still be the known lis/addi address when lwzx reads the callback.
+    if byte_load >> 26 != 34
+        || mask >> 26 != 21
+        || rb(mask) != 0
+        || (mask >> 1) & 31 != 31
+        || mask & 1 != 0
+        || !(24..=31).contains(&mask_begin)
+        || rs(mask) != selector
+        || scale >> 26 != 21
+        || scale & 0x7ff != 0x03a
+        || rb(scale) != 2
+        || rs(scale) != masked
+        || high >> 26 != 15
+        || ra(high) != 0
+        || table_register == 0
+        || table_register == index
+        || low >> 26 != 14
+        || rs(low) != table_register
+        || ra(low) != table_register
+        || load >> 26 != 31
+        || load & 0x7ff != 23 << 1
+        || ra(load) != table_register
+        || rb(load) != index
+        || counter & 0xfc1f_ffff != 0x7c09_03a6
+        || rs(counter) != rs(load)
+        || call != 0x4e80_0421
+    {
+        return None;
+    }
+
+    // Only the initialized function pointers at this address are roots.
+    // A byte mask can allow more values than the guest object ever stores.
+    let table = (high << 16).wrapping_add(low as i16 as i32 as u32);
+    if table & 3 != 0 {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for offset in (0..4 * (1 << (32 - mask_begin))).step_by(4) {
+        let Some(bytes) = dol.data_range(table, offset + 4).ok() else {
+            break;
+        };
+        let pc = word(&bytes[offset..]);
+        if pc & 3 != 0 || dol.text_range(pc, 4).is_err() {
+            break;
+        }
+        targets.push(pc);
+    }
+    (targets.len() >= 2).then_some(targets)
 }
 
 fn byte_dispatch_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
@@ -572,6 +634,35 @@ mod tests {
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
         let bytes = image(&words, &[entries[0], entries[1], 0x0301_0202]);
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
+    }
+
+    #[test]
+    fn discovers_calls_with_a_masked_byte_index_and_constant_base() {
+        let words = [
+            0x8803_0038, // lbz r0,56(r3)
+            0x5400_067e, // clrlwi r0,r0,25
+            0x5400_103a, // slwi r0,r0,2
+            0x3c60_8002, // lis r3,0x8002
+            0x3863_8040, // addi r3,r3,-32704
+            0x7d83_002e, // lwzx r12,r3,r0
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0421, // bctrl
+            0x4e80_0020, // return
+            0x4e80_0020, // first callback
+            0x4e80_0020, // second callback
+        ];
+        let entries = [TEXT + 36, TEXT + 40];
+        let bytes = image(&words, &[entries[0], entries[1], 0xfeed_beef]);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 28), Some(entries.to_vec()));
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x80004024 =>"));
+        assert!(translated.contains("0x80004028 =>"));
+
+        let mut invalid = words;
+        invalid[4] = 0x3864_8040; // r4 is not the proven address high half
+        let bytes = image(&invalid, &entries);
+        assert_eq!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28), None);
     }
 
     #[test]
