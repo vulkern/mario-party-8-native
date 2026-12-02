@@ -3,7 +3,7 @@
 
 use crate::{
     gx_framebuffer::quantize_rgba6,
-    gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
+    gx_tev::{GxTevError, GxTevProgram, GxTevRegisters},
     gx_texture::{GxTexCoord, GxTexture, GxTextureError},
     gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
 };
@@ -16,7 +16,7 @@ const CULL_BACK: u32 = 1;
 const CULL_FRONT: u32 = 2;
 const EARLY_DEPTH: u32 = 1 << 6;
 
-/// Opt-in renderer for the RGB8 or RGBA6 Z24 EFB and one TEV stage.
+/// Opt-in renderer for the RGB8 or RGBA6 Z24 EFB and up to two ordinary TEV stages.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
 #[derive(Default)]
 pub struct GxSoftwareRenderer {
@@ -98,7 +98,6 @@ struct RasterSource {
 
 struct RasterTexture<'a> {
     coordinate: usize,
-    layout: GxTexCoord,
     image: GxTexture<'a>,
 }
 
@@ -222,10 +221,11 @@ struct DrawState<'a> {
     origin: [i32; 2],
     bounds: [i32; 4],
     cull_mode: u32,
-    tev: GxTevStage,
+    tev: GxTevProgram,
     tev_registers: &'a GxTevRegisters,
     raster: Option<RasterSource>,
-    texture: Option<RasterTexture<'a>>,
+    texture_coordinates: [Option<GxTexCoord>; 2],
+    textures: [Option<RasterTexture<'a>>; 2],
     constant_color: Option<[u8; 4]>,
     alpha_test: AlphaTest,
     blend: ColorBlend,
@@ -255,20 +255,35 @@ impl<'a> DrawState<'a> {
         if xf.len() < 0x1040 {
             return Err("incomplete GX transform state");
         }
-        let tev = GxTevStage::from_bp(bp).map_err(GxTevError::message)?;
-        let texture = if let Some((map, coordinate)) = tev.texture_source() {
-            let ram = draw
-                .guest_ram
-                .ok_or("GX software texture requires guest RAM")?;
-            Some(RasterTexture {
-                coordinate,
-                layout: GxTexCoord::from_state(bp, xf, coordinate)?,
-                image: GxTexture::from_bp_with_tlut(bp, map, ram, draw.tlut)
-                    .map_err(GxTextureError::message)?,
-            })
-        } else {
-            None
-        };
+        let tev = GxTevProgram::from_bp(bp).map_err(GxTevError::message)?;
+        let mut texture_coordinates = [None, None];
+        let mut textures = [None, None];
+        let mut raster_channel = None;
+        for (index, stage) in tev.stages().into_iter().enumerate() {
+            let Some(stage) = stage else {
+                continue;
+            };
+            if let Some(channel) = stage.raster_channel() {
+                if raster_channel.is_some_and(|previous| previous != channel) {
+                    return Err("GX software TEV requires the same raster channel across stages");
+                }
+                raster_channel = Some(channel);
+            }
+            if let Some((map, coordinate)) = stage.texture_source() {
+                let ram = draw
+                    .guest_ram
+                    .ok_or("GX software texture requires guest RAM")?;
+                if texture_coordinates[coordinate].is_none() {
+                    texture_coordinates[coordinate] =
+                        Some(GxTexCoord::from_state(bp, xf, coordinate)?);
+                }
+                textures[index] = Some(RasterTexture {
+                    coordinate,
+                    image: GxTexture::from_bp_with_tlut(bp, map, ram, draw.tlut)
+                        .map_err(GxTextureError::message)?,
+                });
+            }
+        }
         if bp[0] & ((3 << 8) | (1 << 19)) != 0 {
             return Err("GX software flat shading, antialiasing or depth-freeze state");
         }
@@ -276,7 +291,7 @@ impl<'a> DrawState<'a> {
             return Err("GX software depth texture or fog state");
         }
         let mut raster = None;
-        if let Some(channel) = tev.raster_channel() {
+        if let Some(channel) = raster_channel {
             let xf_channels = (xf[0x1009] & 3) as usize;
             if xf_channels != ((bp[0] >> 4) & 7) as usize || xf_channels > 2 {
                 return Err("GX software BP and XF color channel count mismatch");
@@ -332,6 +347,8 @@ impl<'a> DrawState<'a> {
         let [left, top] = scissor(bp[0x20]);
         let [right, bottom] = scissor(bp[0x21]);
         let depth_compare = (bp[0x40] & 1 != 0).then(|| Compare::from_bits(bp[0x40] >> 1));
+        let constant_color = (raster.is_none() && textures.iter().all(Option::is_none))
+            .then(|| tev.shade(draw.tev_registers, [0; 4], [[0; 4]; 2]));
         Ok(Self {
             viewport,
             projection,
@@ -346,10 +363,10 @@ impl<'a> DrawState<'a> {
             cull_mode: (bp[0] & CULL_MASK) >> CULL_SHIFT,
             tev,
             tev_registers: draw.tev_registers,
-            constant_color: (raster.is_none() && texture.is_none())
-                .then(|| tev.shade(draw.tev_registers, [0; 4], [0; 4])),
+            constant_color,
             raster,
-            texture,
+            texture_coordinates,
+            textures,
             alpha_test: AlphaTest::from_bp(bp[0xf3]),
             blend,
             rgba6,
@@ -408,17 +425,19 @@ impl<'a> DrawState<'a> {
             }
         }
         let mut uv = [[0.0; 2]; 2];
-        if let Some(texture) = &self.texture {
-            let (coordinates, matrix) = if texture.coordinate == 0 {
-                (vertex.texture_coordinate, vertex.texture_matrix)
-            } else {
-                (vertex.texture_coordinate_1, vertex.texture_matrix_1)
-            };
-            uv[texture.coordinate] = texture.layout.transform(
-                coordinates.ok_or("GX software missing vertex texture coordinate")?,
-                matrix,
-                xf,
-            )?;
+        let attributes = [
+            (vertex.texture_coordinate, vertex.texture_matrix),
+            (vertex.texture_coordinate_1, vertex.texture_matrix_1),
+        ];
+        for (slot, layout) in self.texture_coordinates.iter().enumerate() {
+            if let Some(layout) = layout {
+                let (coordinates, matrix) = attributes[slot];
+                uv[slot] = layout.transform(
+                    coordinates.ok_or("GX software missing vertex texture coordinate")?,
+                    matrix,
+                    xf,
+                )?;
+            }
         }
         Ok(ClipVertex {
             position,
@@ -600,23 +619,23 @@ impl<'a> DrawState<'a> {
                         // This draw has no resolved XF color source. Every raster channel is zero.
                         [0; 4]
                     };
-                    let texel = if let Some(texture) = &self.texture {
-                        let [s, t] = std::array::from_fn(|axis| {
-                            let coord = vertices
-                                .iter()
-                                .zip(perspective_weights)
-                                .map(|(vertex, weight)| {
-                                    vertex.uv[texture.coordinate][axis] * weight
-                                })
-                                .sum::<f64>()
-                                / divisor;
-                            (coord * 128.0) as i32
-                        });
-                        texture.image.sample(s, t)
-                    } else {
-                        [0; 4]
-                    };
-                    self.tev.shade(self.tev_registers, color, texel)
+                    let texels = self.textures.each_ref().map(|stage| {
+                        stage.as_ref().map_or([0; 4], |texture| {
+                            let [s, t] = std::array::from_fn(|axis| {
+                                let coord = vertices
+                                    .iter()
+                                    .zip(perspective_weights)
+                                    .map(|(vertex, weight)| {
+                                        vertex.uv[texture.coordinate][axis] * weight
+                                    })
+                                    .sum::<f64>()
+                                    / divisor;
+                                (coord * 128.0) as i32
+                            });
+                            texture.image.sample(s, t)
+                        })
+                    });
+                    self.tev.shade(self.tev_registers, color, texels)
                 });
                 if !self.alpha_test.passes(source[3])
                     || (!self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]))
@@ -909,6 +928,86 @@ mod tests {
         fixture.bp[0x28] &= !(1 << 3);
         fixture.render(&mut renderer, &mut color, &mut depth);
         assert_eq!(color[pixel], [68, 68, 68, 255]);
+    }
+
+    #[test]
+    fn draws_the_pal_boot_quad_recipe_with_i4_mask_and_rgba8_color() {
+        let (mut bp, mut xf) = state();
+        bp[0] = (1 << 10) | (1 << 4) | 2; // Two TEV stages, one color, two texgens.
+        bp[0x20] = (342 << 12) | 342;
+        bp[0x28] = 0x40 | (0x49 << 12); // Routes (map/coord) 0/0 and 1/1.
+        bp[0x30..0x34].copy_from_slice(&[7, 3, 3, 3]);
+        bp[0x41] = 8 | 1 | (4 << 8) | (5 << 5); // SrcAlpha/InvSrcAlpha.
+        bp[0x80] = (1 << 4) | (1 << 7); // Linear I4 mask.
+        bp[0x88] = (3 << 10) | 7;
+        bp[0x89] = (6 << 20) | (3 << 10) | 3; // Nearest RGBA8.
+        bp[0x94] = 0x2000 >> 5;
+        bp[0x95] = 0x2040 >> 5;
+        bp[0xc0] = (1 << 19) | 0xffff; // Zero RGB -> PREV.
+        bp[0xc1] = (1 << 19) | 0xf280; // TEXA * RASA -> APREV.
+        bp[0xc2] = (1 << 19) | 0xf8af; // TEXC * RASC -> PREV.
+        bp[0xc3] = (1 << 19) | 0xff80; // D = APREV.
+
+        xf.resize(0x1058, 0);
+        xf[0x1010] = 1; // Source the unlit alpha channel from the vertex.
+        xf[0x103f..0x1042].copy_from_slice(&[2, 5 << 7, 6 << 7]);
+        xf[..12].copy_from_slice(
+            &[
+                1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+            .map(f32::to_bits),
+        );
+        let mut ram = WiiRam::default();
+        for line in ram.dma_bytes(0x2000, 32).unwrap().chunks_exact_mut(4) {
+            line.copy_from_slice(&[0, 0, 0x88, 0x88]);
+        }
+        let image = ram.dma_bytes(0x2040, 64).unwrap();
+        for texel in 0..16 {
+            image[2 * texel..2 * texel + 2].copy_from_slice(&[17, 64 + (texel % 4) as u8 * 32]);
+            image[32 + 2 * texel..34 + 2 * texel]
+                .copy_from_slice(&[32 + (texel / 4) as u8 * 20, 128]);
+        }
+        let vertices = [
+            ([-1.0, 1.0, -0.5], [0.0, 0.0]),
+            ([1.0, 1.0, -0.5], [1.0, 0.0]),
+            ([1.0, -1.0, -0.5], [1.0, 1.0]),
+            ([-1.0, -1.0, -0.5], [0.0, 1.0]),
+        ]
+        .map(|(position, uv)| GxVertex {
+            position: Some(position),
+            position_matrix: 0,
+            normal: None,
+            colors: [Some([128, 255, 64, 255]), None],
+            texture_coordinate: Some(uv),
+            texture_matrix: 0,
+            texture_coordinate_1: Some([0.75, uv[1]]),
+            texture_matrix_1: 0,
+        });
+        let background = [12, 20, 28, 255];
+        let mut color = [background; 64];
+        let mut depth = [MAX_DEPTH; 64];
+        GxSoftwareRenderer::default()
+            .draw(GxDraw {
+                topology: GxTopology::Quads,
+                vertices: &vertices,
+                bp: &bp,
+                tev_registers: &GxTevRegisters::default(),
+                xf: &xf,
+                guest_ram: Some(&ram),
+                tlut: None,
+                target: GxRenderTarget {
+                    width: 8,
+                    height: 8,
+                    color: &mut color,
+                    depth24: &mut depth,
+                },
+            })
+            .unwrap();
+
+        assert_eq!(color[3 * 8 + 1], background);
+        // Second map texel (3, 1) times the unlit vertex RGB, blended with 136
+        // alpha from the first map. Alpha 17 from the second map is ignored.
+        assert_eq!(color[3 * 8 + 6], [48, 37, 30, 255]);
     }
 
     #[test]

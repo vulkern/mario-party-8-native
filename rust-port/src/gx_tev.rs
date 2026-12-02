@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The ordinary path of one GX texture environment (TEV) stage.
+//! The ordinary path of the GX texture environment (TEV).
 //!
 //! The integer combiner uses the equations documented by Dolphin's
 //! [pixel shader generator](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/PixelShaderGen.cpp).
@@ -67,6 +67,7 @@ impl GxTevRegisters {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GxTevError {
     MultipleStages,
+    MoreThanTwoStages,
     TextureSampling,
     IndirectStage,
     CompareCombiner,
@@ -77,6 +78,7 @@ impl GxTevError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::MultipleStages => "GX software requires one TEV stage",
+            Self::MoreThanTwoStages => "GX software supports at most two TEV stages",
             Self::TextureSampling => {
                 "GX software TEV requires an enabled texture map and coordinate 0 or 1"
             }
@@ -102,6 +104,7 @@ struct Combiner {
     subtract: bool,
     scale: u32,
     clamp: bool,
+    destination: usize,
 }
 
 impl Combiner {
@@ -122,10 +125,11 @@ impl Combiner {
             subtract: (word >> 18) & 1 != 0,
             clamp: (word >> 19) & 1 != 0,
             scale: (word >> 20) & 3,
+            destination: ((word >> 22) & 3) as usize,
         })
     }
 
-    fn mix(self, [a, b, c, d]: [i32; 4]) -> u8 {
+    fn mix(self, [a, b, c, d]: [i32; 4]) -> i32 {
         // A, B and C take the low byte. D retains its signed eleven-bit value.
         let [a, b, c] = [a, b, c].map(|value| value & 255);
         let weight = c + (c >> 7);
@@ -143,9 +147,9 @@ impl Combiner {
             accumulator >>= 1;
         }
         if self.clamp {
-            accumulator.clamp(0, 255) as u8
+            accumulator.clamp(0, 255)
         } else {
-            accumulator.clamp(-1024, 1023) as u8
+            accumulator.clamp(-1024, 1023)
         }
     }
 }
@@ -171,12 +175,18 @@ impl GxTevStage {
         if bp[0] & (15 << 10) != 0 {
             return Err(GxTevError::MultipleStages);
         }
-        if bp[0] & (7 << 16) != 0 || bp[0x10] & 0x1f_ffff != 0 {
+        Self::from_bp_at(bp, 0)
+    }
+
+    fn from_bp_at(bp: &[u32; 256], stage: usize) -> Result<Self, GxTevError> {
+        if bp[0] & (7 << 16) != 0 || bp[0x10 + stage] & 0x1f_ffff != 0 {
             return Err(GxTevError::IndirectStage);
         }
-        let color = Combiner::from_word(bp[0xc0], 0, 4)?;
-        let alpha = Combiner::from_word(bp[0xc1], 4, 3)?;
-        let order = bp[0x28];
+        let alpha_word = bp[0xc1 + stage * 2];
+        let color = Combiner::from_word(bp[0xc0 + stage * 2], 0, 4)?;
+        let alpha = Combiner::from_word(alpha_word, 4, 3)?;
+        let order = bp[0x28] >> (stage * 12);
+        let konst = bp[0xf6] >> (stage * 10);
         let reads_texture =
             color.inputs.iter().any(|input| matches!(input, 8 | 9)) || alpha.inputs.contains(&4);
         if reads_texture && (order & (1 << 6) == 0 || (order >> 3) & 7 > 1) {
@@ -203,11 +213,11 @@ impl GxTevStage {
             color,
             alpha,
             raster_channel,
-            raster_swap: swap_table(bp[0xc1] & 3),
+            raster_swap: swap_table(alpha_word & 3),
             texture_order: reads_texture.then_some(order as u8),
-            texture_swap: swap_table((bp[0xc1] >> 2) & 3),
-            konst_rgb: ((bp[0xf6] >> 4) & 31) as usize,
-            konst_alpha: ((bp[0xf6] >> 9) & 31) as usize,
+            texture_swap: swap_table((alpha_word >> 2) & 3),
+            konst_rgb: ((konst >> 4) & 31) as usize,
+            konst_alpha: ((konst >> 9) & 31) as usize,
         })
     }
 
@@ -236,6 +246,17 @@ impl GxTevStage {
         raster_color: [u8; 4],
         texel: [u8; 4],
     ) -> [u8; 4] {
+        self.evaluate(registers, &registers.regular, raster_color, texel)
+            .map(|channel| channel as u8)
+    }
+
+    fn evaluate(
+        self,
+        registers: &GxTevRegisters,
+        regular: &[[i32; 4]; 4],
+        raster_color: [u8; 4],
+        texel: [u8; 4],
+    ) -> [i32; 4] {
         let raster = if self.raster_channel.is_some() {
             self.raster_swap
                 .map(|channel| i32::from(raster_color[channel]))
@@ -252,7 +273,7 @@ impl GxTevStage {
             0..=7 => {
                 let register = usize::from(input / 2);
                 let component = if input & 1 == 0 { channel } else { 3 };
-                registers.regular[register][component]
+                regular[register][component]
             }
             8 => texture[channel],
             9 => texture[3],
@@ -265,7 +286,7 @@ impl GxTevStage {
             _ => unreachable!("invalid TEV color input"),
         };
         let alpha_input = |input: u8| match input {
-            0..=3 => registers.regular[usize::from(input)][3],
+            0..=3 => regular[usize::from(input)][3],
             4 => texture[3],
             5 => raster[3],
             6 => registers.konst_alpha(self.konst_alpha),
@@ -276,13 +297,58 @@ impl GxTevStage {
             self.color
                 .mix(self.color.inputs.map(|input| color_input(input, channel)))
         };
-        // The last stage provides output even when the destination is a regular register.
         [
             rgb(0),
             rgb(1),
             rgb(2),
             self.alpha.mix(self.alpha.inputs.map(alpha_input)),
         ]
+    }
+}
+
+pub(crate) struct GxTevProgram {
+    first: GxTevStage,
+    second: Option<GxTevStage>,
+}
+
+impl GxTevProgram {
+    pub(crate) fn from_bp(bp: &[u32; 256]) -> Result<Self, GxTevError> {
+        let count_minus_one = (bp[0] >> 10) & 15;
+        if count_minus_one > 1 {
+            return Err(GxTevError::MoreThanTwoStages);
+        }
+        Ok(Self {
+            first: GxTevStage::from_bp_at(bp, 0)?,
+            second: (count_minus_one == 1)
+                .then(|| GxTevStage::from_bp_at(bp, 1))
+                .transpose()?,
+        })
+    }
+
+    pub(crate) fn stages(&self) -> [Option<GxTevStage>; 2] {
+        [Some(self.first), self.second]
+    }
+
+    pub(crate) fn shade(
+        &self,
+        registers: &GxTevRegisters,
+        raster_color: [u8; 4],
+        texels: [[u8; 4]; 2],
+    ) -> [u8; 4] {
+        let Some(second) = self.second else {
+            return self.first.shade(registers, raster_color, texels[0]);
+        };
+        // Both components read the stage's input bank before either writes.
+        // The intermediate bank is signed and local to the current fragment.
+        let first = self
+            .first
+            .evaluate(registers, &registers.regular, raster_color, texels[0]);
+        let mut regular = registers.regular;
+        regular[self.first.color.destination][..3].copy_from_slice(&first[..3]);
+        regular[self.first.alpha.destination][3] = first[3];
+        second
+            .evaluate(registers, &regular, raster_color, texels[1])
+            .map(|channel| channel as u8)
     }
 }
 
@@ -361,9 +427,9 @@ mod tests {
         assert_eq!(as_d.shade(&registers, [0; 4], [0; 4]), [0, 255, 0, 0]);
 
         let doubled = Combiner::from_word((1 << 16) | (1 << 20), 0, 4).unwrap();
-        assert_eq!(doubled.mix([50, 100, 128, -20]), 110);
+        assert_eq!(doubled.mix([50, 100, 128, -20]), 366);
         let half_subtract = Combiner::from_word((1 << 18) | (3 << 20), 0, 4).unwrap();
-        assert_eq!(half_subtract.mix([50, 100, 128, 50]), 243);
+        assert_eq!(half_subtract.mix([50, 100, 128, 50]), -13);
         let ordinary = Combiner::from_word(0, 0, 4).unwrap();
         assert_eq!(ordinary.mix([-1, 100, 0, 0]), 255);
         assert_eq!(ordinary.mix([50, 100, 255, 0]), 100);
@@ -381,6 +447,39 @@ mod tests {
         assert!(matches!(
             GxTevStage::from_bp(&compare),
             Err(GxTevError::CompareCombiner)
+        ));
+    }
+
+    #[test]
+    fn carries_full_signed_intermediates_and_independent_destinations_between_stages() {
+        let mut registers = GxTevRegisters::default();
+        // C2 RGB has two values outside the unsigned output range.
+        registers.write_bp(0xe6, pair(0x6d4, 0)); // R = -300
+        registers.write_bp(0xe7, pair(60, 600)); // B = 60, G = 600
+        registers.write_bp(0xe0, pair(0, 123)); // APREV = 123
+        let mut bp = bp_stage([15, 15, 15, 6], [7, 7, 7, 0]);
+        bp[0] = 1 << 10;
+        bp[0xc0] = (bp[0xc0] & !(1 << 19)) | (1 << 22); // RGB to C0, signed.
+        bp[0xc1] |= 2 << 22; // Alpha to C1.
+        bp[0xc2] = (1 << 19) | (3 << 22) | 0xfff2; // C0 RGB -> C2.
+        bp[0xc3] = (1 << 19) | (1 << 22) | 0xffa0; // C1 alpha -> C0.
+        let program = GxTevProgram::from_bp(&bp).unwrap();
+        assert_eq!(
+            program.shade(&registers, [0; 4], [[0; 4]; 2]),
+            [0, 255, 60, 123]
+        );
+        assert_eq!(registers.regular[1], [0; 4]);
+        assert_eq!(registers.regular[2], [0; 4]);
+
+        bp[0x11] = 1;
+        assert!(matches!(
+            GxTevProgram::from_bp(&bp),
+            Err(GxTevError::IndirectStage)
+        ));
+        bp[0] = 2 << 10;
+        assert!(matches!(
+            GxTevProgram::from_bp(&bp),
+            Err(GxTevError::MoreThanTwoStages)
         ));
     }
 }
