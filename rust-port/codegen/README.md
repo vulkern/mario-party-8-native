@@ -52,14 +52,19 @@ DOL text when an indirect call has no statically discovered target. This can
 increase build time and uses a separate reusable cache. Unsupported opcodes
 still stop at their guest address if executed.
 Use `-LinkedTextDumpDirectory ./captures` to capture executable REL sections
-from the guest's module queue at a probe stop. The log prints each file and its
-guest address. Pass those relocated sections to a later build with
-`-LinkedText @{ '80778600' = './captures/path-to-section.bin' }`, using the
-addresses recorded in your own run. The game's OSLink code still loads and
-relocates the module. The generated Rust checks each linked instruction against
-guest RAM and stops if the current instruction has no compiled version. If
-modules from different runs reuse the same address, pass both snapshot paths as
-an array in the value for that address. Keep these game-code captures local.
+from the guest's module queue at a probe stop. Each pass writes to its own
+`rel-*` child directory. Pass that exact child to a later build with
+`-LinkedTextFrom './captures/rel-…'`. The build reads guest addresses from the
+snapshot filenames. With `-ReuseBuild`, it also imports roots from the matching
+DOL profile when that profile is available. `-CompileOnly` builds without
+starting the guest.
+
+The game's OSLink code still loads and relocates the module. The generated Rust
+checks each linked instruction against guest RAM and stops if the current
+instruction has no compiled version. To combine relocated sections from
+different captures, pass an explicit map such as
+`-LinkedText @{ '80778600' = @('./run1/section.bin', './run2/section.bin') }`,
+using the addresses reported by your runs. Keep these game-code captures local.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
 The GX summary counts complete draw packets, packets accepted by the renderer,
 and display copies. An accepted packet can still be culled or masked.

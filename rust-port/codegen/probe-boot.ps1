@@ -7,6 +7,8 @@ param(
     [int] $PpcQuantum = 1,
     [string[]] $Root = @(),
     [System.Collections.IDictionary] $LinkedText,
+    [ValidateNotNullOrEmpty()]
+    [string] $LinkedTextFrom,
     [string] $FontDirectory,
     [string] $DspRomDirectory,
     [string] $DiscPath,
@@ -43,8 +45,24 @@ param(
 $ErrorActionPreference = 'Stop'
 $dol = (Get-Item -LiteralPath $DolPath).FullName
 $linkedArgs = @()
-if ($LinkedText.Count) {
-    if ($TranslateAllText) { throw '-LinkedText currently uses reachable DOL translation.' }
+if ($LinkedTextFrom) {
+    if ($PSBoundParameters.ContainsKey('LinkedText')) { throw 'Use either -LinkedTextFrom or -LinkedText.' }
+    $capture = Get-Item -LiteralPath $LinkedTextFrom
+    if (!$capture.PSIsContainer) { throw '-LinkedTextFrom requires one REL snapshot directory.' }
+    $sections = @(Get-ChildItem -LiteralPath $capture.FullName -Force | Sort-Object -Property Name)
+    if (!$sections.Count) { throw 'The REL snapshot directory is empty.' }
+    foreach ($section in $sections) {
+        if ($section.PSIsContainer -or $section.Name -cnotmatch '^module-(?<id>[0-9a-f]{8})-section-(?<index>0|[1-9][0-9]{0,2})-(?<address>[0-9a-f]{8})\.bin$') {
+            throw "Unexpected REL snapshot entry '$($section.Name)'. Select the generated rel-* directory itself."
+        }
+        $address = $Matches.address
+        if ($Matches.id -eq '00000000' -or [int]$Matches.index -ge 256 -or
+            ([Convert]::ToUInt32($address, 16) -band 3) -or !$section.Length -or ($section.Length -band 3)) {
+            throw "Invalid REL snapshot entry '$($section.Name)'."
+        }
+        $linkedArgs += '--section', $address, $section.FullName
+    }
+} elseif ($LinkedText.Count) {
     foreach ($entry in $LinkedText.GetEnumerator()) {
         foreach ($path in @($entry.Value)) {
             $section = Get-Item -LiteralPath ([string] $path)
@@ -53,6 +71,7 @@ if ($LinkedText.Count) {
         }
     }
 }
+if ($linkedArgs.Count -and $TranslateAllText) { throw 'Linked text currently uses reachable DOL translation.' }
 $probeArgs = @()
 if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
@@ -92,14 +111,15 @@ if ($PlayAudio) {
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $runId = [Guid]::NewGuid().ToString('N')
-if ($LinkedTextDumpDirectory) {
+$linkedDump = if ($LinkedTextDumpDirectory) {
     $directory = Get-Item -LiteralPath $LinkedTextDumpDirectory
     if (!$directory.PSIsContainer) { throw 'The linked text dump destination must be a directory.' }
-    $probeArgs += '--linked-text-dump', (Join-Path $directory.FullName "rel-$runId")
+    $directory.FullName
 }
 $buildName = $runId
 if ($ReuseBuild) {
-    $buildName = 'dol-' + (Get-FileHash -LiteralPath $dol -Algorithm SHA256).Hash.ToLowerInvariant()
+    $baseBuildName = 'dol-' + (Get-FileHash -LiteralPath $dol -Algorithm SHA256).Hash.ToLowerInvariant()
+    $buildName = $baseBuildName
     if ($TranslateAllText) { $buildName += '-all-text' }
     if ($linkedArgs.Count) { $buildName += '-linked-text' }
 }
@@ -134,7 +154,7 @@ mp8-disc = { path = "../../../rust-port" }
     if ($PlayAudio) {
         $manifestText += "`n" + 'wii-recomp-audio-output = { path = "../../../rust-port/audio-output" }'
     }
-    $manifestText += "`n`n[features]`npresent = []`naudio-output = []"
+    $manifestText += "`n`n[features]`npresent = []`naudio-output = []`n`n[profile.dev]`ndebug = 0"
     if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -Raw).TrimEnd() -cne $manifestText.TrimEnd()) {
         Set-Content -LiteralPath $manifest -Value $manifestText -Encoding Ascii
     }
@@ -158,6 +178,23 @@ mp8-disc = { path = "../../../rust-port" }
     }
     $rootFile = Join-Path $work 'roots.txt'
     $roots = @($Root)
+    if ($ReuseBuild -and $linkedArgs.Count) {
+        $baseWork = Join-Path $probeRoot $baseBuildName
+        $baseRoots = Join-Path $baseWork 'roots.txt'
+        $baseLockPath = Join-Path $baseWork 'build.lock'
+        if ((Test-Path -LiteralPath $baseRoots -PathType Leaf) -and (Test-Path -LiteralPath $baseLockPath -PathType Leaf)) {
+            $baseLock = $null
+            try {
+                $baseLock = [IO.File]::Open($baseLockPath, 'Open', 'Read', 'Read')
+            } catch [IO.IOException] {
+                Write-Warning 'The reusable DOL build is busy or unavailable. Linked translation will use the linked profile and any -Root addresses supplied.'
+            }
+            if ($baseLock) {
+                try { $roots += Get-Content -LiteralPath $baseRoots }
+                finally { $baseLock.Dispose() }
+            }
+        }
+    }
     if ($ReuseBuild -and (Test-Path -LiteralPath $rootFile -PathType Leaf)) {
         $roots += Get-Content -LiteralPath $rootFile
     }
@@ -189,6 +226,7 @@ mp8-disc = { path = "../../../rust-port" }
         }
         $observed = Join-Path $work "indirect-$runId-$pass.txt"
         $argsForPass = @($probeArgs)
+        if ($linkedDump) { $argsForPass += '--linked-text-dump', (Join-Path $linkedDump "rel-$runId-$pass") }
         if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
         if ($frameDump) {
             $argsForPass += '--frame-bmp', (Join-Path $frameDump "wii-frame-$runId-$pass.bmp")
