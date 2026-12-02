@@ -628,6 +628,25 @@ impl DspCore {
                 self.write_product(left * right * scale);
                 self.apply_extension(writes);
             }
+            _ if op & 0xe700 == 0xc000 || op & 0xe600 == 0xc400 => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let source = usize::from((op >> 12) & 1);
+                let secondary = usize::from((op >> 11) & 1);
+                // Multiplication uses the raw signed middle word even in SET40 mode.
+                let middle = i64::from((self.accumulators[source] >> 16) as i16);
+                let high = i64::from(self.registers[0x1a + secondary] as i16);
+                let scale = if self.registers[SR] & SR_MUL_MODIFY == 0 {
+                    2
+                } else {
+                    1
+                };
+                if op & 0x0400 != 0 {
+                    let sum = sign_40(self.accumulators[acc] + self.product());
+                    self.store_arithmetic_result(acc, sum);
+                }
+                self.write_product(middle * high * scale);
+                self.apply_extension(writes);
+            }
             _ if op & 0xe700 == 0xc100 => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let left = self.accumulators[usize::from((op >> 11) & 1)];
@@ -1179,6 +1198,61 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_mulc_and_mulcac_use_signed_raw_operands_and_the_old_product() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xd000_d400));
+        assert!(ram.write(0x104, 4, 0xdc31_d431));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let source = 0x12_fffe_34cd; // Raw AC1.M is -2, despite saturated reads yielding 0x7fff.
+        core.accumulators = [0x7f_ffff_0002, source];
+        core.registers[0x1a] = 0x8001;
+        core.registers[0x1b] = 0x8000;
+        core.registers[1] = 0x200;
+        let modes = SR_MUL_MODIFY | SR_MUL_UNSIGNED | SR_40_BIT | SR_STICKY | SR_LOGIC_ZERO;
+        let initial = modes | SR_CARRY | SR_OVERFLOW;
+        core.registers[SR] = initial;
+
+        core.step(&mut mail, &mut ram).unwrap(); // MULC AC1.M, AX0.H (0xd000).
+        assert_eq!(core.product(), 65_534);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[0xfffe, 0, 0, 0]);
+        assert_eq!(core.accumulators, [0x7f_ffff_0002, source]);
+        assert_eq!(core.registers[SR], initial);
+
+        core.step(&mut mail, &mut ram).unwrap(); // MULCAC AC1.M, AX0.H, AC0 (0xd400).
+        assert_eq!(core.accumulators, [-0x80_0000_0000, source]);
+        assert_eq!(core.product(), 65_534);
+        assert_eq!(core.registers[SR], modes | SR_SIGN | SR_WIDE | SR_TOP_EQUAL);
+
+        core.accumulators[0] = -0x1_0000;
+        core.step(&mut mail, &mut ram).unwrap(); // MULCAC with AX1.H and parallel AC0.M store.
+        assert_eq!(core.accumulators, [-2, source]);
+        assert_eq!(core.product(), 65_536);
+        assert_eq!(core.data[0x200], 0xffff);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(core.registers[SR], modes | SR_SIGN | SR_TOP_EQUAL);
+
+        core.registers[SR] &= !SR_MUL_MODIFY; // M2 doubles the new product only.
+        core.step(&mut mail, &mut ram).unwrap(); // The second PAL loop form (0xd431).
+        assert_eq!(core.pc, 4);
+        assert_eq!(core.accumulators, [65_534, source]);
+        assert_eq!(core.product(), 131_068);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[0xfffc, 1, 0, 0]);
+        assert_eq!(core.data[0x201], 0xffff);
+        assert_eq!(core.registers[1], 0x202);
+        assert_eq!(core.registers[SR], (modes & !SR_MUL_MODIFY) | SR_TOP_EQUAL);
+    }
 
     #[test]
     fn pal_subtracts_the_other_40_bit_accumulator_and_preserves_parallel_inputs() {
