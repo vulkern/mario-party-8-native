@@ -33,8 +33,8 @@ and display copies. An accepted packet can still be culled or masked.
 Use `-MeasureFrames` to report wall-clock intervals between captured GX display
 copies. Headless captures measure the probe and its readback work. On-screen
 presentation needs its own timing source.
-Use `-TraceDspDma` to record a bounded set of DSP writes to Wii RAM and
-compare their addresses with the latest latched audio buffer.
+Use `-TraceDspDma` to record bounded summaries of DSP reads and writes.
+The trace compares writeback addresses with the audio buffer.
 Use `-FrameDumpDirectory` with an existing local directory to save the last
 available scanout or display copy as a BMP. Each probe run picks a unique
 name, and writes no file if execution never produced a frame.

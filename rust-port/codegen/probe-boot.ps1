@@ -46,7 +46,7 @@ if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
-if ($TraceDspDma) { $probeArgs += '--dsp-dma-trace', 'writes' }
+if ($TraceDspDma) { $probeArgs += '--dsp-dma-trace', 'transfers' }
 if ($Present) {
     if ($env:OS -ne 'Windows_NT') { throw 'The Rust output window is available on Windows.' }
     $probeArgs += '--window-fps', $PresentationFps.ToString()

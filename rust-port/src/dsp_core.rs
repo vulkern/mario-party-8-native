@@ -39,7 +39,7 @@ const DMA_DSP_ADDRESS: u16 = 0xffcd;
 const DMA_CPU_HIGH: u16 = 0xffce;
 const DMA_CPU_LOW: u16 = 0xffcf;
 const DMA_MASK: u16 = 0xffef;
-const RECENT_WRITEBACKS: usize = 64;
+const RECENT_DMA_TRANSFERS: usize = 64;
 
 /// A completed DSP data RAM writeback to Wii physical memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +67,18 @@ impl DspDmaWriteback {
     }
 }
 
+/// A completed transfer from Wii physical memory into the DSP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DspDmaRead {
+    pub pc: u16,
+    pub dsp_word: u16,
+    pub physical_address: u32,
+    pub bytes: u16,
+    pub nonzero_words: u16,
+    /// True for instruction RAM transfers and false for data RAM transfers.
+    pub instruction_memory: bool,
+}
+
 /// Cumulative diagnostics since tracing was enabled for this DSP core.
 #[derive(Debug)]
 pub struct DspDmaWritebackReport {
@@ -77,8 +89,12 @@ pub struct DspDmaWritebackReport {
     pub overlap_transfers: u64,
     pub overlap_bytes: u64,
     pub overlap_nonzero_words: u64,
+    pub total_read_transfers: u64,
+    pub total_read_bytes: u64,
+    pub total_read_nonzero_words: u64,
     monitored_range: Option<Range<u32>>,
     recent: VecDeque<DspDmaWriteback>,
+    recent_reads: VecDeque<DspDmaRead>,
 }
 
 impl DspDmaWritebackReport {
@@ -90,14 +106,33 @@ impl DspDmaWritebackReport {
             overlap_transfers: 0,
             overlap_bytes: 0,
             overlap_nonzero_words: 0,
+            total_read_transfers: 0,
+            total_read_bytes: 0,
+            total_read_nonzero_words: 0,
             monitored_range: None,
-            recent: VecDeque::with_capacity(RECENT_WRITEBACKS),
+            recent: VecDeque::with_capacity(RECENT_DMA_TRANSFERS),
+            recent_reads: VecDeque::with_capacity(RECENT_DMA_TRANSFERS),
         }
     }
 
     /// The most recent 64 transfers, oldest first. Totals include evicted entries.
     pub fn recent(&self) -> impl DoubleEndedIterator<Item = &DspDmaWriteback> + ExactSizeIterator {
         self.recent.iter()
+    }
+
+    /// The most recent 64 reads, oldest first. Totals include evicted entries.
+    pub fn recent_reads(&self) -> impl DoubleEndedIterator<Item = &DspDmaRead> + ExactSizeIterator {
+        self.recent_reads.iter()
+    }
+
+    fn record_read(&mut self, entry: DspDmaRead) {
+        self.total_read_transfers += 1;
+        self.total_read_bytes += u64::from(entry.bytes);
+        self.total_read_nonzero_words += u64::from(entry.nonzero_words);
+        if self.recent_reads.len() == RECENT_DMA_TRANSFERS {
+            self.recent_reads.pop_front();
+        }
+        self.recent_reads.push_back(entry);
     }
 
     fn record(&mut self, mut entry: DspDmaWriteback, written: &[u8]) {
@@ -125,7 +160,7 @@ impl DspDmaWritebackReport {
                 self.overlap_nonzero_words += u64::from(entry.overlap_nonzero_words);
             }
         }
-        if self.recent.len() == RECENT_WRITEBACKS {
+        if self.recent.len() == RECENT_DMA_TRANSFERS {
             self.recent.pop_front();
         }
         self.recent.push_back(entry);
@@ -1191,6 +1226,16 @@ impl DspDma {
             for (word, input) in words.iter_mut().zip(input.chunks_exact(2)) {
                 *word = u16::from_be_bytes([input[0], input[1]]);
             }
+            if let Some(report) = &mut self.writebacks {
+                report.record_read(DspDmaRead {
+                    pc,
+                    dsp_word: self.dsp_address,
+                    physical_address: self.cpu_address & 0x3fff_ffff,
+                    bytes: bytes as u16,
+                    nonzero_words: words.iter().filter(|&&word| word != 0).count() as u16,
+                    instruction_memory: self.control & 3 == 2,
+                });
+            }
         }
         Ok(())
     }
@@ -1199,6 +1244,91 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_read_trace_counts_aux_input_and_bounds_recent_data_and_instruction_reads() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let source = 0x1000_2000;
+        assert!(ram.write(source, 4, 0x0000_1234));
+        assert!(ram.write(source + 4, 4, 0xffff_0000));
+        core.dma.cpu_address = source | 0x8000_0000;
+        core.dma.dsp_address = 0x0820;
+        core.write_data(0x0690, DMA_LENGTH, 0x0480, &mut mail, &mut ram)
+            .unwrap();
+        assert!(core.dma_writeback_report().is_none());
+
+        core.enable_dma_writeback_report();
+        core.write_data(0x0690, DMA_LENGTH, 0x0480, &mut mail, &mut ram)
+            .unwrap();
+        assert_eq!(&core.data[0x0820..0x0824], &[0, 0x1234, 0xffff, 0]);
+        let first = core
+            .dma_writeback_report()
+            .unwrap()
+            .recent_reads()
+            .next()
+            .copied();
+        assert_eq!(
+            first,
+            Some(DspDmaRead {
+                pc: 0x0690,
+                dsp_word: 0x0820,
+                physical_address: source,
+                bytes: 0x0480,
+                nonzero_words: 2,
+                instruction_memory: false,
+            })
+        );
+
+        core.dma.cpu_address = source | 0xc000_0000;
+        core.dma.dsp_address = 0x0300;
+        core.dma.control = 2;
+        for pc in 1..=65_u16 {
+            core.write_data(0x0690 + pc, DMA_LENGTH, 8, &mut mail, &mut ram)
+                .unwrap();
+        }
+        assert_eq!(&core.instructions[0x0300..0x0304], &[0, 0x1234, 0xffff, 0]);
+        core.write_data(0x1700, DMA_LENGTH, 0, &mut mail, &mut ram)
+            .unwrap();
+        core.dma.mask = 1;
+        core.write_data(0x1701, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        core.dma.mask = 0;
+        core.dma.cpu_address = 0x3fff_ffff;
+        assert!(
+            core.write_data(0x1702, DMA_LENGTH, 8, &mut mail, &mut ram)
+                .is_err()
+        );
+
+        let report = core.dma_writeback_report().unwrap();
+        assert_eq!(report.total_transfers, 0);
+        assert_eq!(report.total_read_transfers, 66);
+        assert_eq!(report.total_read_bytes, 0x0480 + 65 * 8);
+        assert_eq!(report.total_read_nonzero_words, 66 * 2);
+        assert_eq!(report.recent_reads().len(), 64);
+        assert_eq!(report.recent_reads().next().unwrap().pc, 0x0692);
+        assert_eq!(
+            report.recent_reads().next_back().copied(),
+            Some(DspDmaRead {
+                pc: 0x0690 + 65,
+                dsp_word: 0x0300,
+                physical_address: source,
+                bytes: 8,
+                nonzero_words: 2,
+                instruction_memory: true,
+            })
+        );
+    }
 
     #[test]
     fn pal_dec_wraps_the_full_accumulator_and_stores_the_pre_instruction_middle_word() {
@@ -1606,7 +1736,7 @@ mod tests {
         assert!(core.dma_writeback_report().is_none());
 
         core.enable_dma_writeback_report();
-        for index in 0..(RECENT_WRITEBACKS + 2) as u16 {
+        for index in 0..(RECENT_DMA_TRANSFERS + 2) as u16 {
             core.dma.cpu_address = 0x9000_1000 + u32::from(index) * 32;
             core.write_data(index, DMA_LENGTH, 8, &mut mail, &mut ram)
                 .unwrap();

@@ -116,7 +116,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 measure_frames = true;
             }
             [flag, path] if flag == "--frame-bmp" => frame_bmp = Some(path.as_os_str()),
-            [flag, mode] if flag == "--dsp-dma-trace" && mode == "writes" => {
+            [flag, mode] if flag == "--dsp-dma-trace" && (mode == "writes" || mode == "transfers") => {
                 bus.0.enable_dsp_dma_writeback_report();
             }
             #[cfg(feature = "present")]
@@ -505,6 +505,17 @@ fn report_dsp_dma(machine: &BootMachine) {
             "DSP {:#06x}, DMEM {:#06x} -> Wii {:#010x}, {} bytes, {} nonzero words, {} active-audio overlap bytes",
             record.pc, record.dsp_word, record.physical_address, record.bytes, record.nonzero_words,
             record.overlap_bytes,
+        );
+    }
+    println!(
+        "DSP DMA reads in current program: {} transfers, {} bytes, {} nonzero 16-bit words",
+        report.total_read_transfers, report.total_read_bytes, report.total_read_nonzero_words,
+    );
+    for record in report.recent_reads().rev().take(8).rev() {
+        let memory = if record.instruction_memory { "IRAM" } else { "DMEM" };
+        println!(
+            "DSP {:#06x}, Wii {:#010x} -> {memory} {:#06x}, {} bytes, {} nonzero words",
+            record.pc, record.physical_address, record.dsp_word, record.bytes, record.nonzero_words,
         );
     }
 }
