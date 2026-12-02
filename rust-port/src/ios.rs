@@ -1735,9 +1735,40 @@ mod tests {
         send_ipc(&mut machine, bulk_in_request, &bulk_in);
         assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
 
-        let reset = bluetooth_control(&mut machine.ram, fd, &[3, 0x0c, 0]);
-        assert_eq!(submit_ipc(&mut machine, control_request, &reset), 3);
+        machine.ram.dma_bytes(0x1c00, 32).unwrap().fill(0xcc);
+        let disconnect = bluetooth_control(&mut machine.ram, fd, &[6, 4, 3, 0, 1, 0x13]);
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        send_ipc(&mut machine, control_request, &disconnect);
+        assert_eq!(read_ipc_reply(&mut machine, interrupt_request, IOCTLV), 6);
+        assert_eq!(
+            machine.ram.read_bytes(0x1a00, 6).unwrap(),
+            &[0x0f, 4, 0, 1, 6, 4]
+        );
+        assert_eq!(read_ipc_reply(&mut machine, control_request, IOCTLV), 6);
         assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 6);
+        assert_eq!(
+            machine.ram.read_bytes(0x1a00, 6).unwrap(),
+            &[5, 4, 0, 0, 1, 0x16]
+        );
+        machine.poll_wii_remotes_at(1_822_500);
+        assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
+        assert_eq!(machine.ram.read_bytes(0x1c00, 32).unwrap(), &[0xcc; 32]);
+        let disconnected = machine.wii_bluetooth_diagnostics();
+        assert_eq!(
+            (disconnected.connected_links, disconnected.hid_ready_links),
+            (0, 0)
+        );
+        assert_eq!(
+            disconnected.hid_input_reports_delivered,
+            live.hid_input_reports_delivered
+        );
+
+        let reset = bluetooth_control(&mut machine.ram, fd, &[3, 0x0c, 0]);
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+        send_ipc(&mut machine, control_request, &reset);
+        assert_eq!(read_ipc_reply(&mut machine, interrupt_request, IOCTLV), 6);
+        assert_eq!(read_ipc_reply(&mut machine, control_request, IOCTLV), 3);
         assert_eq!(
             submit_ipc(&mut machine, bulk_out_request, &accepted),
             INVALID
@@ -1750,7 +1781,7 @@ mod tests {
             reset.hid_input_reports_delivered,
             live.hid_input_reports_delivered
         );
-        assert_eq!(reset.hci_commands_received, live.hci_commands_received + 1);
+        assert_eq!(reset.hci_commands_received, live.hci_commands_received + 2);
         assert_eq!(reset.recent_hci_opcodes().last(), Some(&0x0c03));
     }
 

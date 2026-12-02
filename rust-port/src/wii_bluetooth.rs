@@ -22,6 +22,7 @@ use hid::{HidFrame, HidRemote};
 use l2cap::{CONTROL_CID, HidChannels, INTERRUPT_CID, OutgoingSignal, SIGNALING_CID};
 
 const RESET: u16 = 0x0c03;
+const DISCONNECT: u16 = 0x0406;
 const ACCEPT_CONNECTION: u16 = 0x0409;
 const READ_LINK_POLICY: u16 = 0x080c;
 const WRITE_LINK_POLICY: u16 = 0x080d;
@@ -43,6 +44,8 @@ const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
 const MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 const INVALID_COMMAND_PARAMETERS: u8 = 0x12;
+const REMOTE_USER_TERMINATED: u8 = 0x13;
+const LOCAL_HOST_TERMINATED: u8 = 0x16;
 const COMMAND_CREDITS: u8 = 1;
 const COMMAND_HEADER_LEN: usize = 3;
 pub(crate) const MAX_COMMAND_LEN: usize = COMMAND_HEADER_LEN + u8::MAX as usize;
@@ -195,6 +198,7 @@ enum RemoteLink {
     OfferQueued,
     AwaitingAccept,
     Connected,
+    GuestDisconnected,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -291,18 +295,9 @@ impl WiiBluetooth {
                 |event| !matches!(event.kind, EventKind::RemoteOffer(owner) if owner == slot),
             );
             if std::mem::take(link) == RemoteLink::Connected {
-                let [low, high] = remote_handle(slot).to_le_bytes();
-                self.events.push_back(HciEvent::from_payload(
-                    DISCONNECTION_COMPLETE,
-                    &[SUCCESS, low, high, 0x13],
-                    EventKind::Other,
-                ));
+                self.queue_disconnection(slot, REMOTE_USER_TERMINATED);
             }
-            self.link_data[slot] = LinkData::default();
-            self.acl_outgoing.retain(|(owner, _)| *owner != slot);
-            self.active_hid &= !(1 << slot);
-            self.hid[slot] = HidRemote::default();
-            self.hid_replies.retain(|(owner, _)| *owner != slot);
+            self.clear_link_transport(slot);
             self.remote_samples[slot] = None;
         }
         self.offer_remote();
@@ -327,7 +322,7 @@ impl WiiBluetooth {
     /// Submit one complete HCI command without a USB setup header or H4 packet type.
     ///
     /// A malformed packet or an outstanding event leaves controller state intact.
-    /// A valid packet earns one event, including when its command returns an HCI error.
+    /// A valid packet earns a response, including when its command returns an HCI error.
     pub(crate) fn submit_command(&mut self, packet: &[u8]) -> Result<(), CommandError> {
         let Some((&[low, high, length], parameters)) =
             packet.split_first_chunk::<COMMAND_HEADER_LEN>()
@@ -347,19 +342,20 @@ impl WiiBluetooth {
 
         let opcode = u16::from_le_bytes([low, high]);
         self.diagnostics.record_command(opcode);
-        if matches!(
-            opcode,
-            ACCEPT_CONNECTION | READ_LINK_POLICY | WRITE_LINK_POLICY
-        ) {
-            if opcode == ACCEPT_CONNECTION {
-                self.accept_connection(parameters);
-            } else {
+        match opcode {
+            DISCONNECT => self.disconnect(parameters),
+            ACCEPT_CONNECTION => self.accept_connection(parameters),
+            READ_LINK_POLICY | WRITE_LINK_POLICY => {
                 let event = self.link_policy(opcode, parameters);
                 self.events.push_back(event);
             }
-            self.command_pending = true;
-            return Ok(());
+            _ => self.submit_controller_command(opcode, parameters),
         }
+        self.command_pending = true;
+        Ok(())
+    }
+
+    fn submit_controller_command(&mut self, opcode: u16, parameters: &[u8]) {
         let scan_enable = [self.scan_enable];
         let (status, data): (u8, &[u8]) = match (opcode, parameters) {
             (RESET, []) => {
@@ -384,14 +380,51 @@ impl WiiBluetooth {
         };
         self.events
             .push_back(HciEvent::complete(opcode, status, data));
-        self.command_pending = true;
         self.offer_remote();
-        Ok(())
     }
 
     fn lookup_link(&self, handle: u16) -> Option<usize> {
         let slot = usize::from(handle.checked_sub(FIRST_REMOTE_HANDLE)?);
         (self.links.get(slot) == Some(&RemoteLink::Connected)).then_some(slot)
+    }
+
+    fn clear_link_transport(&mut self, slot: usize) {
+        self.link_data[slot] = LinkData::default();
+        self.acl_outgoing.retain(|(owner, _)| *owner != slot);
+        self.active_hid &= !(1 << slot);
+        self.hid[slot] = HidRemote::default();
+        self.hid_replies.retain(|(owner, _)| *owner != slot);
+    }
+
+    fn queue_disconnection(&mut self, slot: usize, reason: u8) {
+        let [low, high] = remote_handle(slot).to_le_bytes();
+        self.events.push_back(HciEvent::from_payload(
+            DISCONNECTION_COMPLETE,
+            &[SUCCESS, low, high, reason],
+            EventKind::Other,
+        ));
+    }
+
+    fn disconnect(&mut self, parameters: &[u8]) {
+        let &[low, high, 0x05 | 0x13..=0x15 | 0x1a | 0x29 | 0x3b] = parameters else {
+            self.events.push_back(HciEvent::command_status(
+                DISCONNECT,
+                INVALID_COMMAND_PARAMETERS,
+            ));
+            return;
+        };
+        let Some(slot) = self.lookup_link(u16::from_le_bytes([low, high])) else {
+            self.events
+                .push_back(HciEvent::command_status(DISCONNECT, UNKNOWN_CONNECTION));
+            return;
+        };
+
+        // Keep the remote registered but wait for an explicit reconnect or reset.
+        self.links[slot] = RemoteLink::GuestDisconnected;
+        self.clear_link_transport(slot);
+        self.events
+            .push_back(HciEvent::command_status(DISCONNECT, SUCCESS));
+        self.queue_disconnection(slot, LOCAL_HOST_TERMINATED);
     }
 
     fn link_policy(&mut self, opcode: u16, parameters: &[u8]) -> HciEvent {
@@ -736,6 +769,62 @@ mod tests {
         expect_next_event(adapter, bytes);
         let mut output = [0; MAX_COMPLETE_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn guest_disconnect_discards_only_its_own_traffic_and_requires_reconnect() {
+        let mut adapter = WiiBluetooth::default();
+        let connect_request = [0, 0x21, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 1, 0, 0x72, 0];
+        for slot in 0..2 {
+            assert!(adapter.set_remote_enabled(slot, true));
+            adapter.links[slot] = RemoteLink::Connected;
+            adapter.link_data[slot].policy = 0xf;
+            let mut frame = connect_request;
+            frame[0] = slot as u8;
+            assert_eq!(adapter.submit_acl(&frame), Ok(()));
+            expect_event(&mut adapter, &[0x13, 5, 1, slot as u8, 1, 1, 0]);
+            let status = adapter.hid[slot].status(None);
+            adapter.hid[slot].stream = Some(status);
+            adapter.hid[slot].initial_status = true;
+            adapter
+                .hid_replies
+                .push_back((slot, HidFrame::input(0x50, status)));
+            assert!(adapter.set_remote_sample(slot, RemoteSample::default()));
+        }
+        adapter.active_hid = 0b11;
+        adapter.scan_enable = PAGE_SCAN;
+        let disconnect = [6, 4, 3, 0, 1, 0x13];
+        for rejected in [&[6, 4, 2, 0, 1][..], &[6, 4, 3, 0, 1, 0x16]] {
+            assert_eq!(adapter.submit_command(rejected), Ok(()));
+            expect_event(&mut adapter, &[0x0f, 4, 0x12, 1, 6, 4]);
+        }
+        assert_eq!(adapter.diagnostics().connected_links, 2);
+        assert_eq!(adapter.submit_command(&disconnect), Ok(()));
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 6, 4]);
+        expect_event(&mut adapter, &[5, 4, 0, 0, 1, 0x16]);
+        assert_eq!(adapter.diagnostics().connected_links, 1);
+        assert_eq!(adapter.diagnostics().hid_ready_links, 1);
+        assert_eq!(adapter.active_hid, 0b10);
+        assert_eq!(adapter.link_data[0].policy, 0);
+        assert_eq!(adapter.link_data[1].policy, 0xf);
+        assert!(adapter.hid[0].stream.is_none());
+        assert!(adapter.hid[1].stream.is_some());
+        assert!(!adapter.hid[0].initial_status);
+        assert!(adapter.hid[1].initial_status);
+        assert_eq!(adapter.acl_outgoing.len(), 1);
+        assert_eq!(adapter.acl_outgoing[0].0, 1);
+        assert_eq!(adapter.hid_replies.len(), 1);
+        assert_eq!(adapter.hid_replies[0].0, 1);
+        assert!(adapter.remote_samples[0].is_some());
+        assert!(adapter.remotes.identity(0).is_some());
+        assert_eq!(adapter.submit_command(&disconnect), Ok(()));
+        expect_event(&mut adapter, &[0x0f, 4, 2, 1, 6, 4]);
+        assert!(adapter.set_remote_enabled(0, false));
+        assert!(adapter.set_remote_enabled(0, true));
+        expect_event(
+            &mut adapter,
+            &[4, 10, 1, 0, 0x1f, 0x19, 0, 0, 4, 0x25, 0, 1],
+        );
     }
 
     #[test]
