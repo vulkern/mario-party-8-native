@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::{
-    gx_framebuffer::Framebuffer,
+    gx_framebuffer::{Framebuffer, GxEfbCopyError},
     gx_tev::GxTevRegisters,
     gx_texture::{GxTlut, GxTlutLoadError},
     gx_vertex::{GxDraw, GxDrawSink, GxTopology, GxVertex, GxVertexError, VertexLayout},
@@ -21,7 +21,7 @@ pub enum GxDecodeError {
     DisplayListSource { address: u32, bytes: usize },
     IncompleteDisplayList { address: u32, offset: usize },
     NestedDisplayList,
-    EfbCopy(&'static str),
+    EfbCopy(GxEfbCopyError),
     TlutLoad(GxTlutLoadError),
     Vertex { opcode: u8, error: GxVertexError },
     DrawRequiresRenderer { topology: GxTopology, vertices: u16 },
@@ -57,7 +57,7 @@ impl std::fmt::Display for GxDecodeError {
                 )
             }
             Self::NestedDisplayList => write!(formatter, "nested GX display list"),
-            Self::EfbCopy(reason) => write!(formatter, "GX framebuffer copy stopped: {reason}"),
+            Self::EfbCopy(error) => error.fmt(formatter),
             Self::TlutLoad(error) => error.fmt(formatter),
             Self::Vertex { opcode, error } => write!(formatter, "GX draw {opcode:#04x}: {error}"),
             Self::DrawRequiresRenderer { topology, vertices } => {
@@ -236,10 +236,9 @@ impl GxCommands {
                         0x43 => self.framebuffer.set_color_format(value & 7),
                         0x45 if value & 0xff == 2 => pixel.finish(),
                         0x47 | 0x48 => pixel.set_token(value as u16, register == 0x48),
-                        0x52 => self
-                            .framebuffer
-                            .copy(&self.bp, ram)
-                            .map_err(GxDecodeError::EfbCopy)?,
+                        0x52 => self.framebuffer.copy(&self.bp, ram).map_err(|reason| {
+                            GxDecodeError::EfbCopy(GxEfbCopyError::from_bp(reason, &self.bp))
+                        })?,
                         0x65 => self
                             .tlut
                             .load(self.bp[0x64], value, ram)
@@ -326,6 +325,51 @@ mod tests {
     use super::*;
     use crate::{gx_software::GxSoftwareRenderer, gx_tev::GxTevStage};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn reports_the_effective_masked_texture_copy_state_on_failure() {
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let mut fifo = Vec::new();
+        for (register, value) in [
+            (0_u32, 1 << 9),
+            (0x43, 1),
+            (0x49, 610 | (510 << 10)),
+            (0x4a, 99 | (30 << 10)),
+            (0x4b, 0x1000_2000 >> 5),
+            (0x4d, 3),
+            (0x4e, 0x180),
+            (0x53, 16 | (32 << 18)),
+            (0x54, 16 << 6),
+            (0xfe, 0x0000_0fff),
+            // The BP mask suppresses the XFB bit of this command.
+            (0x52, (1 << 14) | (1 << 11) | (1 << 9) | 0x48 | 3),
+        ] {
+            fifo.push(0x61);
+            fifo.extend_from_slice(&((register << 24) | value).to_be_bytes());
+        }
+        fifo.resize(fifo.len().div_ceil(32) * 32, 0);
+        for burst in fifo.chunks_exact(32) {
+            gx.push_burst(burst.try_into().unwrap(), &mut pixel, &mut ram);
+        }
+
+        let Some(GxDecodeError::EfbCopy(error)) = gx.error else {
+            panic!("expected EFB copy diagnostic, got {:?}", gx.error);
+        };
+        assert_eq!(error.reason, "unsupported EFB texture copy format");
+        let diagnostic = error.to_string();
+        for expected in [
+            "source=RGBA6/Z24(1) target=texture/GB8(0xc)",
+            "origin=610,510 size=100x31 clipped=30x18",
+            "address=0x10002000 stride_bytes=96 scale=1/2 scale_bp=0x180",
+            "half_scale=1 invert_scale=0 gamma=0 field=0 clear=1 clamp_top=1 clamp_bottom=1",
+            "multisample=1 filter=[16, 32, 16] control=0x000a4b",
+        ] {
+            assert!(diagnostic.contains(expected), "{diagnostic}");
+        }
+        assert_eq!(gx.activity().display_copies, 0);
+    }
 
     #[test]
     fn renders_a_fifo_tex0_modulate_triangle_with_xf_texgen_and_alpha() {

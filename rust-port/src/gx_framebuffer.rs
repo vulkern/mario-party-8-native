@@ -1,12 +1,108 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Storage for the GX embedded framebuffer and its copies to guest RAM.
 
+use std::fmt;
+
 use crate::memory::WiiRam;
 
 const WIDTH: usize = 640;
 const HEIGHT: usize = 528;
 const COPY_TO_DISPLAY: u32 = 1 << 14;
 const COPY_CLEAR: u32 = 1 << 11;
+
+/// The effective BP state at a failed EFB copy command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GxEfbCopyError {
+    pub reason: &'static str,
+    address: u32,
+    control: u32,
+    origin: [u16; 2],
+    requested_size: [u16; 2],
+    stride: u16,
+    scale_register: u16,
+    filter: [u16; 3],
+    source_format: u8,
+    multisampled: bool,
+}
+
+impl GxEfbCopyError {
+    pub(crate) fn from_bp(reason: &'static str, bp: &[u32; 256]) -> Self {
+        Self {
+            reason,
+            address: (bp[0x4b] & 0x00ff_ffff) << 5,
+            control: bp[0x52],
+            origin: coordinates(bp[0x49]).map(|value| value as u16),
+            requested_size: coordinates(bp[0x4a]).map(|last| last as u16 + 1),
+            stride: ((bp[0x4d] & 0x3ff) << 5) as u16,
+            scale_register: (bp[0x4e] & 0x1ff) as u16,
+            filter: filter_weights(bp[0x53], bp[0x54]),
+            source_format: (bp[0x43] & 7) as u8,
+            multisampled: bp[0] & (1 << 9) != 0,
+        }
+    }
+}
+
+impl fmt::Display for GxEfbCopyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SOURCE: [&str; 8] = [
+            "RGB8/Z24",
+            "RGBA6/Z24",
+            "RGB565/Z16",
+            "Z24",
+            "Y8",
+            "U8",
+            "V8",
+            "YUV420",
+        ];
+        const TARGET: [&str; 16] = [
+            "R4", "R8", "RA4", "RA8", "RGB565", "RGB5A3", "RGBA8", "A8", "R8", "G8", "B8", "RG8",
+            "GB8", "reserved", "reserved", "reserved",
+        ];
+        let control = self.control;
+        let flag = |bit| (control >> bit) & 1_u32;
+        let [left, top] = self.origin.map(usize::from);
+        let [width, height] = self.requested_size.map(usize::from);
+        let clipped_width = width.min(WIDTH.saturating_sub(left));
+        let clipped_height = height.min(HEIGHT.saturating_sub(top));
+        let half_scale = flag(9);
+        let source_format = usize::from(self.source_format);
+        write!(
+            formatter,
+            "GX framebuffer copy stopped: {} (source={}({source_format})",
+            self.reason, SOURCE[source_format]
+        )?;
+        let (scale_num, scale_den) = if control & COPY_TO_DISPLAY != 0 {
+            write!(formatter, " target=XFB/YUYV")?;
+            display_scale(control, usize::from(self.scale_register))
+        } else {
+            let target = texture_copy_format(control) as usize;
+            write!(formatter, " target=texture/{}({target:#x})", TARGET[target])?;
+            (1, 1 + half_scale as usize)
+        };
+        write!(
+            formatter,
+            " origin={left},{top} size={width}x{height} clipped={clipped_width}x{clipped_height} \
+             address={:#010x} stride_bytes={} scale={scale_num}/{scale_den} scale_bp={:#05x} \
+             half_scale={half_scale} invert_scale={} gamma={} field={} clear={} clamp_top={} \
+             clamp_bottom={} intensity={} auto_conv={} multisample={} filter={:?} control={control:#08x})",
+            self.address,
+            self.stride,
+            self.scale_register,
+            flag(10),
+            (control >> 7) & 3,
+            (control >> 12) & 3,
+            flag(11),
+            flag(0),
+            flag(1),
+            flag(15),
+            flag(16),
+            u8::from(self.multisampled),
+            self.filter,
+        )
+    }
+}
+
+impl std::error::Error for GxEfbCopyError {}
 
 /// A packed YUYV display buffer in guest memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,11 +264,7 @@ impl Framebuffer {
                 return Err("depth-only or unsupported pixel format");
             }
             let scale = (bp[0x4e] & 0x1ff) as usize;
-            let (scale_num, scale_den) = if control & (1 << 10) != 0 {
-                (256, scale)
-            } else {
-                (scale, 256)
-            };
+            let (scale_num, scale_den) = display_scale(control, scale);
             if scale_num == 0 || scale_den == 0 {
                 return Err("invalid vertical scale");
             }
@@ -280,9 +372,7 @@ impl Framebuffer {
         ram: &mut WiiRam,
     ) -> Result<(), &'static str> {
         let control = bp[0x52];
-        // Copy-format bit 3 is the high bit of the format code.
-        let copy_format = ((control >> 4) & 7) | (control & 8);
-        if copy_format != 4 {
+        if texture_copy_format(control) != 4 {
             return Err("unsupported EFB texture copy format");
         }
         if bp[0x43] & 7 > 1 || bp[0] & (1 << 9) != 0 {
@@ -360,6 +450,19 @@ fn coordinates(value: u32) -> [usize; 2] {
     [(value & 0x3ff) as usize, ((value >> 10) & 0x3ff) as usize]
 }
 
+fn texture_copy_format(control: u32) -> u32 {
+    // Copy-format bit 3 is the high bit of the format code.
+    ((control >> 4) & 7) | (control & 8)
+}
+
+fn display_scale(control: u32, scale: usize) -> (usize, usize) {
+    if control & (1 << 10) != 0 {
+        (256, scale)
+    } else {
+        (scale, 256)
+    }
+}
+
 fn filter_weights(low: u32, high: u32) -> [u16; 3] {
     let values = [
         low,
@@ -390,6 +493,19 @@ fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describes_xfb_scale_even_with_a_zero_divisor() {
+        let mut bp = [0; 256];
+        bp[0x52] = COPY_TO_DISPLAY | (1 << 10);
+        let diagnostic = GxEfbCopyError::from_bp("invalid vertical scale", &bp).to_string();
+        assert!(diagnostic.contains("source=RGB8/Z24(0) target=XFB/YUYV"));
+        assert!(diagnostic.contains("scale=256/0 scale_bp=0x000"));
+
+        bp[0x4e] = 384;
+        let diagnostic = GxEfbCopyError::from_bp("unmapped display buffer", &bp).to_string();
+        assert!(diagnostic.contains("scale=256/384 scale_bp=0x180"));
+    }
 
     #[test]
     fn decodes_packed_rows_with_padding_and_an_odd_pixel_count() {
