@@ -52,12 +52,15 @@ impl ClipVertex {
     }
 
     fn outcode(self) -> u8 {
-        CLIP_PLANES
-            .into_iter()
-            .enumerate()
-            .fold(0, |mask, (index, plane)| {
-                mask | (u8::from(self.plane_distance(plane) < 0.0) << index)
-            })
+        let [x, y, z, w] = self.position;
+        // Transformed positions are finite. These comparisons classify their signs
+        // against the same planes without evaluating all the zero coefficients.
+        u8::from(x < -w)
+            | (u8::from(x > w) << 1)
+            | (u8::from(y < -w) << 2)
+            | (u8::from(y > w) << 3)
+            | (u8::from(z < -w) << 4)
+            | (u8::from(z > 0.0) << 5)
     }
 
     fn intersection(self, other: Self, distance: f64, other_distance: f64) -> Self {
@@ -1323,6 +1326,127 @@ mod tests {
                         || vertex.outcode() == 0)
             );
             assert_eq!(clip_polygon(&[outside; 3], &mut clipped, plane), 0);
+        }
+    }
+
+    #[test]
+    fn classifies_clip_boundaries_like_the_plane_equations() {
+        let tiny = f64::from_bits(1);
+        let values = [-f64::MAX, -1.0, -tiny, -0.0, 0.0, tiny, 1.0, f64::MAX];
+        for x in values {
+            for y in values {
+                for z in values {
+                    for w in values {
+                        let vertex = ClipVertex {
+                            position: [x, y, z, w],
+                            color: [0.0; 4],
+                            uv: [0.0; 2],
+                        };
+                        let equations =
+                            CLIP_PLANES
+                                .into_iter()
+                                .enumerate()
+                                .fold(0, |mask, (bit, plane)| {
+                                    mask | (u8::from(vertex.plane_distance(plane) < 0.0) << bit)
+                                });
+                        assert_eq!(
+                            vertex.outcode(),
+                            equations,
+                            "position {:?}",
+                            vertex.position
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "device-free benchmark; run with cargo test --release bench_frustum_clipping -- --ignored --nocapture"]
+    fn bench_frustum_clipping() {
+        use std::{hint::black_box, time::Instant};
+
+        let (mut bp, mut xf) = state();
+        bp[0x20] = (342 << 12) | 342;
+        bp[0x21] = (343 << 12) | 343;
+        bp[0x40] = 1 | (7 << 1) | 16;
+        xf[0x101a..0x1020]
+            .copy_from_slice(&[1.0_f32, -1.0, 8.0, 343.0, 343.0, 8.0].map(f32::to_bits));
+        let mut color = [[0; 4]; 4];
+        let mut depth = [MAX_DEPTH; 4];
+        let mut draw = GxDraw {
+            topology: GxTopology::Triangles,
+            vertices: &[],
+            bp: &bp,
+            tev_registers: &GxTevRegisters::default(),
+            xf: &xf,
+            guest_ram: None,
+            tlut: None,
+            target: GxRenderTarget {
+                width: 2,
+                height: 2,
+                color: &mut color,
+                depth24: &mut depth,
+            },
+        };
+        let state = DrawState::from_draw(&draw).unwrap();
+        let triangle = [
+            ([-3.0, 0.75, -0.5, 1.0], [255.0, 0.0, 0.0, 255.0]),
+            ([2.75, 3.0, -0.5, 1.0], [0.0, 255.0, 0.0, 255.0]),
+            ([1.5, -3.0, -0.5, 1.0], [0.0, 0.0, 255.0, 255.0]),
+        ]
+        .map(|(position, color)| ClipVertex {
+            position,
+            color,
+            uv: [0.0; 2],
+        });
+        assert_eq!(
+            triangle.into_iter().fold(0, |mask, v| mask | v.outcode()),
+            0xf
+        );
+        let inside = triangle.map(|mut vertex| {
+            vertex.position[0] *= 0.25;
+            vertex.position[1] *= 0.25;
+            vertex
+        });
+        let outside = triangle.map(|mut vertex| {
+            vertex.position[0] = -3.0;
+            vertex
+        });
+        for (name, vertices, expected_color, expected_depth) in [
+            (
+                "four-plane clipping",
+                triangle,
+                [
+                    [132, 66, 57, 255],
+                    [83, 97, 75, 255],
+                    [122, 30, 103, 255],
+                    [73, 60, 121, 255],
+                ],
+                [4; 4],
+            ),
+            (
+                "wholly inside",
+                inside,
+                [[0; 4], [26, 196, 33, 255], [0; 4], [0; 4]],
+                [MAX_DEPTH, 4, MAX_DEPTH, MAX_DEPTH],
+            ),
+            ("wholly outside", outside, [[0; 4]; 4], [MAX_DEPTH; 4]),
+        ] {
+            draw.target.color.fill([0; 4]);
+            draw.target.depth24.fill(MAX_DEPTH);
+            let mut timings = [0.0; 7];
+            for sample in &mut timings {
+                let start = Instant::now();
+                for _ in 0..50_000 {
+                    state.clip_and_rasterize(black_box(vertices), black_box(&mut draw.target));
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / 50_000.0;
+            }
+            timings.sort_by(f64::total_cmp);
+            assert_eq!(draw.target.color, expected_color);
+            assert_eq!(draw.target.depth24, expected_depth);
+            println!("{name}: {:.1} ns median", timings[3]);
         }
     }
 
