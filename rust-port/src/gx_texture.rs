@@ -13,6 +13,74 @@ const PLANE_BYTES: usize = 32;
 const MAG_LINEAR: u32 = 1 << 4;
 const MIN_LINEAR: u32 = 1 << 7;
 const UNSUPPORTED_FILTER: u32 = (3 << 5) | (3 << 19);
+const TLUT_ADDRESS_MASK: u32 = (1 << 10) - 1;
+const TLUT_BANK_BYTES: usize = 512;
+const TLUT_LINE_BYTES: usize = 32;
+
+/// The GX palette memory populated by BP writes to LOADTLUT1.
+/// The backing store expands only when a command writes to a new range.
+#[derive(Default)]
+pub struct GxTlut {
+    bytes: Vec<u8>,
+    loaded_lines: Vec<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GxTlutLoadError {
+    pub address: u32,
+    pub bytes: usize,
+}
+
+impl fmt::Display for GxTlutLoadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "GX TLUT load of {} bytes at {:#010x} extends outside mapped RAM",
+            self.bytes, self.address
+        )
+    }
+}
+
+impl std::error::Error for GxTlutLoadError {}
+
+impl GxTlut {
+    /// Snapshot guest RAM on each LOADTLUT1 write, using the current LOADTLUT0 value.
+    /// Register layout and transfer units follow Dolphin's `BPMEM_LOADTLUT1` implementation.
+    pub fn load(&mut self, src_bp: u32, dst_bp: u32, ram: &WiiRam) -> Result<(), GxTlutLoadError> {
+        let lines = ((dst_bp >> 10) & 0x7ff) as usize;
+        if lines == 0 {
+            return Ok(());
+        }
+        let bytes = lines * TLUT_LINE_BYTES;
+        let address = (src_bp & 0x00ff_ffff) << 5;
+        let snapshot = ram
+            .read_bytes(address, bytes)
+            .ok_or(GxTlutLoadError { address, bytes })?;
+        let start = (dst_bp & TLUT_ADDRESS_MASK) as usize * TLUT_BANK_BYTES;
+        let end = start + bytes;
+        if end > self.bytes.len() {
+            self.bytes.resize(end, 0);
+            self.loaded_lines.resize(end / TLUT_LINE_BYTES, false);
+        }
+        self.bytes[start..end].copy_from_slice(snapshot);
+        self.loaded_lines[start / TLUT_LINE_BYTES..end / TLUT_LINE_BYTES].fill(true);
+        Ok(())
+    }
+
+    /// Return a palette range only once all its lines are initialized by a load.
+    /// `set_tlut_bp` provides the 512-byte bank offset used by the texture unit.
+    pub fn palette_bytes(&self, set_tlut_bp: u32, bytes: usize) -> Option<&[u8]> {
+        let start = (set_tlut_bp & TLUT_ADDRESS_MASK) as usize * TLUT_BANK_BYTES;
+        let end = start.checked_add(bytes)?;
+        let lines = self
+            .loaded_lines
+            .get(start / TLUT_LINE_BYTES..end.div_ceil(TLUT_LINE_BYTES))?;
+        lines
+            .iter()
+            .all(|loaded| *loaded)
+            .then(|| &self.bytes[start..end])
+    }
+}
 
 #[derive(Clone, Copy)]
 enum TextureFormat {
@@ -364,6 +432,57 @@ mod tests {
     use super::*;
 
     const ADDRESS: u32 = 0x2000;
+
+    #[test]
+    fn tlut_load_snapshots_ram_and_repeated_commands_refresh_the_same_bank() {
+        let mut ram = WiiRam::default();
+        let source = 0x1000_2000;
+        let bank = 0x220;
+        let select = bank | (1 << 10); // SetTLUT selects the same bank with RGB565 entries.
+        let dest = bank | (6 << 10);
+        let mut tlut = GxTlut::default();
+        assert!(tlut.palette_bytes(select, 176).is_none());
+        ram.dma_bytes(source, 192).unwrap().fill(0xb4);
+        tlut.load(source >> 5, dest, &ram).unwrap();
+        ram.dma_bytes(source, 192).unwrap().fill(0x28);
+        // The PAL demoboot CI8 texture needs 88 entries, or six loaded lines.
+        assert_eq!(tlut.palette_bytes(select, 176), Some(&[0xb4; 176][..]));
+        assert!(tlut.palette_bytes(select, 193).is_none());
+        assert!(tlut.palette_bytes(bank - 1, 32).is_none());
+
+        tlut.load(source >> 5, dest, &ram).unwrap();
+        assert_eq!(tlut.palette_bytes(select, 176), Some(&[0x28; 176][..]));
+    }
+
+    #[test]
+    fn tlut_load_tracks_overlaps_and_keeps_valid_data_after_unmapped_transfers() {
+        let mut ram = WiiRam::default();
+        ram.dma_bytes(ADDRESS, 544).unwrap().fill(0x71);
+        let mut tlut = GxTlut::default();
+        let bank = 9;
+        tlut.load(ADDRESS >> 5, bank | (17 << 10), &ram).unwrap();
+        assert_eq!(tlut.palette_bytes(bank + 1, 32), Some(&[0x71; 32][..]));
+
+        ram.dma_bytes(ADDRESS, 32).unwrap().fill(0x8e);
+        tlut.load(ADDRESS >> 5, (bank + 1) | (1 << 10), &ram)
+            .unwrap();
+        let combined = tlut.palette_bytes(bank, 544).unwrap();
+        assert_eq!(&combined[..512], &[0x71; 512]);
+        assert_eq!(&combined[512..], &[0x8e; 32]);
+
+        let edge = 0x017f_ffe0;
+        assert_eq!(
+            tlut.load(edge >> 5, (bank + 1) | (2 << 10), &ram),
+            Err(GxTlutLoadError {
+                address: edge,
+                bytes: 64,
+            })
+        );
+        tlut.load(0x00ff_ffff, bank + 1, &ram).unwrap();
+        assert_eq!(tlut.palette_bytes(bank + 1, 32), Some(&[0x8e; 32][..]));
+        assert!(tlut.palette_bytes(bank + 1, 33).is_none());
+        assert!(tlut.palette_bytes(bank, usize::MAX).is_none());
+    }
 
     #[test]
     fn decodes_i4_and_i8_with_their_distinct_tile_heights() {
