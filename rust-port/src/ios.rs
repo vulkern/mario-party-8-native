@@ -1895,6 +1895,68 @@ mod tests {
             &[3, 11, 0, 2, 1, 1, 0, 0x1f, 0x19, 0, 2, 1, 0]
         );
 
+        let name = bluetooth_control(
+            &mut machine.ram,
+            bt,
+            &[0x19, 4, 10, 1, 0, 0x1f, 0x19, 0, 2, 1, 0, 0, 0],
+        );
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &name), 13);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 6).unwrap(),
+            &[0x0f, 4, 0, 1, 0x19, 4]
+        );
+
+        // The next command may be accepted while the name event is pending.
+        let clock = bluetooth_control(&mut machine.ram, bt, &[0x1f, 4, 2, 2, 1]);
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &clock), 5);
+        machine.ram.dma_bytes(event_buffer, 257).unwrap().fill(0xcc);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), INVALID);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 257),
+            Some(&[0xcc; 257][..])
+        );
+
+        let long_interrupt = bluetooth_interrupt(&mut machine.ram, bt, event_buffer, 257);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &long_interrupt), 257);
+        let name_event = machine.ram.read_bytes(event_buffer, 257).unwrap();
+        assert_eq!(&name_event[..9], &[7, 255, 0, 1, 0, 0x1f, 0x19, 0, 2]);
+        assert_eq!(&name_event[9..28], b"Nintendo RVL-CNT-01");
+        assert_eq!(&name_event[28..], &[0; 229]);
+
+        let interrupt = bluetooth_interrupt(&mut machine.ram, bt, event_buffer, 32);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 6).unwrap(),
+            &[0x0f, 4, 0, 1, 0x1f, 4]
+        );
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 7);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 7).unwrap(),
+            &[0x1c, 5, 0, 2, 1, 0, 0]
+        );
+
+        for (opcode, event) in [
+            (0x1d, &[0x0c, 8, 0, 2, 1, 2, 0x0f, 0, 0x29, 2][..]),
+            (0x1b, &[0x0b, 11, 0, 2, 1, 0xbc, 2, 4, 0x38, 8, 0, 0, 0]),
+        ] {
+            let command = bluetooth_control(&mut machine.ram, bt, &[opcode, 4, 2, 2, 1]);
+            assert_eq!(submit_ipc(&mut machine, ctrl_request, &command), 5);
+            assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+            assert_eq!(
+                machine.ram.read_bytes(event_buffer, 6).unwrap(),
+                &[0x0f, 4, 0, 1, opcode, 4]
+            );
+            assert_eq!(
+                submit_ipc(&mut machine, irq_request, &interrupt),
+                event.len() as i32
+            );
+            assert_eq!(
+                machine.ram.read_bytes(event_buffer, event.len()),
+                Some(event)
+            );
+        }
+
         send_ipc(&mut machine, irq_request, &interrupt);
         assert!(machine.set_wii_remote_enabled(2, false));
         assert_eq!(read_ipc_reply(&mut machine, irq_request, IOCTLV), 6);

@@ -24,6 +24,10 @@ use l2cap::{CONTROL_CID, HidChannels, INTERRUPT_CID, OutgoingSignal, SIGNALING_C
 const RESET: u16 = 0x0c03;
 const DISCONNECT: u16 = 0x0406;
 const ACCEPT_CONNECTION: u16 = 0x0409;
+const REMOTE_NAME_REQUEST: u16 = 0x0419;
+const READ_REMOTE_FEATURES: u16 = 0x041b;
+const READ_REMOTE_VERSION: u16 = 0x041d;
+const READ_CLOCK_OFFSET: u16 = 0x041f;
 const READ_LINK_POLICY: u16 = 0x080c;
 const WRITE_LINK_POLICY: u16 = 0x080d;
 const READ_PIN_TYPE: u16 = 0x0c09;
@@ -51,7 +55,11 @@ const COMMAND_STATUS: u8 = 0x0f;
 const CONNECTION_COMPLETE: u8 = 0x03;
 const CONNECTION_REQUEST: u8 = 0x04;
 const DISCONNECTION_COMPLETE: u8 = 0x05;
+const REMOTE_NAME_COMPLETE: u8 = 0x07;
+const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
+const REMOTE_VERSION_COMPLETE: u8 = 0x0c;
 const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
@@ -65,7 +73,7 @@ const COMMAND_HEADER_LEN: usize = 3;
 pub(crate) const MAX_COMMAND_LEN: usize = COMMAND_HEADER_LEN + u8::MAX as usize;
 const COMPLETE_HEADER_LEN: usize = 6;
 const LOCAL_NAME_LEN: usize = 248;
-const MAX_COMPLETE_LEN: usize = COMPLETE_HEADER_LEN + LOCAL_NAME_LEN;
+const MAX_EVENT_LEN: usize = 2 + u8::MAX as usize;
 const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
 const ACL_LINK: u8 = 1;
@@ -84,6 +92,10 @@ const LOCAL_VERSION: [u8; 8] = [
     0x0e, 0x43, // LMP subversion
 ];
 const LOCAL_FEATURES: [u8; 8] = [0xff, 0xff, 0x8d, 0xfe, 0x9b, 0xf9, 0x00, 0x80];
+// The RVL-CNT-01 profile used by the existing runtime.
+const REMOTE_FEATURES: [u8; 8] = [0xbc, 0x02, 0x04, 0x38, 0x08, 0, 0, 0];
+const REMOTE_VERSION: [u8; 5] = [0x02, 0x0f, 0, 0x29, 0x02];
+const REMOTE_CLOCK_OFFSET: [u8; 2] = [0, 0]; // Both ends use the same virtual clock.
 const BUFFER_SIZE: [u8; 7] = [
     0x53, 0x01, // ACL packet length (339)
     64,   // SCO packet length
@@ -165,7 +177,7 @@ enum EventKind {
 }
 
 struct HciEvent {
-    bytes: [u8; MAX_COMPLETE_LEN],
+    bytes: [u8; MAX_EVENT_LEN],
     len: usize,
     kind: EventKind,
 }
@@ -173,7 +185,7 @@ struct HciEvent {
 impl HciEvent {
     fn complete(opcode: u16, status: u8, data: &[u8]) -> Self {
         let len = COMPLETE_HEADER_LEN + data.len();
-        let mut bytes = [0; MAX_COMPLETE_LEN];
+        let mut bytes = [0; MAX_EVENT_LEN];
         bytes[0] = COMMAND_COMPLETE;
         bytes[1] = (len - 2) as u8;
         bytes[2] = COMMAND_CREDITS;
@@ -188,7 +200,7 @@ impl HciEvent {
     }
 
     fn from_payload(code: u8, payload: &[u8], kind: EventKind) -> Self {
-        let mut bytes = [0; MAX_COMPLETE_LEN];
+        let mut bytes = [0; MAX_EVENT_LEN];
         let len = 2 + payload.len();
         bytes[0] = code;
         bytes[1] = payload.len() as u8;
@@ -386,6 +398,20 @@ impl WiiBluetooth {
         match opcode {
             DISCONNECT => self.disconnect(parameters),
             ACCEPT_CONNECTION => self.accept_connection(parameters),
+            REMOTE_NAME_REQUEST | READ_REMOTE_FEATURES | READ_REMOTE_VERSION
+            | READ_CLOCK_OFFSET => {
+                let result = if opcode == REMOTE_NAME_REQUEST {
+                    self.remote_name(parameters)
+                } else {
+                    self.remote_link_info(opcode, parameters)
+                };
+                let status = result.as_ref().err().copied().unwrap_or(SUCCESS);
+                self.events
+                    .push_back(HciEvent::command_status(opcode, status));
+                if let Ok(event) = result {
+                    self.events.push_back(event);
+                }
+            }
             READ_LINK_POLICY | WRITE_LINK_POLICY => {
                 let event = self.link_policy(opcode, parameters);
                 self.events.push_back(event);
@@ -522,6 +548,58 @@ impl WiiBluetooth {
     fn lookup_link(&self, handle: u16) -> Option<usize> {
         let slot = usize::from(handle.checked_sub(FIRST_REMOTE_HANDLE)?);
         (self.links.get(slot) == Some(&RemoteLink::Connected)).then_some(slot)
+    }
+
+    fn remote_name(&self, parameters: &[u8]) -> Result<HciEvent, u8> {
+        let Some((address, &[0..=2, 0, _, _])) = parameters.split_first_chunk::<6>() else {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        };
+        let Some(remote) = self
+            .links
+            .iter()
+            .enumerate()
+            .filter(|&(_, link)| *link == RemoteLink::Connected)
+            .filter_map(|(slot, _)| self.remotes.identity(slot))
+            .find(|remote| remote.address == *address)
+        else {
+            return Err(UNKNOWN_CONNECTION);
+        };
+
+        let mut payload = [0; 7 + LOCAL_NAME_LEN];
+        payload[1..7].copy_from_slice(address);
+        payload[7..7 + remote.name.len()].copy_from_slice(remote.name);
+        Ok(HciEvent::from_payload(
+            REMOTE_NAME_COMPLETE,
+            &payload,
+            EventKind::Other,
+        ))
+    }
+
+    fn remote_link_info(&self, opcode: u16, parameters: &[u8]) -> Result<HciEvent, u8> {
+        let [low, high] = *parameters else {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        };
+        let handle = u16::from_le_bytes([low, high]);
+        if handle > 0x0eff {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        }
+        if self.lookup_link(handle).is_none() {
+            return Err(UNKNOWN_CONNECTION);
+        }
+        let (event, data): (u8, &[u8]) = match opcode {
+            READ_REMOTE_FEATURES => (REMOTE_FEATURES_COMPLETE, &REMOTE_FEATURES),
+            READ_REMOTE_VERSION => (REMOTE_VERSION_COMPLETE, &REMOTE_VERSION),
+            READ_CLOCK_OFFSET => (CLOCK_OFFSET_COMPLETE, &REMOTE_CLOCK_OFFSET),
+            _ => unreachable!("only connected-link queries are routed here"),
+        };
+        let mut payload = [0; 3 + REMOTE_FEATURES.len()];
+        payload[1..3].copy_from_slice(&[low, high]);
+        payload[3..3 + data.len()].copy_from_slice(data);
+        Ok(HciEvent::from_payload(
+            event,
+            &payload[..3 + data.len()],
+            EventKind::Other,
+        ))
     }
 
     fn clear_link_transport(&mut self, slot: usize) {
@@ -903,7 +981,7 @@ mod tests {
     }
 
     fn expect_next_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
-        let mut output = [0xcc; MAX_COMPLETE_LEN + 1];
+        let mut output = [0xcc; MAX_EVENT_LEN + 1];
         assert_eq!(adapter.read_event(&mut output), Ok(Some(bytes.len())));
         assert_eq!(&output[..bytes.len()], bytes);
         assert!(output[bytes.len()..].iter().all(|byte| *byte == 0xcc));
@@ -911,8 +989,61 @@ mod tests {
 
     fn expect_event(adapter: &mut WiiBluetooth, bytes: &[u8]) {
         expect_next_event(adapter, bytes);
-        let mut output = [0; MAX_COMPLETE_LEN];
+        let mut output = [0; MAX_EVENT_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn remote_queries_validate_identity_and_leave_no_completion_after_rejection() {
+        let mut adapter = WiiBluetooth::default();
+        assert!(adapter.set_remote_enabled(0, true));
+        let name = [0x19, 4, 10, 1, 0, 0x1f, 0x19, 0, 0, 1, 0, 0, 0];
+        assert_eq!(adapter.submit_command(&name), Ok(()));
+        expect_event(&mut adapter, &[0x0f, 4, UNKNOWN_CONNECTION, 1, 0x19, 4]);
+
+        adapter.links[0] = RemoteLink::Connected;
+        for (command, status) in [
+            (
+                &[0x19, 4, 9, 1, 0, 0x1f, 0x19, 0, 0, 1, 0, 0][..],
+                INVALID_COMMAND_PARAMETERS,
+            ),
+            (
+                &[0x19, 4, 10, 1, 0, 0x1f, 0x19, 0, 0, 3, 0, 0, 0],
+                INVALID_COMMAND_PARAMETERS,
+            ),
+            (
+                &[0x19, 4, 10, 1, 0, 0x1f, 0x19, 0, 0, 1, 1, 0, 0],
+                INVALID_COMMAND_PARAMETERS,
+            ),
+            (
+                &[0x19, 4, 10, 1, 0, 0x1f, 0x19, 0, 1, 1, 0, 0, 0],
+                UNKNOWN_CONNECTION,
+            ),
+            (&[0x1f, 4, 2, 1, 1], UNKNOWN_CONNECTION),
+            (&[0x1d, 4, 2, 0, 0xf], INVALID_COMMAND_PARAMETERS),
+            (&[0x1b, 4, 1, 0], INVALID_COMMAND_PARAMETERS),
+        ] {
+            assert_eq!(adapter.submit_command(command), Ok(()));
+            expect_event(&mut adapter, &[0x0f, 4, status, 1, command[0], 4]);
+        }
+
+        let clock = [0x1f, 4, 2, 0, 1];
+        for _ in 0..MAX_EVENTS - 2 {
+            adapter
+                .events
+                .push_back(HciEvent::from_payload(0xff, &[], EventKind::Other));
+        }
+        assert_eq!(adapter.submit_command(&clock), Ok(()));
+        assert_eq!(adapter.events.len(), MAX_EVENTS);
+        assert_eq!(
+            adapter.submit_command(&name),
+            Err(CommandError::EventPending)
+        );
+        for _ in 0..MAX_EVENTS - 2 {
+            expect_next_event(&mut adapter, &[0xff, 0]);
+        }
+        expect_next_event(&mut adapter, &[0x0f, 4, SUCCESS, 1, 0x1f, 4]);
+        expect_event(&mut adapter, &[0x1c, 5, SUCCESS, 0, 1, 0, 0]);
     }
 
     #[test]
@@ -1150,7 +1281,7 @@ mod tests {
     #[test]
     fn rejects_truncation_trailing_bytes_and_overlong_packets_without_an_event() {
         let mut adapter = WiiBluetooth::default();
-        let mut output = [0xcc; MAX_COMPLETE_LEN];
+        let mut output = [0xcc; MAX_EVENT_LEN];
         for packet in [&[][..], &[3], &[3, 12]] {
             assert_eq!(
                 adapter.submit_command(packet),
@@ -1181,7 +1312,7 @@ mod tests {
             })
         );
         assert_eq!(adapter.read_event(&mut output), Ok(None));
-        assert_eq!(output, [0xcc; MAX_COMPLETE_LEN]);
+        assert_eq!(output, [0xcc; MAX_EVENT_LEN]);
     }
 
     #[test]
