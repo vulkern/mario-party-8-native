@@ -52,9 +52,11 @@ const FIRST_FD: i32 = 3;
 const REQUEST_BYTES: usize = 32;
 const BLUETOOTH_DEVICE_PATH: &[u8] = b"/dev/usb/oh1/57e/305";
 const USB_CONTROL: u32 = 0;
+const USB_BULK: u32 = 1;
 const USB_INTERRUPT: u32 = 2;
 const USB_HCI_COMMAND_OUT: u32 = 0x20;
 const USB_HCI_EVENT_IN: u32 = 0x81;
+const USB_ACL_DATA_IN: u32 = 0x82;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Device {
@@ -77,9 +79,17 @@ struct SaveFile {
 }
 
 #[derive(Clone, Copy)]
-struct BluetoothInterrupt {
+struct BluetoothReceive {
     request: u32,
     output: Buffer,
+}
+
+impl BluetoothReceive {
+    fn overlaps(self, other: Self) -> bool {
+        self.output.overlaps(other.output)
+            || self.output.overlaps(Buffer::request(other.request))
+            || other.output.overlaps(Buffer::request(self.request))
+    }
 }
 
 impl SaveFile {
@@ -95,7 +105,8 @@ pub(crate) struct Ios {
     sysconf: Option<Box<[u8]>>,
     save: Option<NandSave>,
     bluetooth: WiiBluetooth,
-    bluetooth_interrupt: Option<BluetoothInterrupt>,
+    bluetooth_interrupt: Option<BluetoothReceive>,
+    bluetooth_acl_in: Option<BluetoothReceive>,
 }
 
 impl Ios {
@@ -137,15 +148,14 @@ impl Ios {
         }
         let command = ram.read(address, 4).unwrap();
         let fd = ram.read(address + 8, 4).unwrap() as i32;
-        if self
-            .bluetooth_interrupt
-            .is_some_and(|transfer| transfer.request == address)
-        {
-            // An outstanding async request owns its request block until reply or
-            // close. Reject early reuse instead of replying twice to that block.
-            self.bluetooth_interrupt = None;
-            complete(ipc, ram, address, command, INVALID);
-            return;
+        for pending in [&mut self.bluetooth_interrupt, &mut self.bluetooth_acl_in] {
+            if pending.is_some_and(|transfer| transfer.request == address) {
+                // An outstanding async request owns its request block until reply or
+                // close. Reject early reuse instead of replying twice to that block.
+                *pending = None;
+                complete(ipc, ram, address, command, INVALID);
+                return;
+            }
         }
         let result = match command {
             OPEN => Some(self.open(
@@ -351,9 +361,9 @@ impl Ios {
             return BAD_DESCRIPTOR;
         };
         if device == Device::Bluetooth {
-            // Closing the USB handle releases its pending transfer. The guest can
-            // reclaim the old request and destination immediately after close.
+            // The guest can reclaim the old requests and destinations after close.
             self.bluetooth_interrupt = None;
+            self.bluetooth_acl_in = None;
             self.bluetooth = WiiBluetooth::default();
         }
         if self.event_hook.is_some_and(|(owner, _)| owner == fd) {
@@ -378,11 +388,7 @@ impl Ios {
                     });
                 }
                 if let Some(armed) = self.bluetooth_interrupt.take() {
-                    let current = Buffer {
-                        address: request,
-                        size: REQUEST_BYTES,
-                    };
-                    let result = if armed.output.overlaps(current) {
+                    let result = if armed.output.overlaps(Buffer::request(request)) {
                         INVALID
                     } else {
                         deliver_bluetooth_event(&mut self.bluetooth, ram, armed.output)
@@ -392,21 +398,38 @@ impl Ios {
                 }
                 Some(length)
             }
-            Some(USB_INTERRUPT) => {
-                let Some(output) = usb_interrupt_buffer(ram, request) else {
-                    return Some(INVALID);
-                };
-                if self.bluetooth_interrupt.is_some() {
-                    return Some(QUEUE_FULL);
-                }
-                let result = deliver_bluetooth_event(&mut self.bluetooth, ram, output);
-                if result.is_none() {
-                    self.bluetooth_interrupt = Some(BluetoothInterrupt { request, output });
-                }
-                result
-            }
+            Some(USB_INTERRUPT) => self.bluetooth_receive(ram, request, USB_HCI_EVENT_IN),
+            Some(USB_BULK) => self.bluetooth_receive(ram, request, USB_ACL_DATA_IN),
             _ => Some(INVALID),
         }
+    }
+
+    fn bluetooth_receive(&mut self, ram: &mut WiiRam, request: u32, endpoint: u32) -> Option<i32> {
+        let Some(output) = usb_receive_buffer(ram, request, endpoint) else {
+            return Some(INVALID);
+        };
+        let wants_event = endpoint == USB_HCI_EVENT_IN;
+        let (pending, other) = if wants_event {
+            (&mut self.bluetooth_interrupt, self.bluetooth_acl_in)
+        } else {
+            (&mut self.bluetooth_acl_in, self.bluetooth_interrupt)
+        };
+        if pending.is_some() {
+            return Some(QUEUE_FULL);
+        }
+        let transfer = BluetoothReceive { request, output };
+        if other.is_some_and(|other| transfer.overlaps(other)) {
+            return Some(INVALID);
+        }
+        if wants_event
+            && let Some(result) = deliver_bluetooth_event(&mut self.bluetooth, ram, output)
+        {
+            return Some(result);
+        }
+        // The guest arms bulk IN before resetting HCI. Keep it pending through
+        // command completions until ACL data exists or the USB handle is closed.
+        *pending = Some(transfer);
+        None
     }
 
     fn stm_ioctl(
@@ -536,6 +559,13 @@ struct Buffer {
 }
 
 impl Buffer {
+    fn request(address: u32) -> Self {
+        Self {
+            address,
+            size: REQUEST_BYTES,
+        }
+    }
+
     fn overlaps(self, other: Self) -> bool {
         let a = u64::from(self.address);
         let b = u64::from(other.address);
@@ -629,23 +659,20 @@ fn usb_command_packet(ram: &WiiRam, request: u32) -> Option<&[u8]> {
     ram.read_bytes(data.address, data.size)
 }
 
-fn usb_interrupt_buffer(ram: &WiiRam, request: u32) -> Option<Buffer> {
+fn usb_receive_buffer(ram: &WiiRam, request: u32, expected_endpoint: u32) -> Option<Buffer> {
     let [Some(endpoint), Some(length), Some(output)] = vectors(ram, request, 2)? else {
         return None;
     };
     if endpoint.size != 1
         || length.size != 2
-        || ram.read(endpoint.address, 1)? != USB_HCI_EVENT_IN
+        || ram.read(endpoint.address, 1)? != expected_endpoint
         || output.size == 0
         || output.size != ram.read(length.address, 2)? as usize
     {
         return None;
     }
     // The asynchronous transfer must not write into its own request metadata.
-    let header = Buffer {
-        address: request,
-        size: REQUEST_BYTES,
-    };
+    let header = Buffer::request(request);
     let vector_table = Buffer {
         address: ram.read(request + 24, 4)?,
         size: 3 * 8,
@@ -1156,6 +1183,67 @@ mod tests {
         assert!(ram.write(0x1980, 1, USB_HCI_EVENT_IN));
         assert!(ram.write(0x1984, 2, size));
         [IOCTLV, 0, fd, USB_INTERRUPT, 2, 1, table, 0]
+    }
+
+    fn bluetooth_acl_in(ram: &mut WiiRam, fd: u32, output: u32, size: u32) -> [u32; 8] {
+        let table = 0x1b00;
+        write_words(ram, table, &[0x1b80, 1, 0x1b84, 2, output, size]);
+        assert!(ram.write(0x1b80, 1, USB_ACL_DATA_IN));
+        assert!(ram.write(0x1b84, 2, size));
+        [IOCTLV, 0, fd, USB_BULK, 2, 1, table, 0]
+    }
+
+    #[test]
+    fn bluetooth_usb_arms_acl_in_before_reset_without_consuming_hci_events() {
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        let fd = open_bluetooth(&mut machine);
+        let ctrl_request = 0x1400;
+        let irq_request = 0x1800;
+        let acl_request = 0x1840;
+        let irq_output = 0x1a00;
+        let acl_output = 0x1c00;
+        machine.ram.dma_bytes(acl_output, 32).unwrap().fill(0xcc);
+        let interrupt = bluetooth_interrupt(&mut machine.ram, fd, irq_output, 32);
+        send_ipc(&mut machine, irq_request, &interrupt);
+
+        let overlap = bluetooth_acl_in(&mut machine.ram, fd, irq_output, 32);
+        assert_eq!(submit_ipc(&mut machine, acl_request, &overlap), INVALID);
+        let bulk = bluetooth_acl_in(&mut machine.ram, fd, acl_output, 32);
+        assert!(machine.ram.write(0x1b84, 2, 31));
+        assert_eq!(submit_ipc(&mut machine, acl_request, &bulk), INVALID);
+        assert!(machine.ram.write(0x1b84, 2, 32));
+        assert!(machine.ram.write(0x1b80, 1, 0x02));
+        assert_eq!(submit_ipc(&mut machine, acl_request, &bulk), INVALID);
+        assert!(machine.ram.write(0x1b80, 1, USB_ACL_DATA_IN));
+        send_ipc(&mut machine, acl_request, &bulk);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+
+        let reset = bluetooth_control(&mut machine.ram, fd, &[0x03, 0x0c, 0]);
+        send_ipc(&mut machine, ctrl_request, &reset);
+        assert_eq!(read_ipc_reply(&mut machine, irq_request, IOCTLV), 6);
+        assert_eq!(read_ipc_reply(&mut machine, ctrl_request, IOCTLV), 3);
+        assert_eq!(
+            machine.ram.read_bytes(irq_output, 6).unwrap(),
+            &[0x0e, 4, 1, 0x03, 0x0c, 0]
+        );
+        assert_eq!(machine.ram.read(acl_request, 4), Some(IOCTLV));
+        assert_eq!(machine.ram.read_bytes(acl_output, 32).unwrap(), &[0xcc; 32]);
+        assert_eq!(submit_ipc(&mut machine, 0x1860, &bulk), QUEUE_FULL);
+        let overlapping_interrupt = bluetooth_interrupt(&mut machine.ram, fd, acl_output, 32);
+        assert_eq!(
+            submit_ipc(&mut machine, irq_request, &overlapping_interrupt),
+            INVALID
+        );
+
+        let close = [CLOSE, 0, fd, 0, 0, 0, 0, 0];
+        assert_eq!(submit_ipc(&mut machine, 0x1000, &close), 0);
+        assert_eq!(machine.ram.read(acl_request, 4), Some(IOCTLV));
+        assert_eq!(open_bluetooth(&mut machine), fd);
+        send_ipc(&mut machine, 0x1860, &bulk);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+        assert_eq!(submit_ipc(&mut machine, 0x1000, &close), 0);
+        assert_eq!(machine.ram.read_bytes(acl_output, 32).unwrap(), &[0xcc; 32]);
     }
 
     #[test]
