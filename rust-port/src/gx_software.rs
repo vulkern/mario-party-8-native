@@ -12,6 +12,7 @@ const CULL_SHIFT: u32 = 14;
 const CULL_MASK: u32 = 3 << CULL_SHIFT;
 const CULL_BACK: u32 = 1;
 const CULL_FRONT: u32 = 2;
+const EARLY_DEPTH: u32 = 1 << 6;
 
 /// Opt-in renderer for the RGB8/Z24 EFB and one untextured TEV stage.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
@@ -85,6 +86,77 @@ struct RasterSource {
     vertex_alpha: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Compare {
+    Never,
+    Less,
+    Equal,
+    LessEqual,
+    Greater,
+    NotEqual,
+    GreaterEqual,
+    Always,
+}
+
+impl Compare {
+    fn from_bits(bits: u32) -> Self {
+        match bits & 7 {
+            0 => Self::Never,
+            1 => Self::Less,
+            2 => Self::Equal,
+            3 => Self::LessEqual,
+            4 => Self::Greater,
+            5 => Self::NotEqual,
+            6 => Self::GreaterEqual,
+            _ => Self::Always,
+        }
+    }
+
+    fn test(self, value: u32, reference: u32) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Less => value < reference,
+            Self::Equal => value == reference,
+            Self::LessEqual => value <= reference,
+            Self::Greater => value > reference,
+            Self::NotEqual => value != reference,
+            Self::GreaterEqual => value >= reference,
+            Self::Always => true,
+        }
+    }
+}
+
+struct AlphaTest {
+    references: [u8; 2],
+    compares: [Compare; 2],
+    logic: u32,
+}
+
+impl AlphaTest {
+    fn from_bp(word: u32) -> Self {
+        Self {
+            references: [word as u8, (word >> 8) as u8],
+            compares: [
+                Compare::from_bits(word >> 16),
+                Compare::from_bits(word >> 19),
+            ],
+            logic: (word >> 22) & 3,
+        }
+    }
+
+    fn passes(&self, alpha: u8) -> bool {
+        let [a, b] = std::array::from_fn(|index| {
+            self.compares[index].test(u32::from(alpha), u32::from(self.references[index]))
+        });
+        match self.logic {
+            0 => a && b,
+            1 => a || b,
+            2 => a ^ b,
+            _ => a == b,
+        }
+    }
+}
+
 struct DrawState<'a> {
     viewport: [f64; 6],
     projection: [f64; 6],
@@ -96,8 +168,10 @@ struct DrawState<'a> {
     tev_registers: &'a GxTevRegisters,
     raster: Option<RasterSource>,
     constant_color: Option<[u8; 4]>,
+    alpha_test: AlphaTest,
     write_rgb: bool,
-    depth_compare: Option<u32>,
+    depth_compare: Option<Compare>,
+    early_depth: bool,
     write_depth: bool,
 }
 
@@ -147,9 +221,6 @@ impl<'a> DrawState<'a> {
         if bp[0x41] & (3 | (1 << 11)) != 0 || bp[0x42] & (1 << 8) != 0 {
             return Err("GX software blending, logic operation or destination alpha");
         }
-        if bp[0xf3] >> 16 != 0x3f {
-            return Err("GX software alpha testing");
-        }
         if bp[0x43] & 7 != 0 {
             return Err("GX software requires RGB8/Z24");
         }
@@ -183,7 +254,7 @@ impl<'a> DrawState<'a> {
         };
         let [left, top] = scissor(bp[0x20]);
         let [right, bottom] = scissor(bp[0x21]);
-        let depth_compare = (bp[0x40] & 1 != 0).then_some((bp[0x40] >> 1) & 7);
+        let depth_compare = (bp[0x40] & 1 != 0).then(|| Compare::from_bits(bp[0x40] >> 1));
         Ok(Self {
             viewport,
             projection,
@@ -202,8 +273,10 @@ impl<'a> DrawState<'a> {
                 .is_none()
                 .then(|| tev.shade(draw.tev_registers, [0; 4])),
             raster,
+            alpha_test: AlphaTest::from_bp(bp[0xf3]),
             write_rgb: bp[0x41] & 8 != 0,
             depth_compare,
+            early_depth: bp[0x43] & EARLY_DEPTH != 0,
             write_depth: depth_compare.is_some() && bp[0x40] & 16 != 0,
         })
     }
@@ -337,6 +410,18 @@ impl<'a> DrawState<'a> {
         }
     }
 
+    fn test_depth(&self, depth: u32, stored: &mut u32) -> bool {
+        if let Some(compare) = self.depth_compare
+            && !compare.test(depth, *stored)
+        {
+            return false;
+        }
+        if self.write_depth {
+            *stored = depth;
+        }
+        true
+    }
+
     fn rasterize(&self, mut vertices: [ScreenVertex; 3], target: &mut GxRenderTarget<'_>) {
         let mut area = edge(vertices[0], vertices[1], vertices[2].x, vertices[2].y);
         if area == 0.0 {
@@ -377,24 +462,26 @@ impl<'a> DrawState<'a> {
                     .map(|(weight, vertex)| weight * vertex.depth)
                     .sum::<f64>()
                     .clamp(0.0, f64::from(MAX_DEPTH)) as u32;
-                if let Some(mode) = self.depth_compare
-                    && !compare_depth(mode, depth, target.depth24[idx])
+                // With Z compare before texturing, an alpha reject cannot
+                // undo a depth update. With late Z, alpha must pass first.
+                if self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]) {
+                    continue;
+                }
+                let [r, g, b, a] = self.constant_color.unwrap_or_else(|| {
+                    let perspective_weights =
+                        std::array::from_fn(|i| weights[i] * vertices[i].reciprocal_w);
+                    let divisor = perspective_weights.iter().sum::<f64>();
+                    let color = std::array::from_fn(|channel| {
+                        interpolate_color(vertices, perspective_weights, divisor, channel)
+                    });
+                    self.tev.shade(self.tev_registers, color)
+                });
+                if !self.alpha_test.passes(a)
+                    || (!self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]))
                 {
                     continue;
                 }
-                if self.write_depth {
-                    target.depth24[idx] = depth;
-                }
                 if self.write_rgb {
-                    let [r, g, b, _] = self.constant_color.unwrap_or_else(|| {
-                        let perspective_weights =
-                            std::array::from_fn(|i| weights[i] * vertices[i].reciprocal_w);
-                        let divisor = perspective_weights.iter().sum::<f64>();
-                        let color = std::array::from_fn(|channel| {
-                            interpolate_color(vertices, perspective_weights, divisor, channel)
-                        });
-                        self.tev.shade(self.tev_registers, color)
-                    });
                     target.color[idx] = [r, g, b, 255];
                 }
             }
@@ -445,19 +532,6 @@ fn clip_polygon(
 
 fn edge(first: ScreenVertex, second: ScreenVertex, x: f64, y: f64) -> f64 {
     (second.x - first.x) * (y - first.y) - (second.y - first.y) * (x - first.x)
-}
-
-fn compare_depth(mode: u32, incoming: u32, stored: u32) -> bool {
-    match mode {
-        0 => false,
-        1 => incoming < stored,
-        2 => incoming == stored,
-        3 => incoming <= stored,
-        4 => incoming > stored,
-        5 => incoming != stored,
-        6 => incoming >= stored,
-        _ => true,
-    }
 }
 
 impl GxDrawSink for GxSoftwareRenderer {
@@ -564,6 +638,95 @@ mod tests {
         assert_eq!(color[2 * 8 + 4], [0; 4], "nearer stored depth");
         assert_eq!(depth[2 * 8 + 4], 2);
         assert_eq!(color[4 * 8 + 4], [0; 4], "outside triangle");
+    }
+
+    #[test]
+    fn decodes_all_compare_modes_and_alpha_logic_operations() {
+        let compares = [
+            [false, false, false],
+            [true, false, false],
+            [false, true, false],
+            [true, true, false],
+            [false, false, true],
+            [true, false, true],
+            [false, true, true],
+            [true, true, true],
+        ];
+        for (mode, expected) in compares.into_iter().enumerate() {
+            let test = AlphaTest::from_bp(100 | ((mode as u32) << 16) | (7 << 19));
+            assert_eq!([99, 100, 101].map(|alpha| test.passes(alpha)), expected);
+        }
+
+        let logic = [
+            [false, false, true],
+            [false, true, true],
+            [false, true, false],
+            [true, false, true],
+        ];
+        for (mode, expected) in logic.into_iter().enumerate() {
+            let test = AlphaTest::from_bp(
+                100 | (200 << 8) | (6 << 16) | (6 << 19) | ((mode as u32) << 22),
+            );
+            assert_eq!([99, 100, 200].map(|alpha| test.passes(alpha)), expected);
+        }
+    }
+
+    #[test]
+    fn paired_alpha_tests_preserve_early_depth_but_discard_late_depth() {
+        let (mut bp, mut xf) = state();
+        bp[0xf3] = 64 | (128 << 8) | (6 << 16) | (6 << 19); // Two GreaterEqual with AND.
+        xf[0x1010] = 1; // Select vertex alpha instead of material alpha.
+        let mut vertices = triangle();
+        vertices[0].colors[0].as_mut().unwrap()[3] = 0;
+        let mut renderer = GxSoftwareRenderer::default();
+        let registers = GxTevRegisters::default();
+        let write_z = bp[0x40];
+        for (early, depth_enabled) in [(true, true), (false, true), (true, false)] {
+            bp[0x43] = if early { EARLY_DEPTH } else { 0 };
+            bp[0x40] = if depth_enabled { write_z } else { write_z & !1 };
+            let mut color = [[0; 4]; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            depth[2 * 8 + 4] = 2;
+            renderer
+                .draw(GxDraw {
+                    topology: GxTopology::Triangles,
+                    vertices: &vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+
+            assert_eq!(
+                color[2 * 8 + 2],
+                [0; 4],
+                "alpha 64 fails the second predicate"
+            );
+            assert_eq!(
+                depth[2 * 8 + 2],
+                if early && depth_enabled { 4 } else { MAX_DEPTH }
+            );
+            assert_eq!(
+                color[2 * 8 + 3],
+                [128, 96, 32, 255],
+                "alpha 128 passes at the reference"
+            );
+            assert_eq!(depth[2 * 8 + 3], if depth_enabled { 4 } else { MAX_DEPTH });
+            assert_eq!(depth[2 * 8 + 4], 2);
+            if depth_enabled {
+                assert_eq!(
+                    color[2 * 8 + 4],
+                    [0; 4],
+                    "occluded even though its alpha passes"
+                );
+            }
+        }
     }
 
     #[test]

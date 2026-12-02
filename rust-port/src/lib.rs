@@ -34,6 +34,7 @@ mod sysconf;
 pub mod video;
 mod video_interface;
 pub mod wii_bluetooth;
+pub mod wii_bluetooth_acl;
 
 pub use nand_save::SaveError;
 

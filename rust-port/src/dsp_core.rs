@@ -367,9 +367,7 @@ impl DspCore {
             }
             0x8500..=0x85ff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
-                let high = i64::from(self.registers[PRODH] as i8) << 32;
-                let middle = i64::from(self.registers[PRODM]) + i64::from(self.registers[PRODM2]);
-                let product = high + (middle << 16) + i64::from(self.registers[PRODL]);
+                let product = self.product();
                 self.result_flags(
                     product,
                     false,
@@ -393,6 +391,25 @@ impl DspCore {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let index = usize::from((op >> 11) & 1);
                 self.store_arithmetic_result(index, self.accumulators[index] >> 16);
+                self.apply_extension(writes);
+            }
+            0xf800..=0xfbff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let product = self.product();
+                // Round to the nearest middle word, with ties to even. Dolphin
+                // reports occasional one-unit hardware differences in that word.
+                let rounding = 0x7fff + ((product >> 16) & 1);
+                let rounded = (product + rounding) & !0xffff;
+                let ax = self.secondary_accumulator(usize::from((op >> 9) & 1));
+                let result = sign_40(rounded + (ax & !0xffff));
+                self.accumulators[acc] = result;
+                self.result_flags(
+                    result,
+                    (product as u64) > (result as u64),
+                    false,
+                    result != i64::from(result as i32),
+                    result >> 30,
+                );
                 self.apply_extension(writes);
             }
             _ if op & 0xffe0 == 0x0080 => {
@@ -627,6 +644,12 @@ impl DspCore {
         let high = u32::from(self.registers[0x1a + index]);
         let low = u32::from(self.registers[0x18 + index]);
         i64::from(((high << 16) | low) as i32)
+    }
+
+    fn product(&self) -> i64 {
+        let high = i64::from(self.registers[PRODH] as i8) << 32;
+        let middle = i64::from(self.registers[PRODM]) + i64::from(self.registers[PRODM2]);
+        high + (middle << 16) + i64::from(self.registers[PRODL])
     }
 
     fn store_arithmetic_result(&mut self, index: usize, result: i64) {
@@ -925,6 +948,110 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_addpaxz_runs_pal_parallel_load_and_store_variants() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xf858_fba0));
+        assert!(ram.write(0x104, 4, 0xf8b1_f8a0));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0] = 0x200;
+        core.registers[3] = 0x300;
+        core.registers[0x18..0x1c].copy_from_slice(&[0xffff, 0x1234, 0xfffd, 0x1]);
+        core.data[0x200..0x204].copy_from_slice(&[1, 0xfffe, 0x2222, 0x7777]);
+        let raw_product = [0x8000, 1, 0, 1]; // 0x2_8000 uses both middle words.
+        core.registers[PRODL..=PRODM2].copy_from_slice(&raw_product);
+        let preserved = SR_STICKY | SR_LOGIC_ZERO | SR_40_BIT;
+        core.registers[SR] = preserved | SR_CARRY | SR_OVERFLOW;
+
+        core.step(&mut mail, &mut ram).unwrap(); // ADDPAXZ AC0, AX0 with L AX1.H, AR0.
+        assert_eq!(core.pc, 1);
+        assert_eq!(core.accumulators[0], -0x1_0000);
+        assert_eq!(core.registers[SR], preserved | SR_SIGN | SR_TOP_EQUAL);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &raw_product);
+        assert_eq!(core.registers[0], 0x201);
+        assert_eq!(core.registers[0x1b], 1);
+
+        core.registers[PRODM] = 2; // 0x3_8000 rounds up to 0x4_0000.
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], 0x5_0000);
+        assert_eq!(core.data[0x300], 0xffff);
+        assert_eq!(core.registers[0x1a], 0xfffe);
+
+        core.registers[PRODM] = 0; // 0x1_8000 rounds up to 0x2_0000.
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[0], 0);
+        assert_eq!(
+            core.registers[SR],
+            preserved | SR_CARRY | SR_ZERO | SR_TOP_EQUAL
+        );
+        assert_eq!(core.data[0x301], 5);
+        assert_eq!(core.registers[0x1b], 0x2222);
+
+        core.registers[0x1a] = 1;
+        core.accumulators[0] = 0x4_0000;
+        core.step(&mut mail, &mut ram).unwrap(); // Transfer overlaps the main operands.
+        assert_eq!(core.accumulators[0], 0x3_0000);
+        assert_eq!(core.data[0x302], 4);
+        assert_eq!(core.registers[0x1a], 0x7777);
+        assert_eq!(core.registers[0], 0x204);
+        assert_eq!(core.registers[3], 0x303);
+    }
+
+    #[test]
+    fn addpaxz_rounds_negative_ties_and_wraps_the_40_bit_result() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 2, 0xf800));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        for (product, ax_high, result, flags) in [
+            (
+                [0x8000, 0xfffd, 0xff, 0],
+                0,
+                -0x2_0000,
+                SR_SIGN | SR_TOP_EQUAL,
+            ),
+            (
+                [0x8000, 0xfffe, 0xff, 0],
+                0,
+                -0x2_0000,
+                SR_CARRY | SR_SIGN | SR_TOP_EQUAL,
+            ),
+            (
+                [0x7fff, 0xffff, 0x7f, 0],
+                1,
+                -0x80_0000_0000,
+                SR_SIGN | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.registers[PRODL..=PRODM2].copy_from_slice(&product);
+            core.registers[0x1a] = ax_high;
+            core.registers[SR] = SR_STICKY | SR_OVERFLOW;
+            core.pc = 0;
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.accumulators[0], result);
+            assert_eq!(core.registers[SR], SR_STICKY | flags);
+        }
+    }
 
     #[test]
     fn clears_the_product_to_its_observable_register_encoding() {
