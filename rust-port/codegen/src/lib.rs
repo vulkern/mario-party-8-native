@@ -295,18 +295,29 @@ fn paged_source(
 ) -> Result<String, Error> {
     // Keep rustc from lowering an entire title-sized match as one function.
     const PAGE_SHIFT: u32 = 12;
+    // Put each 64 KiB address range in its own Rust module so incremental
+    // rustc can compile its specialized page functions in a separate unit.
+    const GROUP_SHIFT: u32 = 4;
     let mut source = module_header();
-    let mut pages = Vec::new();
+    let mut pages: Vec<u32> = Vec::new();
     let mut code = code.into_iter().peekable();
     while let Some(entry) = code.next() {
         let (address, instruction, expected) = entry?;
         let page = address >> PAGE_SHIFT;
         if pages.last() != Some(&page) {
+            let group = page >> GROUP_SHIFT;
+            let previous_group = pages.last().map(|page| page >> GROUP_SHIFT);
             if !pages.is_empty() {
                 dispatcher_end(&mut source);
             }
+            if previous_group != Some(group) {
+                if previous_group.is_some() {
+                    source.push_str("}\n");
+                }
+                writeln!(source, "mod group_{group:x} {{\nuse super::*;").unwrap();
+            }
             pages.push(page);
-            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{\n    let mut checked_address = Some(first_address);\n    loop {{\n        let code_address = if let Some(address) = checked_address.take() {{\n            address\n        }} else {{\n            state.poll_async_exceptions(bus, *budget);\n            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n            state.code_address(bus)\n        }};\n        match code_address {{").unwrap();
+            writeln!(source, "#[allow(unused_variables)]\npub(super) fn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{\n    let mut checked_address = Some(first_address);\n    loop {{\n        let code_address = if let Some(address) = checked_address.take() {{\n            address\n        }} else {{\n            state.poll_async_exceptions(bus, *budget);\n            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n            state.code_address(bus)\n        }};\n        match code_address {{").unwrap();
         }
         write_arm_start(&mut source, address);
         let same_address = |entry: &Result<CompiledInstruction, Error>| matches!(entry, Ok((next, _, Some(_))) if *next == address);
@@ -331,7 +342,10 @@ fn paged_source(
         }
         source.push_str("            }\n");
     }
-    dispatcher_end(&mut source);
+    if !pages.is_empty() {
+        dispatcher_end(&mut source);
+        source.push_str("}\n");
+    }
     write_run_start(&mut source);
     // The current boundary was already polled when a page returns Outside.
     // Only initial entry and execution of an exception instruction need a poll
@@ -344,14 +358,33 @@ fn paged_source(
     )
     .unwrap();
     for page in pages {
+        let group = page >> GROUP_SHIFT;
         writeln!(
             source,
-            "            {page:#x} => page_{page:x}(state, bus, budget, code_address),"
+            "            {page:#x} => group_{group:x}::page_{page:x}(state, bus, budget, code_address),"
         )
         .unwrap();
     }
     writeln!(source, "            _ => return Exit::Outside(state.pc),\n        }};\n        match result {{\n            Exit::Outside(_) if state.at_exception_vector() || state.code_address(bus) >> {PAGE_SHIFT} != page => continue,\n            _ => return result,\n        }}\n    }}\n}}").unwrap();
     Ok(source)
+}
+
+#[cfg(test)]
+#[test]
+fn paged_source_groups_neighboring_pages_by_address() {
+    let addresses = [0x8000_e000, 0x8000_fffc, 0x8001_0000, 0x8003_0000];
+    let source = paged_source(
+        addresses
+            .into_iter()
+            .map(|address| Ok((address, compile_instruction(address, 0x6000_0000)?, None))),
+    )
+    .unwrap();
+
+    assert_eq!(source.matches("mod group_").count(), 3);
+    assert!(source.contains("0x8000e => group_8000::page_8000e("));
+    assert!(source.contains("0x8000f => group_8000::page_8000f("));
+    assert!(source.contains("0x80010 => group_8001::page_80010("));
+    assert!(source.contains("0x80030 => group_8003::page_80030("));
 }
 
 fn module_header() -> String {
