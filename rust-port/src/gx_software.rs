@@ -8,6 +8,10 @@ const MAX_DEPTH: u32 = 0xff_ffff;
 const TEV_RASTER_RGB: u32 = (1 << 19) | 0xfffa;
 const TEV_RASTER_ALPHA: u32 = (1 << 19) | 0xffd0;
 const BOTH_FIELDS: u32 = 3;
+const CULL_SHIFT: u32 = 14;
+const CULL_MASK: u32 = 3 << CULL_SHIFT;
+const CULL_BACK: u32 = 1;
+const CULL_FRONT: u32 = 2;
 
 /// Opt-in renderer for the RGB8/Z24 EFB and one pass-through TEV stage.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
@@ -80,6 +84,7 @@ struct DrawState {
     perspective: bool,
     origin: [i32; 2],
     bounds: [i32; 4],
+    cull_mode: u32,
     vertex_rgb: bool,
     material: [u8; 4],
     write_rgb: bool,
@@ -106,8 +111,8 @@ impl DrawState {
         if bp[0] & 0x0f != 0 || xf[0x103f] & 0x0f != 0 || bp[0x28] & (1 << 6) != 0 {
             return Err("GX software texture sampling");
         }
-        if bp[0] & 0x0f_ff00 != 0 {
-            return Err("GX software TEV stage, culling, antialiasing or depth-freeze state");
+        if bp[0] & (0x0f_ff00 & !CULL_MASK) != 0 {
+            return Err("GX software TEV stage, antialiasing or depth-freeze state");
         }
         if (bp[0] >> 4) & 7 != 1 || xf[0x1009] & 3 != 1 {
             return Err("GX software requires one color channel");
@@ -177,6 +182,7 @@ impl DrawState {
                 right.min(width - 1),
                 bottom.min(height - 1),
             ],
+            cull_mode: (bp[0] & CULL_MASK) >> CULL_SHIFT,
             vertex_rgb: xf[0x100e] & 1 != 0,
             material: xf[0x100c].to_be_bytes(),
             write_rgb: bp[0x41] & 8 != 0,
@@ -248,7 +254,7 @@ impl DrawState {
 
     fn clip_and_rasterize(&self, triangle: [ClipVertex; 3], target: &mut GxRenderTarget<'_>) {
         let [a, b, c] = triangle.map(ClipVertex::outcode);
-        if a & b & c != 0 {
+        if a & b & c != 0 || self.culls_triangle(triangle) {
             return;
         }
         let active_planes = a | b | c;
@@ -280,6 +286,28 @@ impl DrawState {
         for current in screen {
             self.rasterize([first, previous, current], target);
             previous = current;
+        }
+    }
+
+    fn culls_triangle(&self, triangle: [ClipVertex; 3]) -> bool {
+        match self.cull_mode {
+            0 => false,
+            3 => true,
+            mode => {
+                let [[ax, ay, _, aw], [bx, by, _, bw], [cx, cy, _, cw]] =
+                    triangle.map(|vertex| vertex.position);
+                // The homogeneous winding remains defined before near-plane clipping.
+                let winding =
+                    ax * (by * cw - cy * bw) - ay * (bx * cw - cx * bw) + aw * (bx * cy - cx * by);
+                let clockwise = (winding <= 0.0) ^ (self.viewport[1] > 0.0);
+                // Raw BP values 1 and 2 discard opposite windings. A positive
+                // XF viewport height swaps which winding each value discards.
+                if clockwise {
+                    mode == CULL_FRONT
+                } else {
+                    mode == CULL_BACK
+                }
+            }
         }
     }
 
@@ -508,7 +536,8 @@ mod tests {
 
     #[test]
     fn clips_a_perspective_triangle_to_the_near_plane_before_dividing() {
-        let (bp, mut xf) = state();
+        let (mut bp, mut xf) = state();
+        bp[0] |= CULL_BACK << CULL_SHIFT;
         // Near and far eye-space distances of 1 and 3, with w = -eye_z.
         xf[0x1020..0x1026].copy_from_slice(&[1.0_f32, 0.0, 1.0, 0.0, -0.5, -1.5].map(f32::to_bits));
         xf[0x1026] = 0;
@@ -542,6 +571,53 @@ mod tests {
         assert_eq!(depth[2 * 8 + 2], MAX_DEPTH);
         assert_eq!(color[3 * 8 + 3], [146, 55, 55, 255]);
         assert_eq!(depth[3 * 8 + 3], 1);
+    }
+
+    #[test]
+    fn culls_transformed_winding_for_both_viewport_height_signs() {
+        let (mut bp, mut xf) = state();
+        let vertices = triangle();
+        let mut renderer = GxSoftwareRenderer::default();
+        for height in [-4.0_f32, 4.0] {
+            xf[0x101b] = height.to_bits();
+            for reflected in [false, true] {
+                let scale = if reflected { -1.0_f32 } else { 1.0 };
+                xf[12] = scale.to_bits();
+                xf[15] = (scale * 0.5).to_bits();
+                let clockwise = (height < 0.0) ^ reflected;
+                for mode in 0..=3 {
+                    bp[0] = (1 << 4) | (mode << CULL_SHIFT);
+                    let mut color = [[0; 4]; 64];
+                    let mut depth = [MAX_DEPTH; 64];
+                    renderer
+                        .draw(GxDraw {
+                            topology: GxTopology::Triangles,
+                            vertices: &vertices,
+                            bp: &bp,
+                            xf: &xf,
+                            target: GxRenderTarget {
+                                width: 8,
+                                height: 8,
+                                color: &mut color,
+                                depth24: &mut depth,
+                            },
+                        })
+                        .unwrap();
+                    let visible = match mode {
+                        0 => true,
+                        CULL_BACK => clockwise,
+                        CULL_FRONT => !clockwise,
+                        _ => false,
+                    };
+                    assert_eq!(
+                        color.iter().any(|pixel| *pixel != [0; 4]),
+                        visible,
+                        "mode {mode}, viewport height {height}, reflection {reflected}",
+                    );
+                    assert_eq!(depth.iter().any(|pixel| *pixel != MAX_DEPTH), visible);
+                }
+            }
+        }
     }
 
     #[test]

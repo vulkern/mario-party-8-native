@@ -195,6 +195,10 @@ impl DspCore {
                 let count = self.read_register(reg);
                 self.start_loop(count, op & 0x20 != 0)?;
             }
+            0x0600..=0x07ff => {
+                let immediate = i64::from(op as i8) << 16;
+                self.compare(self.accumulators[acc], immediate);
+            }
             0x0800..=0x0fff => {
                 let destination = 0x18 + usize::from((op >> 8) & 7);
                 self.load_register(destination, (op as i8 as i16) as u16);
@@ -394,6 +398,10 @@ impl DspCore {
                     i64::from(self.registers[0x1a + usize::from((op >> 12) & 1)] as i16) << 16;
                 self.compare(left, right);
                 self.apply_extension(writes);
+            }
+            _ if op & 0xfeff == 0x0280 => {
+                let immediate = i64::from(self.fetch()? as i16) << 16;
+                self.compare(self.accumulators[acc], immediate);
             }
             _ if matches!(op & 0xfeff, 0x02a0 | 0x02c0) => {
                 let immediate = self.fetch()?;
@@ -892,6 +900,54 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_signed_immediates_against_the_whole_accumulator_without_writing_it() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let preserved = SR_LOGIC_ZERO | SR_40_BIT;
+        for (opcode, operand, value, expected) in [
+            (0x0601, None, 0x1_0000, SR_CARRY | SR_ZERO | SR_TOP_EQUAL), // PAL CMPIS AC0, 1
+            (0x0601, None, 0x1_0001, SR_CARRY | SR_TOP_EQUAL),
+            (0x0601, None, 0x0000_ffff, SR_SIGN | SR_TOP_EQUAL),
+            (0x07ff, None, -0x1_0000, SR_CARRY | SR_ZERO | SR_TOP_EQUAL),
+            (
+                0x0380,
+                Some(0x8000),
+                -0x8000_0000,
+                SR_CARRY | SR_ZERO | SR_TOP_EQUAL,
+            ),
+            (
+                0x0601,
+                None,
+                -0x80_0000_0000,
+                SR_CARRY | SR_OVERFLOW | SR_STICKY | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            let index = usize::from((opcode >> 8) & 1);
+            core.accumulators = [0x1234; 2];
+            core.accumulators[index] = value;
+            let accumulators = core.accumulators;
+            core.registers[SR] = preserved;
+            core.pc = 0;
+            core.instructions[0] = opcode;
+            core.instructions[1] = operand.unwrap_or_default();
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, if operand.is_some() { 2 } else { 1 });
+            assert_eq!(core.accumulators, accumulators);
+            assert_eq!(core.registers[SR], preserved | expected, "{opcode:#06x}");
+        }
+    }
 
     #[test]
     fn immediate_shifts_use_signed_40_bit_accumulators_and_encoded_counts() {

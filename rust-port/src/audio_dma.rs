@@ -69,11 +69,13 @@ impl AudioDma {
         self.tick = now;
         let scaled = u128::from(elapsed) * u128::from(blocks_per_second) + u128::from(self.phase);
         let hz = u128::from(TIME_BASE_HZ);
-        let blocks = scaled / hz;
-        self.phase = (scaled % hz) as u64;
-        if blocks == 0 {
+        // Before the next block is due, the whole scaled value is the remainder.
+        if scaled < hz {
+            self.phase = scaled as u64;
             return interrupt;
         }
+        let blocks = scaled / hz;
+        self.phase = (scaled % hz) as u64;
         let until_reload = u128::from(self.remaining.max(1));
         let next_count = self.control & BLOCK_COUNT;
         let next_period = u128::from(next_count.max(1));
@@ -239,5 +241,30 @@ mod tests {
         assert_eq!(dma.pop_pcm(), None);
         assert!(dma.advance((elapsed + 1) * period, rate, &ram));
         assert_eq!(dma.pop_pcm().unwrap().frames[0], [0x22, 0]);
+    }
+
+    #[test]
+    fn short_polls_preserve_fractional_phase_across_rate_changes_and_tick_wrap() {
+        let ram = WiiRam::default();
+        let start = u64::MAX - 10_000;
+        let mut dma = AudioDma::default();
+        assert!(dma.write(CONTROL, 2, 0x8003, start));
+        for elapsed in 1..=7_001 {
+            let now = start.wrapping_add(elapsed);
+            assert_eq!(dma.advance(now, 4_000, &ram), elapsed == START_DELAY);
+        }
+        assert_eq!(dma.phase, 28_004_000);
+        assert_eq!(dma.pop_pcm(), None);
+
+        let next_block = (TIME_BASE_HZ - dma.phase).div_ceil(6_000);
+        for elapsed in 1..next_block {
+            let now = start.wrapping_add(7_001 + elapsed);
+            assert!(!dma.advance(now, 6_000, &ram));
+        }
+        assert_eq!(dma.pop_pcm(), None);
+        assert!(!dma.advance(start.wrapping_add(7_001 + next_block), 6_000, &ram));
+        assert_eq!(dma.pop_pcm().unwrap().sample_rate_hz, 48_000);
+        assert_eq!(dma.phase, 2_000);
+        assert_eq!(dma.read(BLOCKS_LEFT, 2), Some(1));
     }
 }
