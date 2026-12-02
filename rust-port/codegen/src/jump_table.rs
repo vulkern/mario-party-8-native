@@ -70,7 +70,119 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         .or_else(|| hoisted_table_targets(dol, branch))
         .or_else(|| byte_dispatch_targets(dol, branch))
         .or_else(|| state_action_targets(dol, branch))
+        .or_else(|| guarded_report_targets(dol, branch))
         .or_else(|| masked_byte_call_targets(dol, branch))
+}
+
+fn guarded_report_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+    let start = branch.checked_sub(64)?;
+    let mut words = dol.text_range(start, 68).ok()?.chunks_exact(4).map(word);
+    let [
+        read_id,
+        lower,
+        below,
+        upper,
+        above,
+        disable,
+        reload_id,
+        high,
+        save,
+        channel,
+        subtract,
+        low,
+        scale,
+        report,
+        target,
+        counter,
+        call,
+    ] = std::array::from_fn(|_| words.next().unwrap());
+    let input = ra(read_id);
+    let saved_input = ra(reload_id);
+    let id = rs(read_id);
+    let reloaded = rs(reload_id);
+    let table_reg = rs(high);
+    let index = rs(subtract);
+    let function = rs(target);
+    let minimum = u32::from(lower as u16);
+    let maximum = u32::from(upper as u16);
+    let reject = branch_target(start + 8, below, 0xfffc, 16);
+
+    // WPAD guards an unsigned report ID, disables interrupts using a
+    // no-memory leaf, then reloads that same ID through a saved pointer.
+    // The table index subtracts the guarded lower bound before scaling.
+    if read_id != (34 << 26) | (id << 21) | (input << 16)
+        || input == 0
+        || read_id == reload_id
+        || id == saved_input
+        || lower >> 16 != (10 << 10) | id
+        || upper >> 16 != lower >> 16
+        || minimum > maximum
+        || maximum > 255
+        || below >> 16 != 0x4180
+        || above >> 16 != 0x4181
+        || (below | above) & 3 != 0
+        || reject <= branch
+        || reject != branch_target(start + 16, above, 0xfffc, 16)
+        || dol.text_range(reject, 4).is_err()
+        || disable >> 26 != 18
+        || disable & 3 != 1
+        || reload_id != (34 << 26) | (reloaded << 21) | (saved_input << 16)
+        || saved_input < 14
+        || reloaded == 0
+        || reloaded == saved_input
+        || high >> 26 != 15
+        || ra(high) != 0
+        || table_reg == 0
+        || table_reg == reloaded
+        || table_reg == index
+        || table_reg == saved_input
+        || save != move_register(ra(save), 3)
+        || [reloaded, saved_input, table_reg].contains(&ra(save))
+        || channel != move_register(3, rs(channel))
+        || reloaded == 3
+        || table_reg == 3
+        || subtract >> 16 != (14 << 10) | (index << 5) | reloaded
+        || i32::from(subtract as i16) != -(minimum as i32)
+        || index == saved_input
+        || low >> 16 != (14 << 10) | (table_reg << 5) | table_reg
+        || scale != 0x5400_103a | (index << 21) | (index << 16)
+        || report != move_register(4, saved_input)
+        || index == 4
+        || table_reg == 4
+        || target != (31 << 26) | (function << 21) | (table_reg << 16) | (index << 11) | (23 << 1)
+        || counter != 0x7c09_03a6 | (function << 21)
+        || call != 0x4e80_0421
+    {
+        return None;
+    }
+    let (saved_at, copy) = prior_write(dol, start, saved_input, None)?;
+    if copy != move_register(saved_input, input)
+        || !(saved_at + 4..start).step_by(4).all(|pc| {
+            instruction(dol, pc).is_some_and(|value| {
+                loop_writes(value).is_some_and(|written| written & (1 << input) == 0)
+            })
+        })
+    {
+        return None;
+    }
+    let disable_pc = branch_target(start + 20, disable, 0x03ff_fffc, 26);
+    let leaf = dol.text_range(disable_pc, 20).ok()?;
+    if !leaf.chunks_exact(4).map(word).eq([
+        0x7c60_00a6, // mfmsr r3
+        0x5464_045e, // clear EE in r4
+        0x7c80_0124, // mtmsr r4
+        0x5463_8ffe, // return previous EE
+        0x4e80_0020, // blr
+    ]) {
+        return None;
+    }
+
+    let table = (high << 16).wrapping_add_signed(i32::from(low as i16));
+    absolute_entries(dol, table, (maximum - minimum + 1) as usize)
+}
+
+fn move_register(destination: u32, source: u32) -> u32 {
+    (31 << 26) | (source << 21) | (destination << 16) | (source << 11) | (444 << 1)
 }
 
 fn state_action_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
@@ -949,6 +1061,62 @@ mod tests {
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
         let bytes = image(&words, &[entries[0], entries[1], 0x0301_0202]);
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
+    }
+
+    #[test]
+    fn discovers_guarded_report_handlers_across_an_interrupt_leaf() {
+        let words = [
+            0x7c9d_2378, // mr r29,r4
+            0x9381_0010, // stw r28,16(r1)
+            0x7c7c_1b78, // mr r28,r3
+            0x8804_0000, // lbz r0,0(r4)
+            0x2800_0020, // cmplwi r0,32
+            0x4180_003c, // blt reject
+            0x2800_0021, // cmplwi r0,33
+            0x4181_0034, // bgt reject
+            0x4800_0035, // bl interrupt leaf
+            0x889d_0000, // lbz r4,0(r29)
+            0x3ca0_8002, // lis r5,0x8002
+            0x7c7f_1b78, // mr r31,r3
+            0x7f83_e378, // mr r3,r28
+            0x3804_ffe0, // addi r0,r4,-32
+            0x38a5_8040, // addi r5,r5,-32704
+            0x5400_103a, // slwi r0,r0,2
+            0x7fa4_eb78, // mr r4,r29
+            0x7d85_002e, // lwzx r12,r5,r0
+            0x7d89_03a6, // mtctr r12
+            0x4e80_0421, // bctrl
+            0x4e80_0020, // reject
+            0x7c60_00a6,
+            0x5464_045e,
+            0x7c80_0124,
+            0x5463_8ffe,
+            0x4e80_0020,
+            0x4e80_0020, // first callback
+            0x4e80_0020, // second callback
+        ];
+        let branch = TEXT + 76;
+        let entries = [TEXT + 104, TEXT + 108];
+        let image_bytes = image(&words, &entries);
+        let dol = Dol::parse(&image_bytes).unwrap();
+        assert_eq!(targets(&dol, branch), Some(entries.to_vec()));
+        let generated = crate::translate_dol(&dol, &[]).unwrap();
+        for entry in entries {
+            assert!(generated.contains(&format!("{entry:#010x} =>")));
+        }
+
+        for (index, changed) in [
+            (0, move_register(29, 5)),
+            (1, move_register(4, 28)),
+            (7, 0x4181_0030),  // different rejection target
+            (13, 0x3804_ffdf), // subtracts 33 from the guarded range
+            (23, 0x9081_0004), // the critical section leaf touches memory
+        ] {
+            let mut patched = words;
+            patched[index] = changed;
+            let bytes = image(&patched, &entries);
+            assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
+        }
     }
 
     #[test]
