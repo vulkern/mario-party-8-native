@@ -17,6 +17,14 @@ pub struct DisplayBuffer {
     pub stride: usize,
 }
 
+/// Mutable GX color and depth planes in EFB pixel order.
+pub struct GxRenderTarget<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub color: &'a mut [[u8; 4]],
+    pub depth24: &'a mut [u32],
+}
+
 /// Decode one display buffer or two fields into a tightly packed RGBA8 image.
 /// The second field contributes the odd-numbered rows of the output.
 pub(crate) fn read_display_rgba(
@@ -100,6 +108,15 @@ impl Default for Framebuffer {
 }
 
 impl Framebuffer {
+    pub(crate) fn render_target(&mut self) -> GxRenderTarget<'_> {
+        GxRenderTarget {
+            width: WIDTH,
+            height: HEIGHT,
+            color: &mut self.color,
+            depth24: &mut self.depth,
+        }
+    }
+
     pub(crate) fn copy(&mut self, bp: &[u32; 256], ram: &mut WiiRam) -> Result<(), &'static str> {
         let control = bp[0x52];
         let [left, top] = coordinates(bp[0x49]);

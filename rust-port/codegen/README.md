@@ -22,6 +22,7 @@ Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
+Use `-SoftwareGx` to try the software drawing path during a boot test.
 Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
 targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
@@ -97,8 +98,10 @@ indexed XF loads from the FIFO and RAM-backed display lists, including Pixel
 Engine token and finish interrupts. It reports the first unsupported command.
 Progressive GX display copies write packed YUYV into guest RAM and can clear
 the embedded framebuffer. The Video Interface can capture progressive and
-ordinary interlaced scanout as RGBA. Primitive drawing, texture copies, host
-presentation, and timed GPU execution are pending.
+ordinary interlaced scanout as RGBA. The optional software sink draws
+unlit, untextured, in-frustum triangles in RGB8/Z24. It reports unsupported
+GPU state. Textured drawing, host presentation, and timed GPU execution are
+pending.
 The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
 models the PowerPC-visible Hollywood GPIO pins and disc presence, and

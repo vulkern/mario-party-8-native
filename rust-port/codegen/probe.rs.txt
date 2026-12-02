@@ -5,7 +5,7 @@ use std::error::Error;
 use std::ffi::OsString;
 
 use generated::{Bus, Exit, State};
-use mp8_disc::{loader::Dol, machine::BootMachine};
+use mp8_disc::{gx_software::GxSoftwareRenderer, loader::Dol, machine::BootMachine};
 
 struct System(BootMachine);
 
@@ -66,11 +66,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
-    bus.0.enable_headless_gx();
     bus.0.enable_ios();
     let mut discovery = None;
     let mut stop = None;
     let mut boot_from_disc = false;
+    let mut software_graphics = false;
     for option in extra.chunks(2) {
         match option {
             [flag, directory] if flag == "--fonts" => {
@@ -86,6 +86,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 boot_from_disc = true;
             }
             [flag, path] if flag == "--discovery-file" => discovery = Some(path),
+            [flag, mode] if flag == "--graphics" && mode == "software" => {
+                software_graphics = true;
+            }
             [flag, address] if flag == "--stop-at-pc" => {
                 let address = address
                     .to_str()
@@ -98,10 +101,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             _ => {
                 return Err(
-                    "expected --fonts DIRECTORY, --disc IMAGE, --discovery-file PATH or --stop-at-pc ADDRESS".into(),
+                    "expected --fonts DIRECTORY, --disc IMAGE, --discovery-file PATH, --stop-at-pc ADDRESS or --graphics software".into(),
                 );
             }
         }
+    }
+    if software_graphics {
+        bus.0.install_gx_draw_sink(Box::new(GxSoftwareRenderer::default()));
+    } else {
+        bus.0.enable_headless_gx();
     }
     dol.load(&mut bus.0.ram);
     if boot_from_disc {
@@ -193,6 +201,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn report_devices(bus: &mut System) {
+    if let Some(block) = bus.0.take_audio_pcm() {
+        println!("DSP audio DMA supplied stereo PCM at {} Hz", block.sample_rate_hz);
+    }
     if let Some((width, height)) = bus.0.capture_vi_rgba(&mut Vec::new()) {
         println!("VI selected an RGBA scanout of {width}x{height}");
     }

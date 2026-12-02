@@ -10,7 +10,8 @@ param(
     [string] $StopAtPc,
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0,
-    [switch] $ReuseBuild
+    [switch] $ReuseBuild,
+    [switch] $SoftwareGx
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +20,7 @@ $probeArgs = @()
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
+if ($SoftwareGx) { $probeArgs += '--graphics', 'software' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $runId = [Guid]::NewGuid().ToString('N')

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::TIME_BASE_HZ;
 use crate::aram::Aram;
 use crate::audio_dma::AudioDma;
+pub use crate::audio_dma::AudioDmaBlock;
 use crate::audio_interface::AudioInterface;
 use crate::command_processor::CommandProcessor;
 use crate::disc_interface::DiscInterface;
@@ -18,6 +19,7 @@ use crate::gx_commands::GxCommands;
 pub use crate::gx_commands::GxDecodeError;
 pub use crate::gx_framebuffer::DisplayBuffer;
 use crate::gx_framebuffer::read_display_rgba;
+use crate::gx_vertex::GxDrawSink;
 use crate::ios::Ios;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
@@ -386,12 +388,20 @@ impl BootMachine {
 
     fn advance_audio_dma(&mut self) {
         if (self.audio_dma.enabled() || self.audio_dma.has_start_interrupt())
-            && self
-                .audio_dma
-                .advance(self.host_time_base(), self.audio.dma_blocks_per_second())
+            && self.audio_dma.advance(
+                self.host_time_base(),
+                self.audio.dma_blocks_per_second(),
+                &self.ram,
+            )
         {
             self.dsp.signal(DspInterrupt::AudioDma);
         }
+    }
+
+    /// Take the next completed stereo PCM block from the DSP audio DMA.
+    pub fn take_audio_pcm(&mut self) -> Option<AudioDmaBlock> {
+        self.advance_audio_dma();
+        self.audio_dma.pop_pcm()
     }
 
     fn active_interrupt_sources(&mut self) -> u32 {
@@ -437,6 +447,18 @@ impl BootMachine {
     pub fn enable_headless_gx(&mut self) {
         self.gx_commands.get_or_insert_with(GxCommands::default);
         self.pump_graphics();
+    }
+
+    /// Attach a renderer before decoding draws from the guest FIFO.
+    /// A stopped command stream must be reset before it can accept a renderer.
+    pub fn install_gx_draw_sink(&mut self, sink: Box<dyn GxDrawSink>) -> bool {
+        let commands = self.gx_commands.get_or_insert_with(GxCommands::default);
+        if commands.error.is_some() {
+            return false;
+        }
+        commands.set_draw_sink(sink);
+        self.pump_graphics();
+        true
     }
 
     pub fn gx_decode_error(&self) -> Option<GxDecodeError> {

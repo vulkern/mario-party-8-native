@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Diagnostic GX renderer for unlit, untextured triangles that fit inside the clip volume.
+
+use crate::gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex};
+
+const MAX_DEPTH: u32 = 0xff_ffff;
+// One add stage: input A, B and C are zero. Input D is the raster color.
+const TEV_RASTER_RGB: u32 = (1 << 19) | 0xfffa;
+const TEV_RASTER_ALPHA: u32 = (1 << 19) | 0xffd0;
+const BOTH_FIELDS: u32 = 3;
+
+/// Opt-in renderer for the RGB8/Z24 EFB and one pass-through TEV stage.
+/// Uses pixel-center coverage and rejects state outside its supported subset.
+#[derive(Default)]
+pub struct GxSoftwareRenderer {
+    vertices: Vec<ScreenVertex>,
+}
+
+#[derive(Clone, Copy)]
+struct ScreenVertex {
+    x: f64,
+    y: f64,
+    depth: f64,
+    reciprocal_w: f64,
+    color: [u8; 4],
+}
+
+struct DrawState {
+    viewport: [f64; 6],
+    projection: [f64; 6],
+    perspective: bool,
+    origin: [i32; 2],
+    bounds: [i32; 4],
+    vertex_rgb: bool,
+    material: [u8; 4],
+    write_rgb: bool,
+    depth_compare: Option<u32>,
+    write_depth: bool,
+}
+
+impl DrawState {
+    fn from_draw(draw: &GxDraw<'_>) -> Result<Self, &'static str> {
+        let GxDraw { bp, xf, target, .. } = draw;
+        let pixels = target
+            .width
+            .checked_mul(target.height)
+            .ok_or("invalid GX software target dimensions")?;
+        let width = i32::try_from(target.width).map_err(|_| "invalid GX software target width")?;
+        let height =
+            i32::try_from(target.height).map_err(|_| "invalid GX software target height")?;
+        if pixels != target.color.len() || pixels != target.depth24.len() {
+            return Err("invalid GX software target planes");
+        }
+        if xf.len() < 0x1040 {
+            return Err("incomplete GX transform state");
+        }
+        if bp[0] & 0x0f != 0 || xf[0x103f] & 0x0f != 0 || bp[0x28] & (1 << 6) != 0 {
+            return Err("GX software texture sampling");
+        }
+        if bp[0] & 0x0f_ff00 != 0 {
+            return Err("GX software TEV stage, culling, antialiasing or depth-freeze state");
+        }
+        if (bp[0] >> 4) & 7 != 1 || xf[0x1009] & 3 != 1 {
+            return Err("GX software requires one color channel");
+        }
+        if bp[0x28] & (7 << 7) != 0
+            || bp[0xc0] != TEV_RASTER_RGB
+            || bp[0xc1] != TEV_RASTER_ALPHA
+            || (bp[0xf6] & 15) != 4
+            || (bp[0xf7] & 15) != 14
+        {
+            return Err("GX software requires a pass-through raster color combiner");
+        }
+        if bp[0x10] & 0x1f_ffff != 0 || bp[0xf5] & (3 << 2) != 0 || bp[0xf1] >> 21 != 0 {
+            return Err("GX software indirect texture, depth texture or fog state");
+        }
+        if xf[0x100e] & 2 != 0 || xf[0x1010] & 2 != 0 {
+            return Err("GX software lighting");
+        }
+        if bp[0x41] & (3 | (1 << 11)) != 0 || bp[0x42] & (1 << 8) != 0 {
+            return Err("GX software blending, logic operation or destination alpha");
+        }
+        if bp[0xf3] >> 16 != 0x3f {
+            return Err("GX software alpha testing");
+        }
+        if bp[0x43] & 7 != 0 {
+            return Err("GX software requires RGB8/Z24");
+        }
+        if bp[0x44] & BOTH_FIELDS != BOTH_FIELDS {
+            return Err("GX software field masking");
+        }
+        if xf[0x1005] & 7 != 0 {
+            return Err("GX software disabled clipping");
+        }
+        let perspective = match xf[0x1026] {
+            0 => true,
+            1 => false,
+            _ => return Err("GX software unrecognized projection"),
+        };
+        let registers =
+            |first| std::array::from_fn(|offset| f64::from(f32::from_bits(xf[first + offset])));
+        let viewport: [f64; 6] = registers(0x101a);
+        let projection = registers(0x1020);
+        if !viewport.into_iter().chain(projection).all(f64::is_finite) {
+            return Err("GX software nonfinite viewport or projection");
+        }
+        let origin = [
+            ((bp[0x59] & 0x1ff) * 2) as i32,
+            (((bp[0x59] >> 10) & 0x1ff) * 2) as i32,
+        ];
+        let scissor = |word: u32| {
+            [
+                ((word >> 12) & 0x7ff) as i32 - origin[0],
+                (word & 0x7ff) as i32 - origin[1],
+            ]
+        };
+        let [left, top] = scissor(bp[0x20]);
+        let [right, bottom] = scissor(bp[0x21]);
+        let depth_compare = (bp[0x40] & 1 != 0).then_some((bp[0x40] >> 1) & 7);
+        Ok(Self {
+            viewport,
+            projection,
+            perspective,
+            origin,
+            bounds: [
+                left.max(0),
+                top.max(0),
+                right.min(width - 1),
+                bottom.min(height - 1),
+            ],
+            vertex_rgb: xf[0x100e] & 1 != 0,
+            material: xf[0x100c].to_be_bytes(),
+            write_rgb: bp[0x41] & 8 != 0,
+            depth_compare,
+            write_depth: depth_compare.is_some() && bp[0x40] & 16 != 0,
+        })
+    }
+
+    fn transform(&self, vertex: &GxVertex, xf: &[u32]) -> Result<ScreenVertex, &'static str> {
+        let [x, y, z] = vertex
+            .position
+            .ok_or("GX software skipped position index")?
+            .map(f64::from);
+        let first = usize::from(vertex.position_matrix) * 4;
+        let matrix = xf
+            .get(first..first + 12)
+            .filter(|_| first + 12 <= 256)
+            .ok_or("GX software position matrix crosses XF position memory")?;
+        let vs = [x, y, z, 1.0];
+        let transform = |row: usize| {
+            matrix[row * 4..row * 4 + 4]
+                .iter()
+                .zip(vs)
+                .map(|(word, v)| f64::from(f32::from_bits(*word)) * v)
+                .sum::<f64>()
+        };
+        let [x, y, z] = [transform(0), transform(1), transform(2)];
+        let [a, b, c, d, e, f] = self.projection;
+        let (offset, w) = if self.perspective {
+            (z, -z)
+        } else {
+            (1.0, 1.0)
+        };
+        let [x, y, z] = [a * x + b * offset, c * y + d * offset, e * z + f];
+        if ![x, y, z, w].into_iter().all(f64::is_finite)
+            || w <= 0.0
+            || x.abs() > w
+            || y.abs() > w
+            || z < -w
+            || z > 0.0
+        {
+            return Err("GX software draw requires clipping or has nonfinite coordinates");
+        }
+        let reciprocal_w = 1.0 / w;
+        let [
+            half_width,
+            half_height,
+            depth_range,
+            x_origin,
+            y_origin,
+            far_depth,
+        ] = self.viewport;
+        let color = if self.vertex_rgb {
+            vertex.colors[0].ok_or("GX software missing vertex color")?
+        } else {
+            self.material
+        };
+        Ok(ScreenVertex {
+            x: x * reciprocal_w * half_width + x_origin - f64::from(self.origin[0]),
+            y: y * reciprocal_w * half_height + y_origin - f64::from(self.origin[1]),
+            depth: z * reciprocal_w * depth_range + far_depth,
+            reciprocal_w,
+            color,
+        })
+    }
+
+    fn rasterize(&self, mut vertices: [ScreenVertex; 3], target: &mut GxRenderTarget<'_>) {
+        let mut area = edge(vertices[0], vertices[1], vertices[2].x, vertices[2].y);
+        if area == 0.0 {
+            return;
+        }
+        if area < 0.0 {
+            vertices.swap(1, 2);
+            area = -area;
+        }
+        let [left, top, right, bottom] = self.bounds;
+        let [a, b, c] = vertices;
+        let x_min = left.max((a.x.min(b.x).min(c.x) - 0.5).ceil() as i32);
+        let x_max = right.min((a.x.max(b.x).max(c.x) - 0.5).floor() as i32);
+        let y_min = top.max((a.y.min(b.y).min(c.y) - 0.5).ceil() as i32);
+        let y_max = bottom.min((a.y.max(b.y).max(c.y) - 0.5).floor() as i32);
+        let edges = [(b, c), (c, a), (a, b)];
+        let top_left = edges.map(|(first, second)| {
+            let dy = second.y - first.y;
+            dy < 0.0 || (dy == 0.0 && second.x > first.x)
+        });
+        for y in y_min..=y_max {
+            for x in x_min..=x_max {
+                let samples = edges.map(|(first, second)| {
+                    edge(first, second, f64::from(x) + 0.5, f64::from(y) + 0.5)
+                });
+                if samples
+                    .into_iter()
+                    .zip(top_left)
+                    .any(|(e, inclusive)| e < 0.0 || (e == 0.0 && !inclusive))
+                {
+                    continue;
+                }
+                let idx = y as usize * target.width + x as usize;
+                let weights = samples.map(|sample| sample / area);
+                let depth = weights
+                    .into_iter()
+                    .zip(vertices)
+                    .map(|(weight, vertex)| weight * vertex.depth)
+                    .sum::<f64>()
+                    .clamp(0.0, f64::from(MAX_DEPTH)) as u32;
+                if let Some(mode) = self.depth_compare
+                    && !compare_depth(mode, depth, target.depth24[idx])
+                {
+                    continue;
+                }
+                if self.write_depth {
+                    target.depth24[idx] = depth;
+                }
+                if self.write_rgb {
+                    let perspective_weights =
+                        std::array::from_fn::<_, 3, _>(|i| weights[i] * vertices[i].reciprocal_w);
+                    let divisor = perspective_weights.iter().sum::<f64>();
+                    target.color[idx] = [
+                        interpolate_color(vertices, perspective_weights, divisor, 0),
+                        interpolate_color(vertices, perspective_weights, divisor, 1),
+                        interpolate_color(vertices, perspective_weights, divisor, 2),
+                        255,
+                    ];
+                }
+            }
+        }
+    }
+}
+
+fn interpolate_color(
+    vertices: [ScreenVertex; 3],
+    weights: [f64; 3],
+    divisor: f64,
+    channel: usize,
+) -> u8 {
+    (vertices
+        .into_iter()
+        .zip(weights)
+        .map(|(vertex, weight)| f64::from(vertex.color[channel]) * weight)
+        .sum::<f64>()
+        / divisor)
+        .round() as u8
+}
+
+fn edge(first: ScreenVertex, second: ScreenVertex, x: f64, y: f64) -> f64 {
+    (second.x - first.x) * (y - first.y) - (second.y - first.y) * (x - first.x)
+}
+
+fn compare_depth(mode: u32, incoming: u32, stored: u32) -> bool {
+    match mode {
+        0 => false,
+        1 => incoming < stored,
+        2 => incoming == stored,
+        3 => incoming <= stored,
+        4 => incoming > stored,
+        5 => incoming != stored,
+        6 => incoming >= stored,
+        _ => true,
+    }
+}
+
+impl GxDrawSink for GxSoftwareRenderer {
+    fn draw(&mut self, mut draw: GxDraw<'_>) -> Result<(), &'static str> {
+        if draw.topology != GxTopology::Triangles || !draw.vertices.len().is_multiple_of(3) {
+            return Err("GX software requires complete independent triangles");
+        }
+        let state = DrawState::from_draw(&draw)?;
+        self.vertices.clear();
+        self.vertices
+            .try_reserve(draw.vertices.len())
+            .map_err(|_| "GX software transform buffer allocation")?;
+        for vertex in draw.vertices {
+            self.vertices.push(state.transform(vertex, draw.xf)?);
+        }
+        for triangle in self.vertices.chunks_exact(3) {
+            state.rasterize([triangle[0], triangle[1], triangle[2]], &mut draw.target);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ([u32; 256], Vec<u32>) {
+        let mut bp = [0; 256];
+        bp[0] = 1 << 4;
+        bp[0x20] = (344 << 12) | 342;
+        bp[0x21] = (349 << 12) | 349;
+        bp[0x40] = 1 | (1 << 1) | (1 << 4);
+        bp[0x41] = 8;
+        bp[0x44] = 3;
+        bp[0x59] = (171 << 10) | 171;
+        bp[0xc0] = TEV_RASTER_RGB;
+        bp[0xc1] = TEV_RASTER_ALPHA;
+        bp[0xf3] = 0x3f0000;
+        bp[0xf6] = 4;
+        bp[0xf7] = 14;
+        let mut xf = vec![0; 0x1040];
+        xf[0x1009] = 1;
+        xf[0x100e] = 1;
+        xf[0x101a..0x1020]
+            .copy_from_slice(&[4.0_f32, -4.0, 8.0, 346.0, 346.0, 8.0].map(f32::to_bits));
+        xf[0x1020..0x1026].copy_from_slice(&[1.0_f32, 0.0, 1.0, 0.0, 1.0, 0.0].map(f32::to_bits));
+        xf[0x1026] = 1;
+        xf[12..24].copy_from_slice(
+            &[
+                1.0_f32, 0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+            .map(f32::to_bits),
+        );
+        (bp, xf)
+    }
+
+    fn triangle() -> [GxVertex; 3] {
+        [
+            ([-1.0, 0.5, -0.5], [255, 0, 0, 255]),
+            ([0.0, 0.5, -0.5], [0, 255, 0, 255]),
+            ([-1.0, -0.5, -0.5], [0, 0, 255, 255]),
+        ]
+        .map(|(position, color)| GxVertex {
+            position: Some(position),
+            position_matrix: 3,
+            normal: None,
+            colors: [Some(color), None],
+            texture_coordinate: None,
+            texture_matrix: 0,
+        })
+    }
+
+    #[test]
+    fn draws_an_xf_transformed_triangle_with_scissor_and_depth_testing() {
+        let (mut bp, xf) = state();
+        bp[0x20] = (345 << 12) | 342;
+        let vertices = triangle();
+        let mut color = [[0; 4]; 64];
+        let mut depth = [MAX_DEPTH; 64];
+        depth[2 * 8 + 4] = 2;
+        GxSoftwareRenderer::default()
+            .draw(GxDraw {
+                topology: GxTopology::Triangles,
+                vertices: &vertices,
+                bp: &bp,
+                xf: &xf,
+                target: GxRenderTarget {
+                    width: 8,
+                    height: 8,
+                    color: &mut color,
+                    depth24: &mut depth,
+                },
+            })
+            .unwrap();
+        assert_eq!(color[2 * 8 + 3], [128, 96, 32, 255]);
+        assert_eq!(depth[2 * 8 + 3], 4);
+        assert_eq!(color[2 * 8 + 2], [0; 4], "left scissor");
+        assert_eq!(depth[2 * 8 + 2], MAX_DEPTH);
+        assert_eq!(color[2 * 8 + 4], [0; 4], "nearer stored depth");
+        assert_eq!(depth[2 * 8 + 4], 2);
+        assert_eq!(color[4 * 8 + 4], [0; 4], "outside triangle");
+    }
+
+    #[test]
+    fn rejects_an_unsupported_draw_before_changing_the_target() {
+        let (mut bp, xf) = state();
+        let mut vertices = triangle().repeat(2);
+        vertices[5].position = Some([1.0, 0.5, -0.5]);
+        let mut color = [[0; 4]; 64];
+        let mut depth = [MAX_DEPTH; 64];
+        let mut renderer = GxSoftwareRenderer::default();
+        let mut draw = |bp: &[u32; 256]| {
+            renderer.draw(GxDraw {
+                topology: GxTopology::Triangles,
+                vertices: &vertices,
+                bp,
+                xf: &xf,
+                target: GxRenderTarget {
+                    width: 8,
+                    height: 8,
+                    color: &mut color,
+                    depth24: &mut depth,
+                },
+            })
+        };
+        assert_eq!(
+            draw(&bp),
+            Err("GX software draw requires clipping or has nonfinite coordinates")
+        );
+        bp[0x28] = 1 << 6;
+        assert_eq!(draw(&bp), Err("GX software texture sampling"));
+        assert_eq!(color, [[0; 4]; 64]);
+        assert_eq!(depth, [MAX_DEPTH; 64]);
+    }
+}

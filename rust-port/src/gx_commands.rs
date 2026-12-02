@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::{gx_framebuffer::Framebuffer, memory::WiiRam, pixel_engine::PixelEngine};
+use crate::{
+    gx_framebuffer::Framebuffer,
+    gx_vertex::{GxDraw, GxDrawSink, GxTopology, GxVertex, GxVertexError, VertexLayout},
+    memory::WiiRam,
+    pixel_engine::PixelEngine,
+};
 
 const BP_MASK: usize = 0xfe;
 const ALL_BP_BITS: u32 = 0x00ff_ffff;
@@ -15,6 +20,9 @@ pub enum GxDecodeError {
     IncompleteDisplayList { address: u32, offset: usize },
     NestedDisplayList,
     EfbCopy(&'static str),
+    Vertex { opcode: u8, error: GxVertexError },
+    DrawRequiresRenderer { topology: GxTopology, vertices: u16 },
+    DrawRejected(&'static str),
 }
 
 impl std::fmt::Display for GxDecodeError {
@@ -47,6 +55,16 @@ impl std::fmt::Display for GxDecodeError {
             }
             Self::NestedDisplayList => write!(formatter, "nested GX display list"),
             Self::EfbCopy(reason) => write!(formatter, "GX framebuffer copy stopped: {reason}"),
+            Self::Vertex { opcode, error } => write!(formatter, "GX draw {opcode:#04x}: {error}"),
+            Self::DrawRequiresRenderer { topology, vertices } => {
+                write!(
+                    formatter,
+                    "decoded a GX {topology:?} draw with {vertices} vertices and no renderer"
+                )
+            }
+            Self::DrawRejected(reason) => {
+                write!(formatter, "GX renderer rejected the draw: {reason}")
+            }
         }
     }
 }
@@ -57,6 +75,8 @@ pub(crate) struct GxCommands {
     xf: Box<[u32]>,
     pub(crate) framebuffer: Framebuffer,
     pending: Vec<u8>,
+    draw_vertices: Vec<GxVertex>,
+    draw_sink: Option<Box<dyn GxDrawSink>>,
     pub(crate) error: Option<GxDecodeError>,
 }
 
@@ -70,6 +90,8 @@ impl Default for GxCommands {
             xf: vec![0; 0x1058].into_boxed_slice(),
             framebuffer: Framebuffer::default(),
             pending: Vec::new(),
+            draw_vertices: Vec::new(),
+            draw_sink: None,
             error: None,
         }
     }
@@ -79,6 +101,10 @@ impl GxCommands {
     pub(crate) fn reset_stream(&mut self) {
         self.pending.clear();
         self.error = None;
+    }
+
+    pub(crate) fn set_draw_sink(&mut self, sink: Box<dyn GxDrawSink>) {
+        self.draw_sink = Some(sink);
     }
 
     pub(crate) fn push_burst(
@@ -113,6 +139,13 @@ impl GxCommands {
     ) -> Result<usize, GxDecodeError> {
         let mut consumed = 0;
         while let command @ [opcode, ..] = &input[consumed..] {
+            if (0x80..=0xbf).contains(opcode) {
+                let Some(packet_size) = self.decode_draw(command, ram)? else {
+                    break;
+                };
+                consumed += packet_size;
+                continue;
+            }
             let size = match *opcode {
                 0x00 | 0x48 => 1,
                 0x08 => 6,
@@ -189,6 +222,47 @@ impl GxCommands {
         }
         Ok(consumed)
     }
+
+    fn decode_draw(
+        &mut self,
+        command: &[u8],
+        ram: &WiiRam,
+    ) -> Result<Option<usize>, GxDecodeError> {
+        let [opcode, high, low, ..] = *command else {
+            return Ok(None);
+        };
+        let count = u16::from_be_bytes([high, low]);
+        if count == 0 {
+            return Ok(Some(3));
+        }
+        let vertex_error = |error| GxDecodeError::Vertex { opcode, error };
+        let layout =
+            VertexLayout::from_cp(&self.cp, usize::from(opcode & 7)).map_err(vertex_error)?;
+        let size = 3 + layout.packed_len * usize::from(count);
+        let Some(vertices) = command.get(3..size) else {
+            return Ok(None);
+        };
+        layout
+            .decode(vertices, count, &self.cp, ram, &mut self.draw_vertices)
+            .map_err(vertex_error)?;
+        let topology = GxTopology::from_opcode(opcode);
+        let sink = self
+            .draw_sink
+            .as_mut()
+            .ok_or(GxDecodeError::DrawRequiresRenderer {
+                topology,
+                vertices: count,
+            })?;
+        sink.draw(GxDraw {
+            topology,
+            vertices: &self.draw_vertices,
+            bp: &self.bp,
+            xf: &self.xf,
+            target: self.framebuffer.render_target(),
+        })
+        .map_err(GxDecodeError::DrawRejected)?;
+        Ok(Some(size))
+    }
 }
 
 fn write_xf(xf: &mut [u32], address: u16, input: &[u8]) -> Result<(), GxDecodeError> {
@@ -210,6 +284,126 @@ fn word(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn sends_a_positioned_triangle_and_its_gpu_state_to_the_draw_sink() {
+        #[derive(Default)]
+        struct Received {
+            topology: Option<GxTopology>,
+            vertices: Vec<GxVertex>,
+            mode: u32,
+            transform: u32,
+        }
+        struct Recorder(Arc<Mutex<Received>>);
+        impl GxDrawSink for Recorder {
+            fn draw(&mut self, draw: GxDraw<'_>) -> Result<(), &'static str> {
+                assert!(draw.target.width > 0 && draw.target.height > 0);
+                draw.target.color[0] = [0x20, 0x40, 0x60, 0x80];
+                draw.target.depth24[0] = 0x123456;
+                *self.0.lock().unwrap() = Received {
+                    topology: Some(draw.topology),
+                    vertices: draw.vertices.to_vec(),
+                    mode: draw.bp[0],
+                    transform: draw.xf[0x1000],
+                };
+                Ok(())
+            }
+        }
+
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let received = Arc::new(Mutex::new(Received::default()));
+        gx.set_draw_sink(Box::new(Recorder(Arc::clone(&received))));
+        assert!(ram.write(0x1000_0204, 4, 0x2040_6080));
+
+        let mut fifo = Vec::new();
+        let vat =
+            1 | (3 << 1) | (2 << 4) | (5 << 14) | (1 << 21) | (1 << 22) | (1 << 25) | (1 << 30);
+        for (register, value) in [
+            (0x30, 2_u32 << 6),
+            (0x50, 1 | (1 << 9) | (2 << 13)),
+            (0x60, 1),
+            (0x71, vat),
+            (0xa2, 0x9000_0200),
+            (0xb2, 4),
+        ] {
+            fifo.extend_from_slice(&[0x08, register]);
+            fifo.extend_from_slice(&value.to_be_bytes());
+        }
+        fifo.extend_from_slice(&[0x61, 0x00, 0x00, 0x00, 0x7f]);
+        fifo.extend_from_slice(&[0x10, 0, 0, 0x10, 0, 0xaa, 0xbb, 0xcc, 0xdd]);
+        fifo.extend_from_slice(&[0x91, 0, 3]); // Triangles using VAT slot one.
+        for (matrix, position) in [(3, [4_i16, 8, -12]), (6, [0, -4, -8]), (9, [-4, 0, 4])] {
+            fifo.push(matrix);
+            for component in position {
+                fifo.extend_from_slice(&component.to_be_bytes());
+            }
+            fifo.extend_from_slice(&[1, 0xfe, 8]);
+        }
+        let bursts = fifo.len().div_ceil(32);
+        fifo.resize(bursts * 32, 0);
+        for (index, bytes) in fifo.chunks_exact(32).enumerate() {
+            gx.push_burst(bytes.try_into().unwrap(), &mut pixel, &mut ram);
+            assert_eq!(gx.error, None);
+            if index + 1 != bursts {
+                assert!(received.lock().unwrap().vertices.is_empty());
+            }
+        }
+
+        let result = received.lock().unwrap();
+        assert_eq!(result.topology, Some(GxTopology::Triangles));
+        assert_eq!(result.mode, 0x7f);
+        assert_eq!(result.transform, 0xaabb_ccdd);
+        for (vertex, (matrix, position)) in result.vertices.iter().zip([
+            (3, [1.0, 2.0, -3.0]),
+            (6, [0.0, -1.0, -2.0]),
+            (9, [-1.0, 0.0, 1.0]),
+        ]) {
+            assert_eq!(vertex.position, Some(position));
+            assert_eq!(vertex.position_matrix, matrix);
+            assert_eq!(vertex.texture_matrix, 2);
+            assert_eq!(vertex.texture_coordinate, Some([-1.0, 4.0]));
+            assert_eq!(vertex.colors, [Some([0x20, 0x40, 0x60, 0x80]), None]);
+        }
+        assert_eq!(result.vertices.len(), 3);
+        let target = gx.framebuffer.render_target();
+        assert_eq!(target.color[0], [0x20, 0x40, 0x60, 0x80]);
+        assert_eq!(target.depth24[0], 0x123456);
+    }
+
+    #[test]
+    fn stops_on_supported_draws_without_a_sink_and_reports_unsupported_attributes() {
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let mut burst = [0; 32];
+        // Direct XY u8 coordinates followed by a pixel-engine token write.
+        gx.cp[0x50] = 1 << 9;
+        burst[..14].copy_from_slice(&[0x90, 0, 3, 1, 2, 3, 4, 5, 6, 0x61, 0x47, 0, 0x12, 0x34]);
+        gx.push_burst(burst, &mut pixel, &mut ram);
+        assert_eq!(
+            gx.error,
+            Some(GxDecodeError::DrawRequiresRenderer {
+                topology: GxTopology::Triangles,
+                vertices: 3,
+            })
+        );
+        assert_eq!(pixel.read(0x0e, 2), Some(0));
+
+        gx.reset_stream();
+        gx.cp[0x60] = 1 << 2;
+        gx.push_burst(burst, &mut pixel, &mut ram);
+        assert_eq!(
+            gx.error,
+            Some(GxDecodeError::Vertex {
+                opcode: 0x90,
+                error: GxVertexError::UnsupportedAttribute("texture coordinate or matrix set 1–7"),
+            })
+        );
+        assert_eq!(pixel.read(0x0e, 2), Some(0));
+    }
 
     #[test]
     fn dispatches_a_fifo_display_copy_into_guest_ram() {
@@ -252,14 +446,14 @@ mod tests {
         let mut second = [0; 32];
         second[..27].copy_from_slice(&[
             0x34, 0x56, 0x78, 0x10, 0x00, 0x01, 0x10, 0x1a, 0x3f, 0x80, 0x00, 0x00, 0x40, 0x00,
-            0x00, 0x00, 0x61, 0xfe, 0x00, 0x00, 0xff, 0x61, 0x47, 0x00, 0x12, 0x34, 0x90,
+            0x00, 0x00, 0x61, 0xfe, 0x00, 0x00, 0xff, 0x61, 0x47, 0x00, 0x12, 0x34, 0xc0,
         ]);
         gx.push_burst(second, &mut pixel, &mut ram);
         assert_eq!(gx.cp[0x50], 0x1234_5678);
         assert_eq!(gx.xf[0x101a..0x101c], [0x3f80_0000, 0x4000_0000]);
         assert_eq!(pixel.read(0x0e, 2), Some(0x34));
         assert_eq!(gx.bp[BP_MASK], ALL_BP_BITS);
-        assert_eq!(gx.error, Some(GxDecodeError::Opcode(0x90)));
+        assert_eq!(gx.error, Some(GxDecodeError::Opcode(0xc0)));
     }
 
     #[test]

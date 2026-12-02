@@ -263,6 +263,24 @@ impl DspCore {
                 let value = self.read_register(0x1c + usize::from((op >> 8) & 3));
                 self.write_data(pc, self.short_address(op), value, mail, ram)?;
             }
+            0x3000..=0x3fff => {
+                let middle = (self.accumulators[acc] >> 16) as u16;
+                let other = (self.accumulators[1 - acc] >> 16) as u16;
+                let high = self.registers[0x1a + usize::from((op >> 9) & 1)];
+                let result = match op & 0xfe80 {
+                    0x3000 | 0x3200 => middle ^ high,
+                    0x3400 | 0x3600 => middle & high,
+                    0x3800 | 0x3a00 => middle | high,
+                    0x3080 => middle ^ other,
+                    0x3280 => !middle,
+                    0x3c00 => middle & other,
+                    0x3e00 => middle | other,
+                    _ => return Err(unsupported),
+                };
+                let writes = self.memory_extension(pc, op & 0x7f, mail, ram)?;
+                self.set_middle_logic_result(acc, result);
+                self.apply_extension(writes);
+            }
             0x4800..=0x4dff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let left = self.accumulators[acc];
@@ -374,18 +392,15 @@ impl DspCore {
                     result == if op & 0x40 != 0 { immediate } else { 0 },
                 );
             }
-            _ if op & 0xfeff == 0x0240 => {
+            _ if matches!(op & 0xfeff, 0x0220 | 0x0240 | 0x0260) => {
                 let immediate = self.fetch()?;
-                let middle = ((self.accumulators[acc] >> 16) as u16) & immediate;
-                let result = (self.accumulators[acc] & !0xffff_0000) | (i64::from(middle) << 16);
-                self.accumulators[acc] = result;
-                self.result_flags(
-                    i64::from(middle as i16),
-                    false,
-                    false,
-                    result != i64::from(result as i32),
-                    i64::from(middle >> 14),
-                );
+                let middle = (self.accumulators[acc] >> 16) as u16;
+                let result = match op & 0x0060 {
+                    0x0020 => middle ^ immediate,
+                    0x0040 => middle & immediate,
+                    _ => middle | immediate,
+                };
+                self.set_middle_logic_result(acc, result);
             }
             _ => return Err(unsupported),
         }
@@ -719,6 +734,18 @@ impl DspCore {
         self.registers[SR] = (self.registers[SR] & !bit) | if enabled { bit } else { 0 };
     }
 
+    fn set_middle_logic_result(&mut self, acc: usize, middle: u16) {
+        let result = (self.accumulators[acc] & !0xffff_0000) | (i64::from(middle) << 16);
+        self.accumulators[acc] = result;
+        self.result_flags(
+            i64::from(middle as i16),
+            false,
+            false,
+            result != i64::from(result as i32),
+            i64::from(middle >> 14),
+        );
+    }
+
     fn result_flags(&mut self, result: i64, carry: bool, overflow: bool, wide: bool, top: i64) {
         self.registers[SR] &= !0x3f;
         self.set_flag(SR_CARRY, carry);
@@ -854,6 +881,66 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn middle_accumulator_logic_preserves_other_words_and_runs_parallel_loads() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x3400_3758));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.accumulators = [0x12_8001_3456, sign_40(0xff_8080_dead)];
+        core.registers[0x1a] = 0x7ffe;
+        core.registers[0x1b] = 0x8000;
+        core.registers[0] = 0x200;
+        core.data[0x200] = 0x0080;
+        let preserved = SR_STICKY | SR_LOGIC_ZERO | SR_40_BIT;
+        core.registers[SR] = preserved | SR_CARRY | SR_OVERFLOW;
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[0], 0x12_0000_3456);
+        assert_eq!(
+            core.registers[SR],
+            preserved | SR_ZERO | SR_WIDE | SR_TOP_EQUAL
+        );
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], sign_40(0xff_8000_dead));
+        assert_eq!(core.registers[SR], preserved | SR_SIGN);
+        assert_eq!(core.registers[0x1b], 0x0080);
+        assert_eq!(core.registers[0], 0x201);
+
+        for (opcode, immediate, middle) in [
+            (0x3000, None, 0x28a8),         // XORR AC0.M, AX0.H
+            (0x3a00, None, 0x5555),         // ORR AC0.M, AX1.H
+            (0x3080, None, 0x33cc),         // XORC AC0.M, AC1.M
+            (0x3280, None, 0xaaaa),         // NOT AC0.M
+            (0x3c00, None, 0x4411),         // ANDC AC0.M, AC1.M
+            (0x3e00, None, 0x77dd),         // ORC AC0.M, AC1.M
+            (0x0220, Some(0x00ff), 0x55aa), // XORI AC0.M
+            (0x0240, Some(0x00ff), 0x0055), // ANDI AC0.M
+            (0x0260, Some(0x00ff), 0x55ff), // ORI AC0.M
+        ] {
+            core.accumulators[0] = 0x00_5555_1234;
+            core.accumulators[1] = 0x00_6699_4321;
+            core.registers[0x1a] = 0x7dfd;
+            core.registers[0x1b] = 0x0014;
+            core.pc = 0;
+            core.instructions[0] = opcode;
+            core.instructions[1] = immediate.unwrap_or_default();
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, if immediate.is_some() { 2 } else { 1 });
+            assert_eq!(core.accumulators[0], (i64::from(middle) << 16) | 0x1234);
+        }
+    }
 
     #[test]
     fn ax_mixing_uses_old_register_values_during_paired_transfers() {
