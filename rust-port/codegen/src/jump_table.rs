@@ -64,20 +64,17 @@ pub(crate) fn constructor_targets(dol: &Dol<'_>, call: u32) -> Option<Vec<u32>> 
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
-    let start = branch.checked_sub(7 * 4)?;
-    let mut words = dol.text_range(start, 8 * 4).ok()?.chunks_exact(4).map(word);
-    let [
-        compare,
-        guard,
-        mut high,
-        mut scale,
-        mut low,
-        load,
-        counter,
-        jump,
-    ] = std::array::from_fn(|_| words.next().unwrap());
+    let guard_address = branch.checked_sub(6 * 4)?;
+    let mut words = dol
+        .text_range(guard_address, 7 * 4)
+        .ok()?
+        .chunks_exact(4)
+        .map(word);
+    let [guard, mut high, mut scale, mut low, load, counter, jump] =
+        std::array::from_fn(|_| words.next().unwrap());
 
     // cmplwi index, max; bgt default. Only the fall-through uses the table.
+    let (start, compare) = switch_compare(dol, guard_address)?;
     let field = (compare >> 23) & 7;
     if jump & !1 != 0x4e80_0420
         || compare >> 26 != 10
@@ -89,7 +86,7 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     {
         return None;
     }
-    let default = branch_target(start + 4, guard, 0xfffc, 16);
+    let default = branch_target(guard_address, guard, 0xfffc, 16);
     if (start..=branch).contains(&default) {
         return None;
     }
@@ -140,6 +137,21 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
             Some(target)
         })
         .collect()
+}
+
+fn switch_compare(dol: &Dol<'_>, guard: u32) -> Option<(u32, u32)> {
+    let mut assigned = 0u32;
+    for distance in 1..=4 {
+        let address = guard.checked_sub(distance * 4)?;
+        let instruction = word(dol.text_range(address, 4).ok()?);
+        match instruction >> 26 {
+            10 if assigned & (1 << ra(instruction)) == 0 => return Some((address, instruction)),
+            // A compiler can initialize independent locals between cmplwi and bgt.
+            14 if ra(instruction) == 0 => assigned |= 1 << rs(instruction),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn word(bytes: &[u8]) -> u32 {
@@ -231,6 +243,23 @@ mod tests {
         words[0] = 0x2800_0002; // table size must fit the initialized data section
         let bytes = image(&words, &entries);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
+    }
+
+    #[test]
+    fn discovers_switch_after_independent_local_initializers() {
+        let mut words = WORDS.to_vec();
+        words.splice(1..1, [0x3960_0000, 0x3980_0000, 0x3940_0005]);
+        let entries = [TEXT + 44, TEXT + 48];
+        let bytes = image(&words, &entries);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 40), Some(entries.to_vec()));
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x8000402c =>"));
+        assert!(translated.contains("0x80004030 =>"));
+
+        words[2] = 0x3800_0000; // Replacing r0 invalidates the range check.
+        let bytes = image(&words, &entries);
+        assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 40).is_none());
     }
 
     #[test]
