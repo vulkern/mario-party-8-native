@@ -17,7 +17,9 @@ fn address(text: &std::ffi::OsStr) -> Result<u32, Box<dyn Error>> {
 fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     let (source, output) = match arguments.as_slice() {
-        [mode, input, output, options @ ..] if mode == "--dol-linked-text" => {
+        [mode, input, output, options @ ..]
+            if mode == "--dol-linked-text" || mode == "--dol-all-text-linked-text" =>
+        {
             let image = fs::read(input)?;
             let dol = Dol::parse(&image)?;
             let root_count = options.iter().position(|argument| argument == "--section")
@@ -35,7 +37,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 loaded.push((address(base)?, fs::read(path)?));
             }
             let sections: Vec<_> = loaded.iter().map(|(base, bytes)| (*base, bytes.as_slice())).collect();
-            (wii_ppc_rust::translate_dol_linked_text(&dol, &roots, &sections)?, output)
+            let source = if mode == "--dol-all-text-linked-text" {
+                wii_ppc_rust::translate_dol_all_text_linked_text(&dol, &roots, &sections)?
+            } else {
+                wii_ppc_rust::translate_dol_linked_text(&dol, &roots, &sections)?
+            };
+            (source, output)
         }
         [mode, input, output, roots @ ..] if mode == "--dol-entry" || mode == "--dol-all-text" => {
             let image = fs::read(input)?;
@@ -56,7 +63,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             (wii_ppc_rust::translate(dol.text_range(base, size)?, base)?, output)
         }
         [input, base, output] => (wii_ppc_rust::translate(&fs::read(input)?, address(base)?)?, output),
-        _ => return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs | --dol INPUT.dol <entry|HEX_ADDRESS> BYTES OUTPUT.rs | <--dol-entry|--dol-all-text> INPUT.dol OUTPUT.rs [HEX_ROOT ...] | --dol-linked-text INPUT.dol OUTPUT.rs [HEX_ROOT ...] --section HEX_ADDRESS FILE.bin [...]".into()),
+        _ => return Err("usage: wii-ppc-rust INPUT.bin HEX_CODE_BASE OUTPUT.rs | --dol INPUT.dol <entry|HEX_ADDRESS> BYTES OUTPUT.rs | <--dol-entry|--dol-all-text> INPUT.dol OUTPUT.rs [HEX_ROOT ...] | <--dol-linked-text|--dol-all-text-linked-text> INPUT.dol OUTPUT.rs [HEX_ROOT ...] --section HEX_ADDRESS FILE.bin [...]".into()),
     };
     fs::write(output, source)?;
     Ok(())

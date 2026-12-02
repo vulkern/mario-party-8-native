@@ -71,7 +71,6 @@ if ($LinkedTextFrom) {
         }
     }
 }
-if ($linkedArgs.Count -and $TranslateAllText) { throw 'Linked text currently uses reachable DOL translation.' }
 $probeArgs = @()
 if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
@@ -131,8 +130,13 @@ try {
     Write-Host "Local Rust boot probe: $work"
 
     $codegen = Join-Path $PSScriptRoot 'Cargo.toml'
-    $translationMode = if ($linkedArgs.Count) { '--dol-linked-text' }
-        elseif ($TranslateAllText) { '--dol-all-text' } else { '--dol-entry' }
+    $translationMode = if ($TranslateAllText) {
+        if ($linkedArgs.Count) { '--dol-all-text-linked-text' } else { '--dol-all-text' }
+    } elseif ($linkedArgs.Count) {
+        '--dol-linked-text'
+    } else {
+        '--dol-entry'
+    }
     $codegenTarget = Join-Path $probeRoot 'codegen-target'
     $manifest = Join-Path $work 'Cargo.toml'
     $manifestText = @'
@@ -178,7 +182,7 @@ mp8-disc = { path = "../../../rust-port" }
     }
     $rootFile = Join-Path $work 'roots.txt'
     $roots = @($Root)
-    if ($ReuseBuild -and $linkedArgs.Count) {
+    if ($ReuseBuild -and $linkedArgs.Count -and !$TranslateAllText) {
         $baseWork = Join-Path $probeRoot $baseBuildName
         $baseRoots = Join-Path $baseWork 'roots.txt'
         $baseLockPath = Join-Path $baseWork 'build.lock'

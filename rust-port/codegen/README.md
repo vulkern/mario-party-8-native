@@ -55,13 +55,16 @@ Use `-LinkedTextDumpDirectory ./captures` to capture executable REL sections
 from the guest's module queue at a probe stop. Each pass writes to its own
 `rel-*` child directory. Pass that exact child to a later build with
 `-LinkedTextFrom './captures/rel-…'`. The build reads guest addresses from the
-snapshot filenames. With `-ReuseBuild`, it also imports roots from the matching
-DOL profile when that profile is available. `-CompileOnly` builds without
-starting the guest.
+snapshot filenames. In reachable mode, `-ReuseBuild` also imports roots from
+the matching DOL profile when that profile is available. Add
+`-TranslateAllText` when a linked build should also compile every executable
+DOL instruction. `-CompileOnly` builds without starting the guest.
 
 The game's OSLink code still loads and relocates the module. The generated Rust
 checks each linked instruction against guest RAM and stops if the current
-instruction has no compiled version. To combine relocated sections from
+instruction has no compiled version. For a targeted capture, stop at a known
+successful return from OSLink or at the first call into the linked module so the
+snapshot reflects completed relocations. To combine relocated sections from
 different captures, pass an explicit map such as
 `-LinkedText @{ '80778600' = @('./run1/section.bin', './run2/section.bin') }`,
 using the addresses reported by your runs. Keep these game-code captures local.

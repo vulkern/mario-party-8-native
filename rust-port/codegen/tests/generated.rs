@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use wii_ppc_rust::{
-    Error, translate, translate_dol, translate_dol_all_text, translate_dol_linked_text,
+    Error, translate, translate_dol, translate_dol_all_text, translate_dol_all_text_linked_text,
+    translate_dol_linked_text,
 };
 
 const BASE: u32 = 0x8000_4000;
@@ -137,7 +138,7 @@ fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
     for (offset, value) in [
         (0, 0x100),
         (0x48, BASE),
-        (0x90, 16),
+        (0x90, 24),
         (0xd8, 0xc000_6000),
         (0xdc, 4),
         (0xe0, BASE),
@@ -149,6 +150,8 @@ fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
         d(14, 3, 3, 1),
         0x4800_1000, // branch to linked text including an unsupported opcode
         0x4e80_0020, // otherwise unreachable DOL return thunk called from the linked section
+        d(14, 6, 0, 77), // unrelated DOL callback with no direct callers
+        0x4e80_0020,
     ]));
     let dol = mp8_disc::loader::Dol::parse(&image).unwrap();
     let section = encode(&[d(14, 3, 0, 41), 0x4bff_f008, 0x4400_0000]);
@@ -161,6 +164,10 @@ fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
     ] {
         assert_eq!(
             translate_dol_linked_text(&dol, &[], &[(address, &section)]),
+            Err(expected)
+        );
+        assert_eq!(
+            translate_dol_all_text_linked_text(&dol, &[], &[(address, &section)]),
             Err(expected)
         );
     }
@@ -186,12 +193,51 @@ fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
     )
     .unwrap();
     assert_eq!(generated, reordered);
+    assert!(!generated.contains("0x80004010 =>"));
     fs::write(fixture.0.join("generated.rs"), generated).unwrap();
+
+    let dol_path = fixture.0.join("test.dol");
+    let linked_path = fixture.0.join("linked.bin");
+    let alternate_path = fixture.0.join("alternate.bin");
+    let all_text_path = fixture.0.join("all_text.rs");
+    fs::write(&dol_path, &image).unwrap();
+    fs::write(&linked_path, &section).unwrap();
+    fs::write(&alternate_path, &alternate).unwrap();
+    let translation = Command::new(env!("CARGO_BIN_EXE_wii-ppc-rust"))
+        .arg("--dol-all-text-linked-text")
+        .arg(dol_path)
+        .arg(&all_text_path)
+        .args(["--section", "80005000"])
+        .arg(&linked_path)
+        .args(["--section", "80005000"])
+        .arg(alternate_path)
+        .args(["--section", "80003000"])
+        .arg(linked_path)
+        .output()
+        .unwrap();
+    assert!(
+        translation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&translation.stderr)
+    );
+    let all_text = fs::read_to_string(all_text_path).unwrap();
+    assert_eq!(
+        all_text,
+        translate_dol_all_text_linked_text(
+            &dol,
+            &[],
+            &[(base, &section), (base, &alternate), (BASE - 0x1000, &section)]
+        )
+        .unwrap()
+    );
+    assert!(all_text.contains("0x80004010 =>"));
+
     let harness = fixture.0.join("harness.rs");
     fs::write(
         &harness,
         r#"
 mod generated;
+mod all_text;
 use generated::{Bus, Exit, State, run_with_bus_remaining};
 
 struct Memory([u32; 3]);
@@ -224,6 +270,19 @@ fn main() {
     assert_eq!(run_with_bus_remaining(&mut state, &mut memory, &mut budget),
         Exit::StaleLinkedText(0x8000_5000));
     assert_eq!((state.r[3], budget), (0, 6));
+
+    let mut state = all_text::State { pc: 0x80004010, ..Default::default() };
+    state.lr = 0x80006000;
+    assert_eq!(all_text::run(&mut state, &mut [], 0, 2), all_text::Exit::Outside(0x80006000));
+    assert_eq!(state.r[6], 77);
+
+    let mut state = all_text::State { pc: 0x80005000, ..Default::default() };
+    let mut bus = 0x3860_0049u32.to_be_bytes();
+    assert_eq!(all_text::run(&mut state, &mut bus, 0x80005000, 1), all_text::Exit::Budget);
+    assert_eq!(state.r[3], 73);
+    state.pc = 0x80005000;
+    bus[3] ^= 1;
+    assert_eq!(all_text::run(&mut state, &mut bus, 0x80005000, 1), all_text::Exit::StaleLinkedText(0x80005000));
 }
 "#,
     )

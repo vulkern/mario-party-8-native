@@ -120,6 +120,41 @@ pub fn translate_dol_linked_text(
     sections: &[(u32, &[u8])],
 ) -> Result<String, Error> {
     let mut dol_roots: BTreeSet<_> = roots.iter().copied().collect();
+    let linked = compile_linked_text(dol, sections)?;
+    for &(pc, word) in linked.keys() {
+        let target = match word >> 26 {
+            16 => Some(branch_target(pc, word, 0xfffc, 16)),
+            18 => Some(branch_target(pc, word, 0x03ff_fffc, 26)),
+            _ => None,
+        };
+        if let Some(target) = target
+            && dol.text_range(target, 4).is_ok()
+        {
+            dol_roots.insert(target);
+        }
+    }
+    let dol_roots: Vec<_> = dol_roots.into_iter().collect();
+    let mut code: BTreeMap<_, _> = linked
+        .into_iter()
+        .map(|((pc, word), instruction)| ((pc, Some(word)), instruction))
+        .collect();
+    code.extend(
+        reachable_dol_code(dol, &dol_roots)?
+            .into_iter()
+            .map(|(pc, instruction)| ((pc, None), instruction)),
+    );
+    paged_source(
+        code.into_iter()
+            .map(|((pc, expected), instruction)| Ok((pc, instruction, expected))),
+    )
+}
+
+type LinkedInstructions = BTreeMap<(u32, u32), InstructionBody>;
+
+fn compile_linked_text(
+    dol: &Dol<'_>,
+    sections: &[(u32, &[u8])],
+) -> Result<LinkedInstructions, Error> {
     let mut code = BTreeMap::new();
     for &(base, bytes) in sections {
         let size = u32::try_from(bytes.len()).map_err(|_| Error::InvalidLinkedText(base))?;
@@ -140,33 +175,14 @@ pub fn translate_dol_linked_text(
         for (index, bytes) in bytes.chunks_exact(4).enumerate() {
             let pc = base + (index * 4) as u32;
             let word = u32::from_be_bytes(bytes.try_into().unwrap());
-            let std::collections::btree_map::Entry::Vacant(entry) = code.entry((pc, Some(word)))
+            let std::collections::btree_map::Entry::Vacant(entry) = code.entry((pc, word))
             else {
                 continue;
             };
-            let target = match word >> 26 {
-                16 => Some(branch_target(pc, word, 0xfffc, 16)),
-                18 => Some(branch_target(pc, word, 0x03ff_fffc, 26)),
-                _ => None,
-            };
-            if let Some(target) = target
-                && dol.text_range(target, 4).is_ok()
-            {
-                dol_roots.insert(target);
-            }
             entry.insert(compile_instruction(pc, word)?);
         }
     }
-    let dol_roots: Vec<_> = dol_roots.into_iter().collect();
-    code.extend(
-        reachable_dol_code(dol, &dol_roots)?
-            .into_iter()
-            .map(|(pc, instruction)| ((pc, None), instruction)),
-    );
-    paged_source(
-        code.into_iter()
-            .map(|((pc, expected), instruction)| Ok((pc, instruction, expected))),
-    )
+    Ok(code)
 }
 
 type InstructionBody = Result<(String, bool), u32>;
@@ -245,6 +261,25 @@ fn reachable_dol_code(
 /// Translate every whole instruction in the DOL's executable sections.
 /// An unrecognized instruction remains a runtime diagnostic at its address.
 pub fn translate_dol_all_text(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
+    translate_all_text(dol, roots, BTreeMap::new())
+}
+
+/// Translate all DOL text along with verified, relocated linked sections.
+/// Linked words and variants are checked against live guest memory as in
+/// [`translate_dol_linked_text`].
+pub fn translate_dol_all_text_linked_text(
+    dol: &Dol<'_>,
+    roots: &[u32],
+    sections: &[(u32, &[u8])],
+) -> Result<String, Error> {
+    translate_all_text(dol, roots, compile_linked_text(dol, sections)?)
+}
+
+fn translate_all_text(
+    dol: &Dol<'_>,
+    roots: &[u32],
+    linked: LinkedInstructions,
+) -> Result<String, Error> {
     for address in roots.iter().copied().chain([dol.entry()]) {
         if dol.text_range(address, 4).is_err() {
             return Err(Error::RootOutsideText(address));
@@ -266,17 +301,33 @@ pub fn translate_dol_all_text(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Er
             .map_err(|_| Error::InvalidTextSection(address))?;
         executable.push((address, bytes));
     }
-    let code = executable.into_iter().flat_map(|(start, bytes)| {
-        bytes
-            .chunks_exact(4)
-            .enumerate()
-            .map(move |(index, bytes)| {
-                let address = start + (index * 4) as u32;
-                let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
-                Ok((address, compile_instruction(address, instruction)?, None))
-            })
-    });
-    paged_source(code)
+    let mut dol_words = executable
+        .into_iter()
+        .flat_map(|(start, bytes)| {
+            bytes
+                .chunks_exact(4)
+                .enumerate()
+                .map(move |(index, bytes)| {
+                    let address = start + (index * 4) as u32;
+                    let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
+                    (address, instruction)
+                })
+        })
+        .peekable();
+    let mut linked = linked.into_iter().peekable();
+    // Validated linked sections cannot overlap loaded DOL memory. Merge in
+    // guest-address order without retaining generated bodies for all DOL words.
+    paged_source(std::iter::from_fn(|| {
+        if let Some(&((linked_pc, _), _)) = linked.peek()
+            && dol_words.peek().is_none_or(|&(dol_pc, _)| linked_pc < dol_pc)
+        {
+            let ((pc, expected), instruction) = linked.next().unwrap();
+            return Some(Ok((pc, instruction, Some(expected))));
+        }
+        dol_words.next().map(|(pc, word)| {
+            compile_instruction(pc, word).map(|instruction| (pc, instruction, None))
+        })
+    }))
 }
 
 fn compile_instruction(address: u32, word: u32) -> Result<InstructionBody, Error> {
