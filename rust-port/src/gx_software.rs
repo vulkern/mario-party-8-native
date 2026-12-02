@@ -176,6 +176,7 @@ impl AlphaTest {
 enum ColorBlend {
     Replace,
     SourceAlpha,
+    AdditiveSourceAlpha,
 }
 
 impl ColorBlend {
@@ -188,29 +189,28 @@ impl ColorBlend {
         }
         let source = (word >> 8) & 7;
         let destination = (word >> 5) & 7;
-        if (source, destination) != (4, 5) {
-            return Err("GX software unsupported blend factors");
+        match (source, destination) {
+            (4, 5) => Ok(Self::SourceAlpha),
+            (4, 1) => Ok(Self::AdditiveSourceAlpha),
+            _ => Err("GX software unsupported blend factors"),
         }
-        Ok(Self::SourceAlpha)
     }
 
     fn rgba(self, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
-        match self {
-            Self::Replace => source,
-            Self::SourceAlpha => {
-                // GX forms each 8-bit factor first, expands it to 0..=256 by
-                // adding its high bit, then truncates the weighted sum.
-                let expand = |value: u16| value + (value >> 7);
-                let alpha = source[3];
-                let src_factor = expand(u16::from(alpha));
-                let dst_factor = expand(u16::from(255 - alpha));
-                std::array::from_fn(|index| {
-                    let src = u16::from(source[index]) * src_factor;
-                    let dst = u16::from(destination[index]) * dst_factor;
-                    ((src + dst) >> 8) as u8
-                })
-            }
-        }
+        // GX expands 8-bit factors to 0..=256 by adding their high bit,
+        // then truncates and saturates the weighted sum.
+        let expand = |value: u8| u32::from(value) + u32::from(value >> 7);
+        let dst_factor = match self {
+            Self::Replace => return source,
+            Self::SourceAlpha => expand(255 - source[3]),
+            Self::AdditiveSourceAlpha => 256,
+        };
+        let src_factor = expand(source[3]);
+        std::array::from_fn(|index| {
+            let src = u32::from(source[index]) * src_factor;
+            let dst = u32::from(destination[index]) * dst_factor;
+            ((src + dst) >> 8).min(255) as u8
+        })
     }
 }
 
@@ -1426,6 +1426,20 @@ mod tests {
     }
 
     #[test]
+    fn additive_source_alpha_blending_preserves_destination_at_zero_and_saturates() {
+        let destination = [20, 213, 15, 64];
+        let blend = ColorBlend::from_bp(1 | (4 << 8) | (1 << 5)).unwrap();
+        for (alpha, expected) in [
+            (0, destination),
+            (127, [146, 255, 15, 127]),
+            (128, [148, 255, 15, 128]),
+            (255, [255, 255, 16, 255]),
+        ] {
+            assert_eq!(blend.rgba([255, 128, 1, alpha], destination), expected);
+        }
+    }
+
+    #[test]
     fn blends_tev_rgb_and_honors_the_color_write_mask() {
         let (mut bp, mut xf) = state();
         xf[0x100c] = 128; // Material alpha, with vertex RGB.
@@ -1479,13 +1493,17 @@ mod tests {
         let vertices = triangle();
         let destination = [20, 81, 203, 0];
         let source_alpha = 1 | (4 << 8) | (5 << 5);
-        for (mask, expected) in [
-            (0, destination),
-            (8, [73, 105, 166, 0]),
-            (16, [20, 81, 203, 65]),
-            (24, [73, 105, 166, 65]),
+        let additive_alpha = 1 | (4 << 8) | (1 << 5);
+        for (mode, expected) in [
+            (source_alpha, destination),
+            (source_alpha | 8, [73, 105, 166, 0]),
+            (source_alpha | 16, [20, 81, 203, 65]),
+            (source_alpha | 24, [73, 105, 166, 65]),
+            (additive_alpha | 8, [85, 146, 255, 0]),
+            (additive_alpha | 16, [20, 81, 203, 65]),
+            (additive_alpha | 24, [85, 146, 255, 65]),
         ] {
-            bp[0x41] = source_alpha | mask;
+            bp[0x41] = mode;
             let mut color = [destination; 64];
             let mut depth = [MAX_DEPTH; 64];
             renderer
