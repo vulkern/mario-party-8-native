@@ -24,6 +24,7 @@ mod processor_interface;
 pub mod recipes;
 mod serial_interface;
 pub mod settings;
+mod sysconf;
 pub mod video;
 mod video_interface;
 

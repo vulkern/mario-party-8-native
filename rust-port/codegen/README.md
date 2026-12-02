@@ -98,8 +98,9 @@ The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
 models the PowerPC-visible Hollywood GPIO pins and disc presence, and
 enables the Rust IOS dispatcher for STM, title ID and save-directory queries,
-and drive inquiry, status, partition metadata and game data reads. Other IOS
-devices and filesystem services are pending.
+drive inquiry, status, partition metadata and game data reads, and read-only
+access to a generated SYSCONF system configuration. Other IOS devices and
+filesystem services are pending.
 The CPU handles system calls and external interrupt entry, reads the SDK's
 installed exception vectors from guest RAM and supports return through
 `rfi`. Other exception sources and device scheduling are pending.

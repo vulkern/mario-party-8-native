@@ -4,15 +4,21 @@
 use crate::disc_interface::DiscInterface;
 use crate::ipc::Ipc;
 use crate::memory::{WiiRam, contains};
+use crate::sysconf;
 
 const OPEN: u32 = 1;
 const CLOSE: u32 = 2;
+const READ: u32 = 3;
+const WRITE: u32 = 4;
+const SEEK: u32 = 5;
 const IOCTL: u32 = 6;
 const IOCTLV: u32 = 7;
 const REPLY: u32 = 8;
 const INVALID: i32 = -4;
 const NO_DEVICE: i32 = -6;
 const BAD_DESCRIPTOR: i32 = -106;
+const FS_INVALID: i32 = -101;
+const FS_ACCESS_DENIED: i32 = -102;
 const ES_INVALID: i32 = -1017;
 const ALREADY_WAITING: i32 = -2;
 const FIRST_FD: i32 = 3;
@@ -24,12 +30,15 @@ enum Device {
     StmEventHook,
     Es,
     Di,
+    Fs,
+    Sysconf(usize),
 }
 
 #[derive(Default)]
 pub(crate) struct Ios {
     descriptors: [Option<Device>; 29],
     event_hook: Option<(i32, u32)>,
+    sysconf: Option<Box<[u8]>>,
 }
 
 impl Ios {
@@ -46,9 +55,13 @@ impl Ios {
         let command = ram.read(address, 4).unwrap();
         let fd = ram.read(address + 8, 4).unwrap() as i32;
         let result = match command {
-            OPEN => Some(self.open(ram, ram.read(address + 12, 4).unwrap())),
+            OPEN => Some(self.open(
+                ram,
+                ram.read(address + 12, 4).unwrap(),
+                ram.read(address + 16, 4).unwrap(),
+            )),
             CLOSE => Some(self.close(fd)),
-            IOCTL | IOCTLV => {
+            READ | WRITE | SEEK | IOCTL | IOCTLV => {
                 match self
                     .descriptors
                     .get(fd.wrapping_sub(FIRST_FD) as usize)
@@ -56,8 +69,15 @@ impl Ios {
                     .flatten()
                 {
                     Some(Device::Es) if command == IOCTLV => Some(es_request(ram, disc, address)),
-                    Some(Device::Di) => Some(di_request(ram, disc, command, address)),
-                    Some(device) if command == IOCTL => {
+                    Some(Device::Di) if matches!(command, IOCTL | IOCTLV) => {
+                        Some(di_request(ram, disc, command, address))
+                    }
+                    Some(Device::Sysconf(position)) => {
+                        Some(self.sysconf_request(ram, command, address, fd, position))
+                    }
+                    Some(device @ (Device::StmImmediate | Device::StmEventHook))
+                        if command == IOCTL =>
+                    {
                         self.stm_ioctl(ipc, ram, fd, device, address)
                     }
                     Some(_) => Some(INVALID),
@@ -71,7 +91,7 @@ impl Ios {
         }
     }
 
-    fn open(&mut self, ram: &WiiRam, path: u32) -> i32 {
+    fn open(&mut self, ram: &WiiRam, path: u32, mode: u32) -> i32 {
         let mut name = [0; 64];
         for (index, byte) in name.iter_mut().enumerate() {
             let Some(value) = path
@@ -86,6 +106,9 @@ impl Ios {
                     b"/dev/stm/eventhook" => Device::StmEventHook,
                     b"/dev/es" => Device::Es,
                     b"/dev/di" => Device::Di,
+                    b"/dev/fs" => Device::Fs,
+                    b"/shared2/sys/SYSCONF" if mode & 3 == 1 => Device::Sysconf(0),
+                    b"/shared2/sys/SYSCONF" => return FS_ACCESS_DENIED,
                     _ => return NO_DEVICE,
                 };
                 let Some(slot) = self.descriptors.iter().position(Option::is_none) else {
@@ -97,6 +120,67 @@ impl Ios {
             *byte = value as u8;
         }
         INVALID
+    }
+
+    fn sysconf_request(
+        &mut self,
+        ram: &mut WiiRam,
+        command: u32,
+        request: u32,
+        fd: i32,
+        position: usize,
+    ) -> i32 {
+        let next = match command {
+            READ => {
+                let count = ram.read(request + 16, 4).unwrap() as usize;
+                let size = count.min(sysconf::SIZE - position);
+                if size == 0 {
+                    return 0;
+                }
+                let address = ram.read(request + 12, 4).unwrap();
+                if address == 0 || address >= 0x1400_0000 {
+                    return FS_INVALID;
+                }
+                let Some(output) = ram.dma_bytes(address, size) else {
+                    return FS_INVALID;
+                };
+                let image = self.sysconf.get_or_insert_with(sysconf::default_image);
+                output.copy_from_slice(&image[position..position + size]);
+                position + size
+            }
+            WRITE => return FS_ACCESS_DENIED,
+            SEEK => {
+                let from = match ram.read(request + 16, 4).unwrap() {
+                    0 => 0,
+                    1 => position,
+                    2 => sysconf::SIZE,
+                    _ => return FS_INVALID,
+                };
+                let offset = ram.read(request + 12, 4).unwrap() as i32;
+                let next = from as i64 + i64::from(offset);
+                if !(0..=sysconf::SIZE as i64).contains(&next) {
+                    return FS_INVALID;
+                }
+                next as usize
+            }
+            IOCTL if ram.read(request + 12, 4) == Some(11) => {
+                let Some(output) =
+                    Buffer::from_words(ram, request + 24).and_then(|output| output.output(ram, 8))
+                else {
+                    return FS_INVALID;
+                };
+                output[..4].copy_from_slice(&(sysconf::SIZE as u32).to_be_bytes());
+                output[4..].copy_from_slice(&(position as u32).to_be_bytes());
+                return 0;
+            }
+            _ => return FS_INVALID,
+        };
+        self.descriptors[(fd - FIRST_FD) as usize] = Some(Device::Sysconf(next));
+        if command == SEEK {
+            next as i32
+        } else {
+            (next - position) as i32
+        }
     }
 
     fn close(&mut self, fd: i32) -> i32 {
@@ -314,6 +398,64 @@ fn complete(ipc: &mut Ipc, ram: &mut WiiRam, address: u32, command: u32, result:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ios_serves_a_read_only_system_configuration_with_independent_file_positions() {
+        let mut ram = WiiRam::default();
+        let mut ios = Ios::default();
+        let path = 0x1000;
+        let name = b"/shared2/sys/SYSCONF\0";
+        ram.dma_bytes(path, name.len())
+            .unwrap()
+            .copy_from_slice(name);
+        assert_eq!(ios.open(&ram, path, 2), FS_ACCESS_DENIED);
+        let fd = ios.open(&ram, path, 1);
+        let other = ios.open(&ram, path, 1);
+        assert_ne!(fd, other);
+        let request = 0x2000;
+        let output = 0x3000;
+        assert!(ram.write(request + 12, 4, output));
+        assert!(ram.write(request + 16, 4, sysconf::SIZE as u32));
+        assert_eq!(
+            ios.sysconf_request(&mut ram, READ, request, fd, 0),
+            sysconf::SIZE as i32
+        );
+        assert!(matches!(
+            ios.descriptors[(other - FIRST_FD) as usize],
+            Some(Device::Sysconf(0))
+        ));
+        let image = ram.read_bytes(output, sysconf::SIZE).unwrap();
+        assert_eq!(&image[..4], b"SCv0");
+        assert_eq!(&image[sysconf::SIZE - 4..], b"SCed");
+        let count = u16::from_be_bytes([image[4], image[5]]) as usize;
+        let entries = (0..=count)
+            .map(|index| {
+                let address = 6 + 2 * index;
+                u16::from_be_bytes([image[address], image[address + 1]]) as usize
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            entries
+                .windows(2)
+                .any(|range| &image[range[0]..range[1]] == b"\x66IPL.SND\x01")
+        );
+
+        assert!(ram.write(request + 12, 4, (-4_i32) as u32));
+        assert!(ram.write(request + 16, 4, 2));
+        assert_eq!(
+            ios.sysconf_request(&mut ram, SEEK, request, fd, sysconf::SIZE),
+            sysconf::SIZE as i32 - 4
+        );
+        assert!(ram.write(request + 12, 4, 11));
+        assert!(ram.write(request + 24, 4, output));
+        assert!(ram.write(request + 28, 4, 8));
+        assert_eq!(
+            ios.sysconf_request(&mut ram, IOCTL, request, fd, sysconf::SIZE - 4),
+            0
+        );
+        assert_eq!(ram.read(output, 4), Some(sysconf::SIZE as u32));
+        assert_eq!(ram.read(output + 4, 4), Some(sysconf::SIZE as u32 - 4));
+    }
 
     #[test]
     fn es_title_directory_validates_vectors_and_nul_terminates() {
