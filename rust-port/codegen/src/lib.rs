@@ -15,6 +15,8 @@ pub enum Error {
     PartialInstruction(usize),
     AddressOverflow,
     RootOutsideText(u32),
+    InvalidTextSection(u32),
+    OverlappingText(u32),
     Unsupported { address: u32, word: u32 },
 }
 
@@ -34,6 +36,12 @@ impl fmt::Display for Error {
             }
             Self::RootOutsideText(address) => {
                 write!(formatter, "code entry {address:#010x} is outside DOL text")
+            }
+            Self::InvalidTextSection(address) => {
+                write!(formatter, "invalid DOL text section at {address:#010x}")
+            }
+            Self::OverlappingText(address) => {
+                write!(formatter, "overlapping DOL text section at {address:#010x}")
             }
             Self::Unsupported { address, word } => {
                 write!(
@@ -147,11 +155,62 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
         }
     }
 
+    paged_source(code.into_iter().map(Ok))
+}
+
+/// Translate every whole instruction in the DOL's executable sections.
+/// An unrecognized instruction remains a runtime diagnostic at its address.
+pub fn translate_dol_all_text(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
+    for address in roots.iter().copied().chain([dol.entry()]) {
+        if dol.text_range(address, 4).is_err() {
+            return Err(Error::RootOutsideText(address));
+        }
+    }
+    let mut sections: Vec<_> = dol.text_sections().collect();
+    sections.sort_unstable_by_key(|&(address, _)| address);
+    let mut end = 0;
+    let mut executable = Vec::with_capacity(sections.len());
+    for (address, size) in sections {
+        if address < end {
+            return Err(Error::OverlappingText(address));
+        }
+        end = address
+            .checked_add(u32::try_from(size).map_err(|_| Error::AddressOverflow)?)
+            .ok_or(Error::AddressOverflow)?;
+        let bytes = dol
+            .text_range(address, size)
+            .map_err(|_| Error::InvalidTextSection(address))?;
+        executable.push((address, bytes));
+    }
+    let code = executable.into_iter().flat_map(|(start, bytes)| {
+        bytes
+            .chunks_exact(4)
+            .enumerate()
+            .map(move |(index, bytes)| {
+                let address = start + (index * 4) as u32;
+                let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
+                let mut body = String::new();
+                match emit(&mut body, address, instruction) {
+                    Ok(falls_through) => Ok((address, Ok((body, falls_through)))),
+                    Err(Error::Unsupported { .. }) => Ok((address, Err(instruction))),
+                    Err(error) => Err(error),
+                }
+            })
+    });
+    paged_source(code)
+}
+
+type CompiledInstruction = (u32, Result<(String, bool), u32>);
+
+fn paged_source(
+    code: impl IntoIterator<Item = Result<CompiledInstruction, Error>>,
+) -> Result<String, Error> {
     // Keep rustc from lowering an entire title-sized match as one function.
     const PAGE_SHIFT: u32 = 12;
     let mut source = module_header();
     let mut pages = Vec::new();
-    for (address, instruction) in code {
+    for entry in code {
+        let (address, instruction) = entry?;
         let page = address >> PAGE_SHIFT;
         if pages.last() != Some(&page) {
             if !pages.is_empty() {

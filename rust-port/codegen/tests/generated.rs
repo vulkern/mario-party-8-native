@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use wii_ppc_rust::{Error, translate, translate_dol};
+use wii_ppc_rust::{Error, translate, translate_dol, translate_dol_all_text};
 
 const BASE: u32 = 0x8000_4000;
 
@@ -65,6 +65,57 @@ fn rejects_partial_inputs_and_unsupported_instructions() {
             address: BASE + 4,
             word: invalid
         }),
+    );
+}
+
+#[test]
+fn all_text_includes_unreferenced_regions_and_excludes_data() {
+    let mut image = vec![0; 0x100];
+    for (offset, value) in [
+        (0, 0x100),
+        (4, 0x108),
+        (0x1c, 0x10c),
+        (0x48, BASE + 0x1000),
+        (0x4c, BASE),
+        (0x64, BASE + 0x2000),
+        (0x90, 8),
+        (0x94, 4),
+        (0xac, 4),
+        (0xe0, BASE),
+    ] {
+        image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    image.extend(encode(&[
+        0x4400_0000,
+        0x4e80_0020,
+        0x4e80_0420,
+        d(14, 3, 0, 7),
+    ]));
+    let dol = mp8_disc::loader::Dol::parse(&image).unwrap();
+    let reachable = translate_dol(&dol, &[]).unwrap();
+    assert!(!reachable.contains("0x80005000 =>"));
+    let whole = translate_dol_all_text(&dol, &[]).unwrap();
+    assert!(whole.find("0x80004000 =>").unwrap() < whole.find("0x80005000 =>").unwrap());
+    assert!(whole.contains("0x80005004 =>"));
+    assert!(whole.contains("word: 0x44000000"));
+    assert!(!whole.contains("0x80006000 =>"));
+    assert_eq!(
+        translate_dol_all_text(&dol, &[BASE + 0x2000]),
+        Err(Error::RootOutsideText(BASE + 0x2000))
+    );
+
+    image[0x90..0x94].copy_from_slice(&7u32.to_be_bytes());
+    let dol = mp8_disc::loader::Dol::parse(&image).unwrap();
+    assert_eq!(
+        translate_dol_all_text(&dol, &[]),
+        Err(Error::InvalidTextSection(BASE + 0x1000))
+    );
+    image[0x90..0x94].copy_from_slice(&8u32.to_be_bytes());
+    image[0x48..0x4c].copy_from_slice(&BASE.to_be_bytes());
+    let dol = mp8_disc::loader::Dol::parse(&image).unwrap();
+    assert_eq!(
+        translate_dol_all_text(&dol, &[]),
+        Err(Error::OverlappingText(BASE))
     );
 }
 

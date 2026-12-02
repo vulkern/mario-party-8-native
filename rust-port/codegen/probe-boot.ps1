@@ -19,6 +19,7 @@ param(
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0,
     [switch] $ReuseBuild,
+    [switch] $TranslateAllText,
     [switch] $SoftwareGx,
     [switch] $MeasureFrames,
     [switch] $TraceDspDma,
@@ -63,6 +64,7 @@ $runId = [Guid]::NewGuid().ToString('N')
 $buildName = $runId
 if ($ReuseBuild) {
     $buildName = 'dol-' + (Get-FileHash -LiteralPath $dol -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($TranslateAllText) { $buildName += '-all-text' }
 }
 $work = Join-Path $probeRoot $buildName
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -72,6 +74,7 @@ try {
     Write-Host "Local Rust boot probe: $work"
 
     $codegen = Join-Path $PSScriptRoot 'Cargo.toml'
+    $translationMode = if ($TranslateAllText) { '--dol-all-text' } else { '--dol-entry' }
     $codegenTarget = Join-Path $probeRoot 'codegen-target'
     $manifest = Join-Path $work 'Cargo.toml'
     $manifestText = @'
@@ -127,7 +130,7 @@ mp8-disc = { path = "../../../rust-port" }
     $roots = @($roots | ForEach-Object { [Convert]::ToUInt32(($_ -replace '^0x', ''), 16).ToString('x8') } | Sort-Object -Unique)
     for ($pass = 0; $pass -le $DiscoveryPasses; $pass++) {
         $outputPath = if ($ReuseBuild) { Join-Path $work 'candidate.rs' } else { $generated }
-        cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- --dol-entry $dol $outputPath @roots
+        cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- $translationMode $dol $outputPath @roots
         if ($LASTEXITCODE -ne 0) { throw "DOL translation failed ($LASTEXITCODE)." }
         if ($ReuseBuild) {
             if ((Test-Path -LiteralPath $generated) -and

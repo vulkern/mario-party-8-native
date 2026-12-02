@@ -10,7 +10,7 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 `██████░░░░░░░░░░░░░░` **30% estimated** · Updated 2 December 2026
 
-One pure-Rust PAL boot run reached over 41 million PowerPC steps. A later run passed more startup callbacks and established its first virtual Wii Remote Bluetooth link. It stopped before opening the HID channels or submitting a GX draw packet. The captured 640 × 527 display copy was black and the 4,096 captured stereo audio frames were silent. Tests cover single-stage textured GX triangles, Wii Remote input reports, and virtual NAND saves across a remount. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
+The pure-Rust PAL boot has reached over 45 million PowerPC steps, established a virtual Wii Remote Bluetooth link, and received the guest's link-policy command. It stopped before the HID channels opened or the game submitted a GX draw packet. The captured 640 × 527 display copy was black. The DSP ran to the stop without a reported fault and the 4,096 captured stereo frames were silent. Tests cover single-stage textured GX triangles, Wii Remote input reports, and virtual NAND saves across a remount. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
 
 ![Windows launcher home screen](docs/launcher.png)
 

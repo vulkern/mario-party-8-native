@@ -106,6 +106,14 @@ impl<'a> Dol<'a> {
         self.entry
     }
 
+    /// Addresses and byte lengths of the initialized executable sections.
+    pub fn text_sections(&self) -> impl Iterator<Item = (u32, usize)> + '_ {
+        self.sections[..TEXT_SECTIONS]
+            .iter()
+            .filter(|section| section.size != 0)
+            .map(|section| (section.address, section.size as usize))
+    }
+
     /// Return an instruction range backed by a single DOL text section.
     pub fn text_range(&self, address: u32, size: usize) -> io::Result<&'a [u8]> {
         if size == 0 || address & 3 != 0 || size & 3 != 0 {

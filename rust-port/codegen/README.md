@@ -27,6 +27,10 @@ instructions per dispatch while preserving the device service schedule.
 Detailed tracing, frame capture and host audio keep single-instruction dispatch.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
+Use `-TranslateAllText` to compile every aligned instruction in initialized
+DOL text when an indirect call has no statically discovered target. This can
+increase build time and uses a separate reusable cache. Unsupported opcodes
+still stop at their guest address if executed.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
 The GX summary counts complete draw packets, packets accepted by the renderer,
 and display copies. An accepted packet can still be culled or masked.
