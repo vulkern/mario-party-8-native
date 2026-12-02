@@ -16,7 +16,7 @@ use crate::wii_remote_identity::{BT_DINF_LEN, REMOTE_SLOTS, WiiRemoteIdentities}
 
 mod l2cap;
 
-use l2cap::ControlChannel;
+use l2cap::{HidChannels, OutgoingSignal};
 
 const RESET: u16 = 0x0c03;
 const ACCEPT_CONNECTION: u16 = 0x0409;
@@ -145,7 +145,7 @@ enum RemoteLink {
 #[derive(Clone, Copy, Default)]
 struct LinkData {
     policy: u16,
-    control_channel: ControlChannel,
+    hid_channels: HidChannels,
 }
 
 #[derive(Default)]
@@ -156,7 +156,8 @@ pub(crate) struct WiiBluetooth {
     remotes: WiiRemoteIdentities,
     links: [RemoteLink; REMOTE_SLOTS],
     link_data: [LinkData; REMOTE_SLOTS],
-    acl_outgoing: VecDeque<usize>,
+    // Each link can have an initiating signal and one peer response queued.
+    acl_outgoing: VecDeque<(usize, OutgoingSignal)>,
 }
 
 impl WiiBluetooth {
@@ -187,7 +188,7 @@ impl WiiBluetooth {
                 ));
             }
             self.link_data[slot] = LinkData::default();
-            self.acl_outgoing.retain(|&owner| owner != slot);
+            self.acl_outgoing.retain(|(owner, _)| *owner != slot);
         }
         self.offer_remote();
         true
@@ -294,8 +295,8 @@ impl WiiBluetooth {
         let link = &mut self.link_data[slot];
         if let Some(policy) = policy {
             link.policy = policy;
-            if link.control_channel.start() {
-                self.acl_outgoing.push_back(slot);
+            if let Some(signal) = link.hid_channels.start() {
+                self.acl_outgoing.push_back((slot, signal));
             }
             HciEvent::complete(opcode, SUCCESS, handle_bytes)
         } else {
@@ -310,21 +311,23 @@ impl WiiBluetooth {
 
     /// Deliver one queued ACL packet. A short destination retains it.
     pub(crate) fn read_acl(&mut self, output: &mut [u8]) -> Result<Option<usize>, AclError> {
-        let Some(&slot) = self.acl_outgoing.front() else {
+        let Some((slot, signal)) = self.acl_outgoing.front() else {
             return Ok(None);
         };
-        let channel = &mut self.link_data[slot].control_channel;
-        let payload = channel
-            .outgoing()
-            .expect("only channels with outgoing signaling are queued");
+        let slot = *slot;
         let size = AclPacket {
             handle: remote_handle(slot),
             boundary: Boundary::Start,
-            payload: &payload,
+            payload: signal.payload(),
         }
         .encode(output)?;
-        self.acl_outgoing.pop_front();
-        channel.mark_sent();
+        let (_, sent) = self
+            .acl_outgoing
+            .pop_front()
+            .expect("the front signal was encoded");
+        if let Some(signal) = self.link_data[slot].hid_channels.mark_sent(sent) {
+            self.acl_outgoing.push_back((slot, signal));
+        }
         Ok(Some(size))
     }
 
@@ -340,12 +343,12 @@ impl WiiBluetooth {
         if self.events.len() >= MAX_EVENTS {
             return Err(AclSubmitError::EventQueueFull);
         }
-        let channel = &mut self.link_data[slot].control_channel;
-        if channel
+        let channels = &mut self.link_data[slot].hid_channels;
+        if let Some(signal) = channels
             .receive(packet.payload)
             .map_err(|_| AclSubmitError::InvalidPacket)?
         {
-            self.acl_outgoing.push_back(slot);
+            self.acl_outgoing.push_back((slot, signal));
         }
         let [low, high] = packet.handle.to_le_bytes();
         self.events.push_back(HciEvent::from_payload(

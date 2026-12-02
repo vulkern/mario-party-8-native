@@ -1,133 +1,374 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The outbound HID control connection and its first configuration request.
+//! Basic-mode L2CAP signaling for a virtual Wii Remote’s two HID channels.
+
+use crate::wii_bluetooth_acl::MAX_PAYLOAD_LEN;
 
 const SIGNALING_CID: u16 = 1;
-const HID_CONTROL_PSM: u16 = 0x11;
-const LOCAL_CONTROL_CID: u16 = 0x40;
+const CONTROL: usize = 0;
+const INTERRUPT: usize = 1;
+const PSMS: [u16; 2] = [0x11, 0x13];
+const LOCAL_CIDS: [u16; 2] = [0x40, 0x41];
 const CONNECTION_REQUEST: u8 = 2;
 const CONNECTION_RESPONSE: u8 = 3;
 const CONFIGURATION_REQUEST: u8 = 4;
+const CONFIGURATION_RESPONSE: u8 = 5;
+const MTU_OPTION: u8 = 1;
+const DEFAULT_MTU: u16 = 672;
+const MIN_MTU: u16 = 48;
+const RECEIVE_MTU: u16 = (MAX_PAYLOAD_LEN - 4) as u16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct InvalidSignal;
 
-#[derive(Clone, Copy, Default)]
-enum State {
-    #[default]
-    Idle,
-    ConnectionQueued(u8),
-    AwaitingConnectionResponse(u8),
-    ConfigurationQueued {
+#[derive(Clone, Copy)]
+enum SentAction {
+    Connection(usize),
+    Configuration(usize),
+    PeerReply { channel: usize, mtu: Option<u16> },
+}
+
+pub(super) struct OutgoingSignal {
+    bytes: [u8; MAX_PAYLOAD_LEN],
+    len: usize,
+    action: SentAction,
+}
+
+impl OutgoingSignal {
+    fn new(
+        code: u8,
         id: u8,
-        peer_cid: u16,
-    },
-    AwaitingConfiguration,
+        fields: &[u8],
+        options: &[u8],
+        action: SentAction,
+    ) -> Result<Self, InvalidSignal> {
+        let body_len = fields.len() + options.len();
+        let len = 8 + body_len;
+        let mut bytes = [0; MAX_PAYLOAD_LEN];
+        let frame = bytes.get_mut(..len).ok_or(InvalidSignal)?;
+        frame[..2].copy_from_slice(&((4 + body_len) as u16).to_le_bytes());
+        frame[2..4].copy_from_slice(&SIGNALING_CID.to_le_bytes());
+        frame[4..6].copy_from_slice(&[code, id]);
+        frame[6..8].copy_from_slice(&(body_len as u16).to_le_bytes());
+        frame[8..8 + fields.len()].copy_from_slice(fields);
+        frame[8 + fields.len()..].copy_from_slice(options);
+        Ok(Self { bytes, len, action })
+    }
+
+    pub(super) fn payload(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalConfig {
+    Queued(u8),
+    Sent(u8),
+    Accepted,
+    Rejected,
+}
+
+#[derive(Clone, Copy)]
+struct Config {
+    peer_cid: u16,
+    local: LocalConfig,
+    peer_reply_pending: bool,
+    peer_mtu: Option<u16>,
+}
+
+impl Config {
+    fn is_open(self) -> bool {
+        self.local == LocalConfig::Accepted && self.peer_mtu.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct ControlChannel {
-    state: State,
+enum Channel {
+    #[default]
+    Idle,
+    Connecting {
+        id: u8,
+        sent: bool,
+    },
+    Configuring(Config),
+}
+
+impl Channel {
+    fn is_open(self) -> bool {
+        matches!(self, Self::Configuring(config) if config.is_open())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct HidChannels {
+    channels: [Channel; 2],
     next_id: u8,
 }
 
-impl ControlChannel {
+impl HidChannels {
     fn allocate_id(&mut self) -> u8 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.next_id
     }
 
-    pub(super) fn start(&mut self) -> bool {
-        if !matches!(self.state, State::Idle) {
-            return false;
+    pub(super) fn start(&mut self) -> Option<OutgoingSignal> {
+        let channel = if self.channels[CONTROL].is_open() {
+            INTERRUPT
+        } else {
+            CONTROL
+        };
+        if !matches!(self.channels[channel], Channel::Idle) {
+            return None;
         }
-        self.state = State::ConnectionQueued(self.allocate_id());
-        true
+        let id = self.allocate_id();
+        self.channels[channel] = Channel::Connecting { id, sent: false };
+        let [psm_low, psm_high] = PSMS[channel].to_le_bytes();
+        let [cid_low, cid_high] = LOCAL_CIDS[channel].to_le_bytes();
+        Some(
+            OutgoingSignal::new(
+                CONNECTION_REQUEST,
+                id,
+                &[psm_low, psm_high, cid_low, cid_high],
+                &[],
+                SentAction::Connection(channel),
+            )
+            .expect("fixed connection request fits"),
+        )
     }
 
-    pub(super) fn outgoing(&self) -> Option<[u8; 12]> {
-        let (code, id, first, second) = match self.state {
-            State::ConnectionQueued(id) => {
-                (CONNECTION_REQUEST, id, HID_CONTROL_PSM, LOCAL_CONTROL_CID)
+    /// Apply wire side effects after the packet has reached the guest.
+    pub(super) fn mark_sent(&mut self, signal: OutgoingSignal) -> Option<OutgoingSignal> {
+        match signal.action {
+            SentAction::Connection(channel) => {
+                if let Channel::Connecting { sent, .. } = &mut self.channels[channel] {
+                    *sent = true;
+                }
             }
-            State::ConfigurationQueued { id, peer_cid } => (CONFIGURATION_REQUEST, id, peer_cid, 0),
-            _ => return None,
-        };
-        let [cid_low, cid_high] = SIGNALING_CID.to_le_bytes();
-        let [first_low, first_high] = first.to_le_bytes();
-        let [second_low, second_high] = second.to_le_bytes();
-        Some([
-            8,
-            0,
-            cid_low,
-            cid_high,
-            code,
-            id,
-            4,
-            0,
-            first_low,
-            first_high,
-            second_low,
-            second_high,
-        ])
+            SentAction::Configuration(channel) => {
+                if let Channel::Configuring(config) = &mut self.channels[channel]
+                    && let LocalConfig::Queued(id) = config.local
+                {
+                    config.local = LocalConfig::Sent(id);
+                }
+            }
+            SentAction::PeerReply { channel, mtu } => {
+                if let Channel::Configuring(config) = &mut self.channels[channel] {
+                    config.peer_reply_pending = false;
+                    config.peer_mtu = mtu;
+                }
+                if channel == CONTROL && self.channels[CONTROL].is_open() {
+                    return self.start();
+                }
+            }
+        }
+        None
     }
 
-    pub(super) fn mark_sent(&mut self) {
-        self.state = match self.state {
-            State::ConnectionQueued(id) => State::AwaitingConnectionResponse(id),
-            State::ConfigurationQueued { .. } => State::AwaitingConfiguration,
-            state => state,
-        };
-    }
-
-    /// Consume the response to the outstanding Connection Request, indicating
-    /// whether it makes a Configuration Request ready to transmit.
-    pub(super) fn receive(&mut self, payload: &[u8]) -> Result<bool, InvalidSignal> {
-        let State::AwaitingConnectionResponse(expected_id) = self.state else {
-            return Err(InvalidSignal);
-        };
-        let &[
-            12,
-            0,
-            1,
-            0,
-            CONNECTION_RESPONSE,
-            id,
-            8,
-            0,
-            dcid_low,
-            dcid_high,
-            scid_low,
-            scid_high,
-            result_low,
-            result_high,
-            status_low,
-            status_high,
-        ] = payload
+    /// Process one complete signaling command. Its caller owns HID and ACL flow control.
+    pub(super) fn receive(
+        &mut self,
+        payload: &[u8],
+    ) -> Result<Option<OutgoingSignal>, InvalidSignal> {
+        let ([pdu_low, pdu_high, 1, 0, code, id, sig_low, sig_high], body) =
+            payload.split_first_chunk::<8>().ok_or(InvalidSignal)?
         else {
             return Err(InvalidSignal);
         };
-        if id != expected_id {
+        if *id == 0
+            || usize::from(u16::from_le_bytes([*pdu_low, *pdu_high])) != 4 + body.len()
+            || usize::from(u16::from_le_bytes([*sig_low, *sig_high])) != body.len()
+        {
             return Err(InvalidSignal);
         }
-        let source = u16::from_le_bytes([scid_low, scid_high]);
-        let destination = u16::from_le_bytes([dcid_low, dcid_high]);
-        let result = u16::from_le_bytes([result_low, result_high]);
-        let status = u16::from_le_bytes([status_low, status_high]);
+        match *code {
+            CONNECTION_RESPONSE => self.connection_response(*id, body),
+            CONFIGURATION_REQUEST => self.configuration_request(*id, body),
+            CONFIGURATION_RESPONSE => self.configuration_response(*id, body),
+            _ => Err(InvalidSignal),
+        }
+    }
+
+    fn connection_response(
+        &mut self,
+        id: u8,
+        body: &[u8],
+    ) -> Result<Option<OutgoingSignal>, InvalidSignal> {
+        let &[dl, dh, sl, sh, rl, rh, tl, th] = body else {
+            return Err(InvalidSignal);
+        };
+        let channel = self.channels.iter().position(|phase| {
+            matches!(phase, Channel::Connecting { id: expected, sent: true } if *expected == id)
+        }).ok_or(InvalidSignal)?;
+        let peer_cid = u16::from_le_bytes([dl, dh]);
+        let local_cid = u16::from_le_bytes([sl, sh]);
+        let result = u16::from_le_bytes([rl, rh]);
+        let status = u16::from_le_bytes([tl, th]);
         match (result, status) {
-            (0, _) if source == LOCAL_CONTROL_CID && destination >= 0x0040 => {
-                self.state = State::ConfigurationQueued {
-                    id: self.allocate_id(),
-                    peer_cid: destination,
-                };
-                Ok(true)
+            (0, _) if local_cid == LOCAL_CIDS[channel] && peer_cid >= 0x0040 => {
+                if self.channels.iter().any(|existing| {
+                    matches!(existing, Channel::Configuring(config) if config.peer_cid == peer_cid)
+                }) {
+                    return Err(InvalidSignal);
+                }
+                let id = self.allocate_id();
+                self.channels[channel] = Channel::Configuring(Config {
+                    peer_cid,
+                    local: LocalConfig::Queued(id),
+                    peer_reply_pending: false,
+                    peer_mtu: None,
+                });
+                Ok(Some(OutgoingSignal::new(
+                    CONFIGURATION_REQUEST,
+                    id,
+                    &[dl, dh, 0, 0],
+                    &mtu_option(RECEIVE_MTU),
+                    SentAction::Configuration(channel),
+                )?))
             }
-            (1, 0..=2) => Ok(false),
+            (1, 0..=2) => Ok(None),
             (2..=4, _) => {
-                self.state = State::Idle;
-                Ok(false)
+                self.channels[channel] = Channel::Idle;
+                Ok(None)
             }
             _ => Err(InvalidSignal),
         }
+    }
+
+    fn configuration_request(
+        &mut self,
+        id: u8,
+        body: &[u8],
+    ) -> Result<Option<OutgoingSignal>, InvalidSignal> {
+        let ([low, high, 0, 0], options) = body.split_first_chunk::<4>().ok_or(InvalidSignal)?
+        else {
+            return Err(InvalidSignal);
+        };
+        let channel = channel_for(u16::from_le_bytes([*low, *high]))?;
+        let Channel::Configuring(config) = &mut self.channels[channel] else {
+            return Err(InvalidSignal);
+        };
+        if config.peer_reply_pending
+            || config.peer_mtu.is_some()
+            || config.local == LocalConfig::Rejected
+        {
+            return Err(InvalidSignal);
+        }
+        let options = Options::parse(options)?;
+        let mtu = options.mtu.unwrap_or(DEFAULT_MTU);
+        let minimum = mtu_option(MIN_MTU);
+        let unknown = options.unknown();
+        let (result, response_options, accepted_mtu): (u8, &[u8], Option<u16>) =
+            if !unknown.is_empty() {
+                (3, unknown, None)
+            } else if mtu < MIN_MTU {
+                (1, &minimum, None)
+            } else {
+                (0, &[], Some(mtu))
+            };
+        let [peer_low, peer_high] = config.peer_cid.to_le_bytes();
+        let response = OutgoingSignal::new(
+            CONFIGURATION_RESPONSE,
+            id,
+            &[peer_low, peer_high, 0, 0, result, 0],
+            response_options,
+            SentAction::PeerReply {
+                channel,
+                mtu: accepted_mtu,
+            },
+        )?;
+        config.peer_reply_pending = true;
+        Ok(Some(response))
+    }
+
+    fn configuration_response(
+        &mut self,
+        id: u8,
+        body: &[u8],
+    ) -> Result<Option<OutgoingSignal>, InvalidSignal> {
+        let ([low, high, 0, 0, rl, rh], options) =
+            body.split_first_chunk::<6>().ok_or(InvalidSignal)?
+        else {
+            return Err(InvalidSignal);
+        };
+        let channel = channel_for(u16::from_le_bytes([*low, *high]))?;
+        let Channel::Configuring(config) = &mut self.channels[channel] else {
+            return Err(InvalidSignal);
+        };
+        if config.local != LocalConfig::Sent(id) {
+            return Err(InvalidSignal);
+        }
+        let result = u16::from_le_bytes([*rl, *rh]);
+        let options = Options::parse(options)?;
+        match result {
+            0 if options.unknown().is_empty()
+                && options
+                    .mtu
+                    .is_none_or(|mtu| (MIN_MTU..=RECEIVE_MTU).contains(&mtu)) =>
+            {
+                config.local = LocalConfig::Accepted;
+            }
+            1..=3 => config.local = LocalConfig::Rejected,
+            _ => return Err(InvalidSignal),
+        }
+        Ok(if channel == CONTROL && config.is_open() {
+            self.start()
+        } else {
+            None
+        })
+    }
+}
+
+fn channel_for(cid: u16) -> Result<usize, InvalidSignal> {
+    LOCAL_CIDS
+        .iter()
+        .position(|&local| local == cid)
+        .ok_or(InvalidSignal)
+}
+
+fn mtu_option(mtu: u16) -> [u8; 4] {
+    let [low, high] = mtu.to_le_bytes();
+    [MTU_OPTION, 2, low, high]
+}
+
+struct Options {
+    mtu: Option<u16>,
+    unknown_bytes: [u8; MAX_PAYLOAD_LEN],
+    unknown_len: usize,
+}
+
+impl Options {
+    fn parse(mut bytes: &[u8]) -> Result<Self, InvalidSignal> {
+        let mut options = Self {
+            mtu: None,
+            unknown_bytes: [0; MAX_PAYLOAD_LEN],
+            unknown_len: 0,
+        };
+        while !bytes.is_empty() {
+            let ([kind, size], rest) = bytes.split_first_chunk::<2>().ok_or(InvalidSignal)?;
+            let size = usize::from(*size);
+            let (data, rest) = rest.split_at_checked(size).ok_or(InvalidSignal)?;
+            match (*kind & 0x7f, data) {
+                (MTU_OPTION, &[low, high]) if options.mtu.is_none() => {
+                    options.mtu = Some(u16::from_le_bytes([low, high]));
+                }
+                (MTU_OPTION, _) => return Err(InvalidSignal),
+                _ if *kind & 0x80 == 0 => {
+                    let end = options.unknown_len + size + 2;
+                    options
+                        .unknown_bytes
+                        .get_mut(options.unknown_len..end)
+                        .ok_or(InvalidSignal)?
+                        .copy_from_slice(&bytes[..size + 2]);
+                    options.unknown_len = end;
+                }
+                _ => {}
+            }
+            bytes = rest;
+        }
+        Ok(options)
+    }
+
+    fn unknown(&self) -> &[u8] {
+        &self.unknown_bytes[..self.unknown_len]
     }
 }
 
@@ -137,28 +378,67 @@ mod tests {
 
     #[test]
     fn refused_connection_can_retry_and_stale_replies_do_not_advance_it() {
-        let mut channel = ControlChannel::default();
-        assert!(channel.start());
-        assert!(!channel.start());
-        assert_eq!(channel.outgoing().unwrap()[5], 1);
-        channel.mark_sent();
+        let mut hid = HidChannels::default();
+        let first = hid.start().unwrap();
+        assert!(hid.start().is_none());
+        assert_eq!(first.payload()[5], 1);
+        assert!(hid.mark_sent(first).is_none());
         let mut response = [12, 0, 1, 0, 3, 1, 8, 0, 0, 0, 0x40, 0, 2, 0, 0, 0];
-        assert_eq!(channel.receive(&response), Ok(false));
-        assert!(channel.outgoing().is_none());
-        assert!(channel.start());
-        assert_eq!(channel.outgoing().unwrap()[5], 2);
-        channel.mark_sent();
+        assert!(hid.receive(&response).unwrap().is_none());
+        let retry = hid.start().unwrap();
+        assert_eq!(retry.payload()[5], 2);
+        assert!(hid.mark_sent(retry).is_none());
         response[8] = 0x50;
         response[12] = 0;
-        assert_eq!(channel.receive(&response), Err(InvalidSignal));
+        assert!(matches!(hid.receive(&response), Err(InvalidSignal)));
         response[5] = 2;
-        assert_eq!(channel.receive(&response), Ok(true));
+        let configuration = hid.receive(&response).unwrap().unwrap();
         assert_eq!(
-            channel.outgoing().unwrap(),
-            [8, 0, 1, 0, 4, 3, 4, 0, 0x50, 0, 0, 0]
+            configuration.payload(),
+            &[12, 0, 1, 0, 4, 3, 8, 0, 0x50, 0, 0, 0, 1, 2, 0x4f, 1]
         );
-        channel.mark_sent();
-        assert!(!channel.start());
-        assert!(channel.outgoing().is_none());
+        assert!(hid.mark_sent(configuration).is_none());
+        assert!(hid.start().is_none());
+    }
+
+    #[test]
+    fn interrupt_is_open_only_after_both_configuration_directions() {
+        let mut hid = HidChannels::default();
+        let connect = hid.start().unwrap();
+        assert!(hid.mark_sent(connect).is_none());
+        let configure = hid
+            .receive(&[12, 0, 1, 0, 3, 1, 8, 0, 0x50, 0, 0x40, 0, 0, 0, 0, 0])
+            .unwrap()
+            .unwrap();
+        let local_reply = [10, 0, 1, 0, 5, 2, 6, 0, 0x40, 0, 0, 0, 0, 0];
+        assert!(matches!(hid.receive(&local_reply), Err(InvalidSignal)));
+        assert!(hid.mark_sent(configure).is_none());
+        assert!(hid.receive(&local_reply).unwrap().is_none());
+        let reply = hid
+            .receive(&[8, 0, 1, 0, 4, 0x31, 4, 0, 0x40, 0, 0, 0])
+            .unwrap()
+            .unwrap();
+        assert!(!hid.channels[CONTROL].is_open());
+        let connect = hid.mark_sent(reply).unwrap();
+        assert!(hid.channels[CONTROL].is_open());
+        assert_eq!(
+            connect.payload(),
+            &[8, 0, 1, 0, 2, 3, 4, 0, 0x13, 0, 0x41, 0]
+        );
+        assert!(hid.mark_sent(connect).is_none());
+        let configure = hid
+            .receive(&[12, 0, 1, 0, 3, 3, 8, 0, 0x51, 0, 0x41, 0, 0, 0, 0, 0])
+            .unwrap()
+            .unwrap();
+        assert!(hid.mark_sent(configure).is_none());
+        let reply = hid
+            .receive(&[8, 0, 1, 0, 4, 0x32, 4, 0, 0x41, 0, 0, 0])
+            .unwrap()
+            .unwrap();
+        assert!(hid.mark_sent(reply).is_none());
+        assert!(!hid.channels[INTERRUPT].is_open());
+        let local_reply = [10, 0, 1, 0, 5, 4, 6, 0, 0x41, 0, 0, 0, 0, 0];
+        assert!(hid.receive(&local_reply).unwrap().is_none());
+        assert!(hid.channels[INTERRUPT].is_open());
     }
 }

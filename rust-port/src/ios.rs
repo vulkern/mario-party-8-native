@@ -1278,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_acl_delivers_real_l2cap_control_signaling_only_after_matching_responses() {
+    fn bluetooth_acl_configures_both_hid_channels_after_matching_responses() {
         let mut machine = BootMachine::default();
         assert!(machine.set_wii_remote_enabled(0, true));
         let fd = open_bluetooth(&mut machine);
@@ -1379,11 +1379,102 @@ mod tests {
         assert_eq!(machine.ram.read_bytes(0x1c00, 32).unwrap(), &[0xcc; 32]);
         assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 7);
         let bulk_in = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
-        assert_eq!(submit_ipc(&mut machine, bulk_in_request, &bulk_in), 16);
+        assert_eq!(submit_ipc(&mut machine, bulk_in_request, &bulk_in), 20);
         assert_eq!(
-            machine.ram.read_bytes(0x1c00, 16).unwrap(),
-            &[0, 0x21, 12, 0, 8, 0, 1, 0, 4, 2, 4, 0, 0x50, 0, 0, 0]
+            machine.ram.read_bytes(0x1c00, 20).unwrap(),
+            &[
+                0, 0x21, 16, 0, 12, 0, 1, 0, 4, 2, 8, 0, 0x50, 0, 0, 0, 1, 2, 0x4f, 1
+            ]
         );
+
+        let submit_signal = |machine: &mut BootMachine, payload: &[u8], expected: i32| {
+            use crate::wii_bluetooth_acl::{AclPacket, Boundary};
+            let mut frame = [0; MAX_FRAME_LEN];
+            let length = AclPacket {
+                handle: 0x100,
+                boundary: Boundary::Start,
+                payload,
+            }
+            .encode(&mut frame)
+            .unwrap();
+            let output = bluetooth_acl_out(&mut machine.ram, fd, &frame[..length]);
+            assert_eq!(submit_ipc(machine, bulk_out_request, &output), expected);
+            if expected >= 0 {
+                assert_eq!(submit_ipc(machine, interrupt_request, &interrupt), 7);
+                assert_eq!(
+                    machine.ram.read_bytes(0x1a00, 7).unwrap(),
+                    &[0x13, 5, 1, 0, 1, 1, 0]
+                );
+            }
+        };
+        let assert_signal = |machine: &mut BootMachine, payload: &[u8]| {
+            use crate::wii_bluetooth_acl::{AclPacket, Boundary};
+            let len = 4 + payload.len();
+            assert_eq!(submit_ipc(machine, bulk_in_request, &bulk_in), len as i32);
+            let frame = machine.ram.read_bytes(0x1c00, len).unwrap();
+            assert_eq!(
+                AclPacket::decode(frame).unwrap(),
+                AclPacket {
+                    handle: 0x100,
+                    boundary: Boundary::Start,
+                    payload,
+                }
+            );
+        };
+
+        let mut control_response = [10, 0, 1, 0, 5, 2, 6, 0, 0x40, 0, 0, 0, 0, 0];
+        control_response[5] = 3;
+        submit_signal(&mut machine, &control_response, INVALID);
+        control_response[5] = 2;
+        submit_signal(&mut machine, &control_response, 18);
+
+        // An unsupported mandatory option produces a real negative response.
+        let unknown = [11, 0, 1, 0, 4, 0x21, 7, 0, 0x40, 0, 0, 0, 0x35, 1, 7];
+        submit_signal(&mut machine, &unknown, 19);
+        assert_signal(
+            &mut machine,
+            &[13, 0, 1, 0, 5, 0x21, 9, 0, 0x50, 0, 0, 0, 3, 0, 0x35, 1, 7],
+        );
+        let small_mtu = [12, 0, 1, 0, 4, 0x22, 8, 0, 0x40, 0, 0, 0, 1, 2, 47, 0];
+        submit_signal(&mut machine, &small_mtu, 20);
+        assert_signal(
+            &mut machine,
+            &[
+                14, 0, 1, 0, 5, 0x22, 10, 0, 0x50, 0, 0, 0, 1, 0, 1, 2, 48, 0,
+            ],
+        );
+
+        let control_request_from_peer = [12, 0, 1, 0, 4, 0x23, 8, 0, 0x40, 0, 0, 0, 1, 2, 0, 1];
+        submit_signal(&mut machine, &control_request_from_peer, 20);
+        let short = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 8);
+        assert_eq!(submit_ipc(&mut machine, bulk_in_request, &short), INVALID);
+        let bulk_in = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
+        assert_signal(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 0x23, 6, 0, 0x50, 0, 0, 0, 0, 0],
+        );
+        assert_signal(&mut machine, &[8, 0, 1, 0, 2, 3, 4, 0, 0x13, 0, 0x41, 0]);
+
+        let mut interrupt_response_from_peer =
+            [12, 0, 1, 0, 3, 3, 8, 0, 0x50, 0, 0x41, 0, 0, 0, 0, 0];
+        submit_signal(&mut machine, &interrupt_response_from_peer, INVALID); // Duplicate peer CID.
+        interrupt_response_from_peer[8] = 0x51;
+        submit_signal(&mut machine, &interrupt_response_from_peer, 20);
+        assert_signal(
+            &mut machine,
+            &[12, 0, 1, 0, 4, 4, 8, 0, 0x51, 0, 0, 0, 1, 2, 0x4f, 1],
+        );
+
+        let peer_interrupt_config = [8, 0, 1, 0, 4, 0x24, 4, 0, 0x41, 0, 0, 0];
+        submit_signal(&mut machine, &peer_interrupt_config, 16);
+        assert_signal(
+            &mut machine,
+            &[10, 0, 1, 0, 5, 0x24, 6, 0, 0x51, 0, 0, 0, 0, 0],
+        );
+        let interrupt_configuration_ok = [10, 0, 1, 0, 5, 4, 6, 0, 0x41, 0, 0, 0, 0, 0];
+        submit_signal(&mut machine, &interrupt_configuration_ok, 18);
+        send_ipc(&mut machine, bulk_in_request, &bulk_in);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
 
         let reset = bluetooth_control(&mut machine.ram, fd, &[3, 0x0c, 0]);
         assert_eq!(submit_ipc(&mut machine, control_request, &reset), 3);
