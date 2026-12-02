@@ -636,7 +636,10 @@ impl BootMachine {
     pub fn initialize_disc_boot(&mut self) -> std::io::Result<()> {
         let firmware = self.disc.boot_firmware()?;
         initialize_firmware(
-            &mut RustFirmware(self),
+            &mut RustFirmware {
+                machine: self,
+                region: firmware.header[3],
+            },
             &firmware.header,
             &firmware.table,
             firmware.ios,
@@ -782,25 +785,29 @@ impl BootMachine {
     }
 }
 
-struct RustFirmware<'a>(&'a mut BootMachine);
+struct RustFirmware<'a> {
+    machine: &'a mut BootMachine,
+    region: u8,
+}
 
 impl FirmwareMemory for RustFirmware<'_> {
     fn copy(&mut self, address: u32, data: &[u8]) {
         if !data.is_empty() {
-            self.0.ram.copy(address, data);
+            self.machine.ram.copy(address, data);
         }
     }
 
     fn word(&mut self, address: u32, value: u32) {
-        assert!(self.0.ram.write(address, 4, value));
+        assert!(self.machine.ram.write(address, 4, value));
     }
 
     fn hardware(&mut self, address: u32, value: u32, bytes: u32) {
-        assert!(self.0.write(address, bytes as u8, value));
+        assert!(self.machine.write(address, bytes as u8, value));
     }
 
-    fn settings_raw(&mut self, _out: &mut [u8; 0x100]) -> bool {
-        false
+    fn settings_raw(&mut self, out: &mut [u8; 0x100]) -> bool {
+        *out = crate::sysconf::console_settings(self.region);
+        true
     }
 
     fn pal_video(&mut self, region: u8) -> bool {
@@ -815,6 +822,31 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disc_firmware_copies_console_settings_into_low_memory() {
+        let mut machine = BootMachine::default();
+        for region in [b'P', b'E'] {
+            let mut header = [0u8; 0x20];
+            header[3] = region;
+            initialize_firmware(
+                &mut RustFirmware {
+                    machine: &mut machine,
+                    region,
+                },
+                &header,
+                &[],
+                56,
+            )
+            .unwrap();
+            assert_eq!(
+                machine
+                    .ram
+                    .read_bytes(0x8000_3800, crate::sysconf::CONSOLE_SETTINGS_SIZE),
+                Some(crate::sysconf::console_settings(region).as_slice()),
+            );
+        }
+    }
 
     #[test]
     fn gx_fifo_raises_pixel_interrupts_only_for_completed_commands() {

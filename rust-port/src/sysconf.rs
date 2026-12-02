@@ -4,6 +4,7 @@
 use crate::wii_remote_identity::BT_DINF_LEN;
 
 pub(crate) const SIZE: usize = 0x4000;
+pub(crate) const CONSOLE_SETTINGS_SIZE: usize = 0x100;
 const NICKNAME: [u8; 22] = [
     0, b'W', 0, b'i', 0, b'i', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
 ];
@@ -73,6 +74,27 @@ pub(crate) fn image(bt_dinf: &[u8; BT_DINF_LEN]) -> Box<[u8]> {
     put_offset(&mut image, SETTINGS.len(), offset);
     image[SIZE - 4..].copy_from_slice(b"SCed");
     image
+}
+
+/// System Menu `setting.txt` image for the disc's region letter.
+pub(crate) fn console_settings(region: u8) -> [u8; CONSOLE_SETTINGS_SIZE] {
+    let (area, video, game, code) = match region {
+        0 | b'E' | b'N' => ("USA", "NTSC", "US", "LU"),
+        b'J' | b'W' => ("JPN", "NTSC", "JP", "LJ"),
+        b'K' | b'Q' | b'T' => ("KOR", "NTSC", "KR", "LKH"),
+        _ => ("EUR", "PAL", "EU", "LEH"),
+    };
+    let settings = format!(
+        "AREA={area}\r\nMODEL=RVL-001({area})\r\nDVD=0\r\nMPCH=0x7FFE\r\nCODE={code}\r\nSERNO=000000000\r\nVIDEO={video}\r\nGAME={game}\r\n"
+    );
+    let mut bytes = [0; CONSOLE_SETTINGS_SIZE];
+    bytes[..settings.len()].copy_from_slice(settings.as_bytes());
+    let mut key = 0x73b5_dbfa_u32;
+    for byte in &mut bytes {
+        *byte ^= key as u8;
+        key = key.rotate_left(1);
+    }
+    bytes
 }
 
 fn put_offset(image: &mut [u8], index: usize, offset: usize) {

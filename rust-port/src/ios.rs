@@ -50,6 +50,7 @@ const FS_ATTR_BYTES: usize = FS_ATTR_MODES + 4;
 const MODE_READ: u32 = 1;
 const MODE_WRITE: u32 = 2;
 const SYSCONF_PATH: &[u8] = b"/shared2/sys/SYSCONF";
+const CONSOLE_SETTINGS_PATH: &[u8] = b"/title/00000001/00000002/data/setting.txt";
 const ES_INVALID: i32 = -1017;
 const ALREADY_WAITING: i32 = -2;
 const FIRST_FD: i32 = 3;
@@ -71,8 +72,23 @@ enum Device {
     Di,
     Fs,
     Bluetooth,
-    Sysconf(usize),
+    SystemFile(SystemFile, usize),
     Save(SaveFile),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemFile {
+    Sysconf,
+    ConsoleSettings(u8),
+}
+
+impl SystemFile {
+    fn size(self) -> usize {
+        match self {
+            Self::Sysconf => sysconf::SIZE,
+            Self::ConsoleSettings(_) => sysconf::CONSOLE_SETTINGS_SIZE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,8 +244,8 @@ impl Ios {
                     Some(Device::Bluetooth) if command == IOCTLV => {
                         self.bluetooth_ioctlv(ipc, ram, address)
                     }
-                    Some(Device::Sysconf(position)) => {
-                        Some(self.sysconf_request(ram, command, address, fd, position))
+                    Some(Device::SystemFile(file, position)) => {
+                        Some(self.system_file_request(ram, command, address, fd, file, position))
                     }
                     Some(Device::Save(file)) => {
                         Some(self.save_request(ram, command, address, fd, file, disc.title_id()))
@@ -272,8 +288,15 @@ impl Ios {
                         }
                         Device::Bluetooth
                     }
-                    SYSCONF_PATH if mode & 3 == 1 => Device::Sysconf(0),
-                    SYSCONF_PATH => return FS_ACCESS_DENIED,
+                    SYSCONF_PATH if mode & 3 == MODE_READ => {
+                        Device::SystemFile(SystemFile::Sysconf, 0)
+                    }
+                    CONSOLE_SETTINGS_PATH if mode == MODE_READ => {
+                        let mut region = [0];
+                        disc.read_data(true, 3, &mut region);
+                        Device::SystemFile(SystemFile::ConsoleSettings(region[0]), 0)
+                    }
+                    SYSCONF_PATH | CONSOLE_SETTINGS_PATH => return FS_ACCESS_DENIED,
                     _ => {
                         let path = &name[..index];
                         let Some(save) = self
@@ -336,18 +359,20 @@ impl Ios {
         }
     }
 
-    fn sysconf_request(
+    fn system_file_request(
         &mut self,
         ram: &mut WiiRam,
         command: u32,
         request: u32,
         fd: i32,
+        file: SystemFile,
         position: usize,
     ) -> i32 {
+        let file_size = file.size();
         let next = match command {
             READ => {
                 let count = ram.read(request + 16, 4).unwrap() as usize;
-                let size = count.min(sysconf::SIZE - position);
+                let size = count.min(file_size - position);
                 if size == 0 {
                     return 0;
                 }
@@ -358,10 +383,18 @@ impl Ios {
                 let Some(output) = ram.dma_bytes(address, size) else {
                     return FS_INVALID;
                 };
-                let image = self
-                    .sysconf
-                    .get_or_insert_with(|| sysconf::image(&self.bluetooth.bt_dinf()));
-                output.copy_from_slice(&image[position..position + size]);
+                let range = position..position + size;
+                match file {
+                    SystemFile::Sysconf => {
+                        let image = self
+                            .sysconf
+                            .get_or_insert_with(|| sysconf::image(&self.bluetooth.bt_dinf()));
+                        output.copy_from_slice(&image[range]);
+                    }
+                    SystemFile::ConsoleSettings(region) => {
+                        output.copy_from_slice(&sysconf::console_settings(region)[range]);
+                    }
+                }
                 position + size
             }
             WRITE => return FS_ACCESS_DENIED,
@@ -369,23 +402,23 @@ impl Ios {
                 let from = match ram.read(request + 16, 4).unwrap() {
                     0 => 0,
                     1 => position,
-                    2 => sysconf::SIZE,
+                    2 => file_size,
                     _ => return FS_INVALID,
                 };
                 let offset = ram.read(request + 12, 4).unwrap() as i32;
                 let next = from as i64 + i64::from(offset);
-                if !(0..=sysconf::SIZE as i64).contains(&next) {
+                if !(0..=file_size as i64).contains(&next) {
                     return FS_INVALID;
                 }
                 next as usize
             }
             IOCTL if ram.read(request + 12, 4) == Some(FS_GET_FILE_STATS) => {
-                return file_stats(ram, request, sysconf::SIZE, position)
+                return file_stats(ram, request, file_size, position)
                     .map_or_else(|error| error, |()| 0);
             }
             _ => return FS_INVALID,
         };
-        self.descriptors[(fd - FIRST_FD) as usize] = Some(Device::Sysconf(next));
+        self.descriptors[(fd - FIRST_FD) as usize] = Some(Device::SystemFile(file, next));
         if command == SEEK {
             next as i32
         } else {
@@ -791,6 +824,10 @@ const NAND_SYSTEM_ENTRIES: &[(&[u8], Option<usize>)] = &[
     (b"/shared2/sys", None),
     (SYSCONF_PATH, Some(sysconf::SIZE)),
     (b"/title", None),
+    (b"/title/00000001", None),
+    (b"/title/00000001/00000002", None),
+    (b"/title/00000001/00000002/data", None),
+    (CONSOLE_SETTINGS_PATH, Some(sysconf::CONSOLE_SETTINGS_SIZE)),
 ];
 
 fn title_paths(id: u64) -> [String; 4] {
@@ -802,12 +839,13 @@ fn title_paths(id: u64) -> [String; 4] {
 }
 
 fn nand_entries(title: Option<&[String; 4]>) -> impl Iterator<Item = (&[u8], Option<usize>)> {
-    NAND_SYSTEM_ENTRIES.iter().copied().chain(
-        title
-            .into_iter()
-            .flatten()
-            .map(|path| (path.as_bytes(), None)),
-    )
+    NAND_SYSTEM_ENTRIES
+        .iter()
+        .copied()
+        .chain(title.into_iter().flatten().filter_map(|path| {
+            let name = path.as_bytes();
+            (!NAND_SYSTEM_ENTRIES.iter().any(|&(entry, _)| entry == name)).then_some((name, None))
+        }))
 }
 
 fn nand_entry(path: &[u8], title: Option<&[String; 4]>) -> Result<Option<usize>, i32> {
@@ -2634,12 +2672,12 @@ mod tests {
         assert!(ram.write(request + 12, 4, output));
         assert!(ram.write(request + 16, 4, sysconf::SIZE as u32));
         assert_eq!(
-            ios.sysconf_request(&mut ram, READ, request, fd, 0),
+            ios.system_file_request(&mut ram, READ, request, fd, SystemFile::Sysconf, 0),
             sysconf::SIZE as i32
         );
         assert!(matches!(
             ios.descriptors[(other - FIRST_FD) as usize],
-            Some(Device::Sysconf(0))
+            Some(Device::SystemFile(SystemFile::Sysconf, 0))
         ));
         let image = ram.read_bytes(output, sysconf::SIZE).unwrap();
         assert_eq!(&image[..4], b"SCv0");
@@ -2660,18 +2698,82 @@ mod tests {
         assert!(ram.write(request + 12, 4, (-4_i32) as u32));
         assert!(ram.write(request + 16, 4, 2));
         assert_eq!(
-            ios.sysconf_request(&mut ram, SEEK, request, fd, sysconf::SIZE),
+            ios.system_file_request(
+                &mut ram,
+                SEEK,
+                request,
+                fd,
+                SystemFile::Sysconf,
+                sysconf::SIZE
+            ),
             sysconf::SIZE as i32 - 4
         );
         assert!(ram.write(request + 12, 4, 11));
         assert!(ram.write(request + 24, 4, output));
         assert!(ram.write(request + 28, 4, 8));
         assert_eq!(
-            ios.sysconf_request(&mut ram, IOCTL, request, fd, sysconf::SIZE - 4),
+            ios.system_file_request(
+                &mut ram,
+                IOCTL,
+                request,
+                fd,
+                SystemFile::Sysconf,
+                sysconf::SIZE - 4
+            ),
             0
         );
         assert_eq!(ram.read(output, 4), Some(sysconf::SIZE as u32));
         assert_eq!(ram.read(output + 4, 4), Some(sysconf::SIZE as u32 - 4));
+    }
+
+    #[test]
+    fn guest_ipc_reads_the_mounted_discs_console_settings() {
+        let directory = TestDirectory::new();
+        let disc = directory.path().join("pal.wrd");
+        let mut image = [0_u8; 132];
+        image[..8].copy_from_slice(b"WIIRDISC");
+        image[8..12].copy_from_slice(&1_u32.to_le_bytes());
+        image[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        image[16..24].copy_from_slice(&68_u64.to_le_bytes());
+        image[64..68].copy_from_slice(b"RM8P");
+        image[68..72].copy_from_slice(&crate::RAW.to_le_bytes());
+        image[84..92].copy_from_slice(&64_u64.to_le_bytes());
+        image[92..100].copy_from_slice(&4_u64.to_le_bytes());
+        std::fs::write(&disc, image).unwrap();
+
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        machine.mount_disc(disc).unwrap();
+        let request = 0x1000;
+        let path = 0x1100;
+        let buffer = 0x1200;
+        write_nand_path(&mut machine.ram, path, CONSOLE_SETTINGS_PATH);
+        let open = [OPEN, 0, 0, path, MODE_WRITE, 0, 0, 0];
+        assert_eq!(submit_ipc(&mut machine, request, &open), FS_ACCESS_DENIED);
+        let open = [OPEN, 0, 0, path, MODE_READ, 0, 0, 0];
+        let fd = submit_ipc(&mut machine, request, &open);
+        assert!(fd >= FIRST_FD);
+        let fd = fd as u32;
+        let read = [READ, 0, fd, buffer, 0x120, 0, 0, 0];
+        assert_eq!(submit_ipc(&mut machine, request, &read), 0x100);
+        let data = machine.ram.read_bytes(buffer, 0x100).unwrap();
+        assert_eq!(data, &sysconf::console_settings(b'P'));
+        assert_eq!(&data[..6], &[0xbb, 0xa6, 0xac, 0x92, 0x9a, 0x0b]);
+        let plain: Vec<_> = data
+            .iter()
+            .enumerate()
+            .map(|(index, encoded)| encoded ^ (0x73b5_dbfa_u32.rotate_left(index as u32) as u8))
+            .collect();
+        assert!(plain.starts_with(b"AREA=EUR\r\nMODEL=RVL-001(EUR)\r\n"));
+        let video_and_game = b"VIDEO=PAL\r\nGAME=EU\r\n\0";
+        assert!(
+            plain
+                .windows(video_and_game.len())
+                .any(|row| row == video_and_game)
+        );
+        assert_eq!(submit_ipc(&mut machine, request, &read), 0);
+        let close = [CLOSE, 0, fd, 0, 0, 0, 0, 0];
+        assert_eq!(submit_ipc(&mut machine, request, &close), 0);
     }
 
     #[test]
