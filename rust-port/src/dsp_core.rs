@@ -29,6 +29,7 @@ const SR_WIDE: u16 = 0x10;
 const SR_TOP_EQUAL: u16 = 0x20;
 const SR_LOGIC_ZERO: u16 = 0x40;
 const SR_STICKY: u16 = 0x80;
+const SR_INT_ENABLE: u16 = 0x0200;
 const SR_MUL_MODIFY: u16 = 0x2000;
 const SR_40_BIT: u16 = 0x4000;
 const SR_MUL_UNSIGNED: u16 = 0x8000;
@@ -39,6 +40,8 @@ const DMA_DSP_ADDRESS: u16 = 0xffcd;
 const DMA_CPU_HIGH: u16 = 0xffce;
 const DMA_CPU_LOW: u16 = 0xffcf;
 const DMA_MASK: u16 = 0xffef;
+const ACCELERATOR_SAMPLE: u16 = 0xffdd;
+const ACCELERATOR_SAMPLE_END_VECTOR: u16 = 0x000a;
 const RECENT_DMA_TRANSFERS: usize = 64;
 
 /// A completed DSP data RAM writeback to Wii physical memory.
@@ -199,6 +202,11 @@ pub enum DspFault {
         pc: u16,
         address: u16,
     },
+    Accelerator {
+        pc: u16,
+        format: u16,
+        word_address: u32,
+    },
     Dma {
         pc: u16,
         cpu_address: u32,
@@ -222,6 +230,14 @@ impl std::fmt::Display for DspFault {
             Self::Data { pc, address } => write!(
                 formatter,
                 "unsupported DSP data address {address:#06x} at DSP PC {pc:#06x}"
+            ),
+            Self::Accelerator {
+                pc,
+                format,
+                word_address,
+            } => write!(
+                formatter,
+                "unsupported DSP accelerator sample at DSP PC {pc:#06x}, format {format:#06x}, word address {word_address:#010x}"
             ),
             Self::Dma {
                 pc,
@@ -292,6 +308,7 @@ impl DspCore {
         }
         let mut registers = [0; 32];
         registers[8..12].fill(u16::MAX); // Address wrap registers at reset.
+        registers[SR] = SR_INT_ENABLE;
         Ok(Self {
             instructions,
             data: vec![0; RAM_WORDS].into_boxed_slice(),
@@ -307,6 +324,13 @@ impl DspCore {
     }
 
     pub(crate) fn step(&mut self, mail: &mut DspMailbox, ram: &mut WiiRam) -> Result<(), DspFault> {
+        if self.accelerator.sample_end_pending && self.registers[SR] & SR_INT_ENABLE != 0 {
+            self.accelerator.sample_end_pending = false;
+            self.stacks[CALL_STACK].push(self.pc);
+            self.stacks[DATA_STACK].push(self.registers[SR]);
+            self.registers[SR] &= !SR_INT_ENABLE;
+            self.pc = ACCELERATOR_SAMPLE_END_VECTOR;
+        }
         let pc = self.pc;
         let opcode = self.fetch()?;
         self.execute(pc, opcode, mail, ram)?;
@@ -422,7 +446,7 @@ impl DspCore {
                 let address_register = usize::from((op >> 5) & 3);
                 let address = self.registers[address_register];
                 if op & 0x0200 == 0 {
-                    let value = self.read_data(pc, address, mail)?;
+                    let value = self.read_data(pc, address, mail, ram)?;
                     self.load_register(reg, value);
                 } else {
                     let value = self.read_register(reg);
@@ -438,7 +462,7 @@ impl DspCore {
             }
             0x2000..=0x27ff => {
                 let address = self.short_address(op);
-                let value = self.read_data(pc, address, mail)?;
+                let value = self.read_data(pc, address, mail, ram)?;
                 self.load_register(0x18 + usize::from((op >> 8) & 7), value);
             }
             0x2c00..=0x2fff => {
@@ -634,7 +658,7 @@ impl DspCore {
             }
             _ if op & 0xffe0 == 0x00c0 => {
                 let address = self.fetch()?;
-                let value = self.read_data(pc, address, mail)?;
+                let value = self.read_data(pc, address, mail, ram)?;
                 self.load_register(reg, value);
             }
             _ if op & 0xffe0 == 0x00e0 => {
@@ -820,7 +844,7 @@ impl DspCore {
             0x40..=0x7f => {
                 let next = advance();
                 let destination = 0x18 + usize::from((extension >> 3) & 7);
-                let value = self.read_data(pc, address, mail)?;
+                let value = self.read_data(pc, address, mail, ram)?;
                 Ok([Some((destination, value)), next, None, None])
             }
             0x80..=0xbf => {
@@ -835,7 +859,7 @@ impl DspCore {
                 let destination = 0x18 + usize::from((extension >> 4) & 3);
                 let stored = self.read_register(source);
                 self.write_data(pc, store_address, stored, mail, ram)?;
-                let loaded = self.read_data(pc, load_address, mail)?;
+                let loaded = self.read_data(pc, load_address, mail, ram)?;
                 let ar3_step = if extension & 8 == 0 {
                     AddressStep::Increment
                 } else {
@@ -871,8 +895,8 @@ impl DspCore {
                 } else {
                     ar3
                 };
-                let left = self.read_data(pc, left_address, mail)?;
-                let right = self.read_data(pc, right_address, mail)?;
+                let left = self.read_data(pc, left_address, mail, ram)?;
+                let right = self.read_data(pc, right_address, mail, ram)?;
                 let next_ar3 = if extension & 8 == 0 {
                     AddressStep::Increment
                 } else {
@@ -997,7 +1021,13 @@ impl DspCore {
         (self.registers[CR] << 8) | (opcode & 0xff)
     }
 
-    fn read_data(&self, pc: u16, address: u16, mail: &mut DspMailbox) -> Result<u16, DspFault> {
+    fn read_data(
+        &mut self,
+        pc: u16,
+        address: u16,
+        mail: &mut DspMailbox,
+        ram: &WiiRam,
+    ) -> Result<u16, DspFault> {
         match address {
             DMA_CONTROL => Ok(self.dma.control),
             DMA_LENGTH => Ok(0), // Transfers complete synchronously.
@@ -1005,6 +1035,14 @@ impl DspCore {
             DMA_CPU_HIGH => Ok((self.dma.cpu_address >> 16) as u16),
             DMA_CPU_LOW => Ok(self.dma.cpu_address as u16),
             DMA_MASK => Ok(self.dma.mask),
+            ACCELERATOR_SAMPLE => self
+                .accelerator
+                .read_pcm16(ram)
+                .ok_or(DspFault::Accelerator {
+                    pc,
+                    format: self.accelerator.format,
+                    word_address: self.accelerator.current,
+                }),
             0xfffc..=0xffff => Ok(mail.dsp_read(address as u8)),
             _ => self
                 .data
@@ -1198,11 +1236,52 @@ struct DspAccelerator {
     yn2: i16,
     gain: i16,
     input: u16,
+    reads_stopped: bool,
+    sample_end_pending: bool,
 }
 
 impl DspAccelerator {
     const START_END_MASK: u32 = 0x3fff_ffff;
     const CURRENT_MASK: u32 = 0xbfff_ffff;
+
+    fn read_pcm16(&mut self, ram: &WiiRam) -> Option<u16> {
+        if self.reads_stopped {
+            return Some(0);
+        }
+        let shift = match self.format {
+            0x000a => 11,
+            0x001a => 0,
+            0x002a => 16,
+            _ => return None,
+        };
+        // Wii ARAM selects MEM1 or MEM2 using bit 28 of the byte address.
+        // Each bank masks unused address bits before reading.
+        let byte_address = self.current.wrapping_mul(2);
+        let physical = if byte_address & 0x1000_0000 == 0 {
+            byte_address & 0x01ff_ffff
+        } else {
+            0x1000_0000 | (byte_address & 0x03ff_ffff)
+        };
+        let raw = ram.read(physical, 2)? as i16;
+        let predictor = usize::from(self.pred_scale >> 4) * 2;
+        let scaled =
+            |coefficient: i16, sample: i16| (i64::from(coefficient) * i64::from(sample)) >> shift;
+        let decoded = (scaled(self.gain, raw)
+            + scaled(self.coefficients[predictor], self.yn1)
+            + scaled(self.coefficients[predictor + 1], self.yn2)) as i16;
+
+        self.yn2 = self.yn1;
+        self.yn1 = decoded;
+        let next = self.current.wrapping_add(1);
+        if next == self.end + 1 {
+            self.current = self.start;
+            self.reads_stopped = true;
+            self.sample_end_pending = true;
+        } else {
+            self.current = next & Self::CURRENT_MASK;
+        }
+        Some(decoded as u16)
+    }
 
     fn read_config(&self, address: u16) -> Option<u16> {
         let shift = Self::half_shift(address);
@@ -1236,10 +1315,12 @@ impl DspAccelerator {
             }
             0xffda => self.pred_scale = value & 0x7f,
             0xffdb => self.yn1 = value as i16,
-            0xffdc => self.yn2 = value as i16,
+            0xffdc => {
+                self.yn2 = value as i16;
+                self.reads_stopped = false;
+            }
             0xffde => self.gain = value as i16,
             0xffdf => self.input = value,
-            // ACDRAW and ACDSAMP need sample memory access and cursor effects.
             _ => return false,
         }
         true
@@ -1388,7 +1469,7 @@ mod tests {
         assert_eq!(usize::from(core.registers[2]), 0x200 + configuration.len());
         for &(address, _, expected) in &configuration {
             assert_eq!(
-                core.read_data(core.pc, address, &mut mail),
+                core.read_data(core.pc, address, &mut mail, &ram),
                 Ok(expected),
                 "{address:#06x}"
             );
@@ -1399,21 +1480,113 @@ mod tests {
         assert_eq!(core.accelerator.coefficients[0], -32_767);
         assert_eq!(core.accelerator.gain, i16::MIN);
 
-        for address in [0xffd2, 0xffd3, 0xffdd] {
+        for address in [0xffd2, 0xffd3] {
             let fault = Err(DspFault::Data {
                 pc: core.pc,
                 address,
             });
-            assert_eq!(core.read_data(core.pc, address, &mut mail), fault);
+            assert_eq!(core.read_data(core.pc, address, &mut mail, &ram), fault);
             assert_eq!(
                 core.write_data(core.pc, address, 0x1234, &mut mail, &mut ram),
                 fault.map(|_| ())
             );
         }
-        let reset = DspCore::load(upload, &ram).unwrap();
+        let mut reset = DspCore::load(upload, &ram).unwrap();
         for &(address, _, _) in &configuration {
-            assert_eq!(reset.read_data(reset.pc, address, &mut mail), Ok(0));
+            assert_eq!(reset.read_data(reset.pc, address, &mut mail, &ram), Ok(0));
         }
+    }
+
+    #[test]
+    fn ax_sample_read_loops_after_the_last_pcm16_word_and_vectors_when_enabled() {
+        let mut ram = WiiRam::default();
+        let mut mail = DspMailbox::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0x082e,
+            },
+            &ram,
+        )
+        .unwrap();
+        // AX reads AX0.H through AR2 at PC 0x082e.
+        core.instructions[0x082e..0x0832].fill(0x185a);
+        core.instructions[0x000a] = 0x16dc; // SI @0xffdc, #0, reseed YN2.
+        core.instructions[0x000b] = 0;
+        core.instructions[0x000c] = 0x02ff; // RTI.
+        core.registers[2] = ACCELERATOR_SAMPLE;
+        core.registers[SR] &= !SR_INT_ENABLE;
+        // ARAM mirrors MEM2 and selects it with the byte address's bit 28.
+        for (address, value) in [
+            (0xffd1, 0x000a),
+            (0xffd4, 0x0a00),
+            (0xffd5, 0x0120),
+            (0xffd6, 0x0a00),
+            (0xffd7, 0x0121),
+            (0xffd8, 0x0a00),
+            (0xffd9, 0x0120),
+            (0xffde, 0x0800),
+        ] {
+            core.write_data(core.pc, address, value, &mut mail, &mut ram)
+                .unwrap();
+        }
+        assert!(ram.write(0x1000_0240, 2, 0x1234));
+        assert!(ram.write(0x1000_0242, 2, 0x817f));
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x1a], 0x1234);
+        assert_eq!(core.accelerator.current, 0x0a00_0121);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x1a], 0x817f);
+        assert_eq!(core.accelerator.yn1, 0x817f_u16 as i16);
+        assert_eq!(core.accelerator.yn2, 0x1234);
+        assert_eq!(core.accelerator.current, 0x0a00_0120);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x1a], 0);
+        assert!(core.accelerator.sample_end_pending);
+        assert_eq!(core.accelerator.current, 0x0a00_0120);
+
+        core.registers[SR] |= SR_INT_ENABLE | SR_CARRY;
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.pc, 0x000c);
+        assert_eq!(core.registers[SR], SR_CARRY);
+        assert_eq!(core.accelerator.yn2, 0);
+        assert!(!core.accelerator.sample_end_pending);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.pc, 0x0831);
+        assert_eq!(core.registers[SR], SR_INT_ENABLE | SR_CARRY);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.registers[0x1a], 0x1234);
+    }
+
+    #[test]
+    fn pcm16_uses_signed_gain_and_predictor_and_faults_without_mapped_samples() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x0000_0240, 2, 0xfff3));
+        let mut accelerator = DspAccelerator {
+            format: 0x000a,
+            current: 0x8100_0120, // MEM1 byte address mirrors to 0x240.
+            pred_scale: 0x20,
+            yn1: -5,
+            yn2: 3,
+            gain: -1024,
+            ..DspAccelerator::default()
+        };
+        accelerator.coefficients[4] = 1024;
+        accelerator.coefficients[5] = -2048;
+        // Each product is shifted independently: 6 - 3 - 3.
+        assert_eq!(accelerator.read_pcm16(&ram), Some(0));
+        assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
+        assert_eq!(accelerator.current, 0x8100_0121);
+        accelerator.current = 0x00c0_0000; // Unbacked MEM1 above the real 24 MiB.
+        assert_eq!(accelerator.read_pcm16(&ram), None);
+        assert_eq!(accelerator.current, 0x00c0_0000);
+        assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
+        accelerator.format = 0x0000; // ADPCM remains unsupported.
+        accelerator.current = 0x0120;
+        assert_eq!(accelerator.read_pcm16(&ram), None);
+        assert_eq!(accelerator.current, 0x0120);
     }
 
     #[test]
