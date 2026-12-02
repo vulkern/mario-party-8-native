@@ -13,6 +13,7 @@ mod dsp_mailbox;
 mod exi;
 mod ffi;
 mod gx_commands;
+mod gx_framebuffer;
 mod ios;
 mod ipc;
 pub mod loader;

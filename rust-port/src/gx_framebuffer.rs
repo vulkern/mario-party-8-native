@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Storage for the GX embedded framebuffer and copies to the Wii display buffer.
+
+use crate::memory::WiiRam;
+
+const WIDTH: usize = 640;
+const HEIGHT: usize = 528;
+const COPY_TO_DISPLAY: u32 = 1 << 14;
+const COPY_CLEAR: u32 = 1 << 11;
+
+/// A packed YUYV display buffer in guest memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayBuffer {
+    pub address: u32,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+pub(crate) struct Framebuffer {
+    color: Box<[[u8; 4]]>,
+    depth: Box<[u32]>,
+    pub(crate) latest_display: Option<DisplayBuffer>,
+}
+
+impl Default for Framebuffer {
+    fn default() -> Self {
+        Self {
+            color: vec![[0; 4]; WIDTH * HEIGHT].into_boxed_slice(),
+            depth: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
+            latest_display: None,
+        }
+    }
+}
+
+impl Framebuffer {
+    pub(crate) fn copy(&mut self, bp: &[u32; 256], ram: &mut WiiRam) -> Result<(), &'static str> {
+        let control = bp[0x52];
+        let [left, top] = coordinates(bp[0x49]);
+        let [width_last, height_last] = coordinates(bp[0x4a]);
+        if left >= WIDTH || top >= HEIGHT {
+            return Ok(());
+        }
+        let width = (width_last + 1).min(WIDTH - left);
+        let height = (height_last + 1).min(HEIGHT - top);
+        let stride = ((bp[0x4d] & 0x3ff) as usize) << 5;
+        let format = bp[0x43] & 7;
+
+        if stride != 0 {
+            if control & COPY_TO_DISPLAY == 0 {
+                return Err("texture copy");
+            }
+            if control & (3 << 12) != 0 {
+                return Err("frame-to-field copy");
+            }
+            if format >= 3 {
+                return Err("depth-only or unsupported pixel format");
+            }
+            let scale = (bp[0x4e] & 0x1ff) as usize;
+            let (scale_num, scale_den) = if control & (1 << 10) != 0 {
+                (256, scale)
+            } else {
+                (scale, 256)
+            };
+            if scale_num == 0 || scale_den == 0 {
+                return Err("invalid vertical scale");
+            }
+            let display_height = (height - 1) * scale_num / scale_den + 1;
+            if display_height > 1024 {
+                return Err("display height exceeds the video interface range");
+            }
+            let row_bytes = width.div_ceil(2) * 4;
+            if row_bytes > stride {
+                return Err("display stride is shorter than a row");
+            }
+            let address = (bp[0x4b] & 0x00ff_ffff) << 5;
+            let bytes = (display_height - 1) * stride + row_bytes;
+            let target = ram
+                .dma_bytes(address, bytes)
+                .ok_or("unmapped display buffer")?;
+            let filter = filter_weights(bp[0x53], bp[0x54]);
+            let gamma = [1.0, 1.7, 2.2, 2.2][((control >> 7) & 3) as usize];
+            let gamma_lut: [u8; 256] = std::array::from_fn(|index| {
+                ((index as f32 / 255.0).powf(1.0 / gamma) * 255.0).round() as u8
+            });
+            for line in 0..display_height {
+                let y = top + (line * scale_den / scale_num).min(height - 1);
+                let above = y
+                    .saturating_sub(1)
+                    .max(if control & 1 != 0 { top } else { 0 });
+                let below = (y + 1).min(if control & 2 != 0 {
+                    top + height - 1
+                } else {
+                    HEIGHT - 1
+                });
+                let row = &mut target[line * stride..line * stride + row_bytes];
+                for (pair, output) in row.chunks_exact_mut(4).enumerate() {
+                    let x = left + pair * 2;
+                    let other = (x + 1).min(left + width - 1);
+                    let sample = |column: usize| {
+                        let rows = [above, y, below].map(|row| self.color[row * WIDTH + column]);
+                        std::array::from_fn(|channel: usize| {
+                            let sum: u32 = rows
+                                .iter()
+                                .zip(filter)
+                                .map(|(pixel, weight)| {
+                                    u32::from(pixel[channel]) * u32::from(weight)
+                                })
+                                .sum();
+                            gamma_lut[((sum >> 6) & 0x1ff).min(255) as usize]
+                        })
+                    };
+                    let [y0, u0, v0] = yuv(sample(x));
+                    let [y1, u1, v1] = yuv(sample(other));
+                    output.copy_from_slice(&[
+                        y0,
+                        (u16::from(u0) + u16::from(u1)).div_ceil(2) as u8,
+                        y1,
+                        (u16::from(v0) + u16::from(v1)).div_ceil(2) as u8,
+                    ]);
+                }
+            }
+            self.latest_display = Some(DisplayBuffer {
+                address,
+                width,
+                height: display_height,
+                stride,
+            });
+        }
+
+        if control & COPY_CLEAR != 0 {
+            let [alpha, red] = (bp[0x4f] as u16).to_be_bytes();
+            let [green, blue] = (bp[0x50] as u16).to_be_bytes();
+            let mut clear = [red, green, blue, alpha];
+            if format == 1 {
+                clear = clear.map(|value| (value & 0xfc) | (value >> 6));
+            } else if format == 2 {
+                clear = [
+                    (red & 0xf8) | (red >> 5),
+                    (green & 0xfc) | (green >> 6),
+                    (blue & 0xf8) | (blue >> 5),
+                    255,
+                ];
+            }
+            let depth = bp[0x51]
+                & if format == 2 {
+                    0x00ff_ff00
+                } else {
+                    0x00ff_ffff
+                };
+            for row in top..top + height {
+                let range = row * WIDTH + left..row * WIDTH + left + width;
+                if bp[0x40] & 0x10 != 0 {
+                    self.depth[range.clone()].fill(depth);
+                }
+                let color_write = bp[0x41] & 8 != 0;
+                let alpha_write = format == 1 && bp[0x41] & 16 != 0;
+                for pixel in &mut self.color[range] {
+                    if color_write {
+                        pixel[..3].copy_from_slice(&clear[..3]);
+                    }
+                    if alpha_write {
+                        pixel[3] = clear[3];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn coordinates(value: u32) -> [usize; 2] {
+    [(value & 0x3ff) as usize, ((value >> 10) & 0x3ff) as usize]
+}
+
+fn filter_weights(low: u32, high: u32) -> [u16; 3] {
+    let values = [
+        low,
+        low >> 6,
+        low >> 12,
+        low >> 18,
+        high,
+        high >> 6,
+        high >> 12,
+    ]
+    .map(|value| (value & 63) as u16);
+    [
+        values[0] + values[1],
+        values[2] + values[3] + values[4],
+        values[5] + values[6],
+    ]
+}
+
+fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
+    let [r, g, b] = [red, green, blue].map(i32::from);
+    [
+        ((66 * r + 129 * g + 25 * b + 128) / 256 + 16) as u8,
+        ((-38 * r - 74 * g + 112 * b + 128).div_euclid(256) + 128) as u8,
+        ((112 * r - 94 * g - 18 * b + 128).div_euclid(256) + 128) as u8,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_scaled_display_rows_before_clearing_without_touching_stride_padding() {
+        let mut ram = WiiRam::default();
+        let mut framebuffer = Framebuffer::default();
+        let mut bp = [0; 256];
+        bp[0x40] = 0x10;
+        bp[0x41] = 8;
+        bp[0x4a] = 1 | (1 << 10);
+        bp[0x4b] = 0x100;
+        bp[0x4d] = 1;
+        bp[0x4e] = 0x80; // Inverse scale gives two output lines per source line.
+        bp[0x4f] = 0xff;
+        bp[0x51] = 0x123456;
+        bp[0x52] = COPY_TO_DISPLAY | COPY_CLEAR | (1 << 10);
+        bp[0x53] = (32 << 12) | (32 << 18);
+        ram.dma_bytes(0x2000, 96).unwrap().fill(0xaa);
+
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        let expected = DisplayBuffer {
+            address: 0x2000,
+            width: 2,
+            height: 3,
+            stride: 32,
+        };
+        assert_eq!(framebuffer.latest_display, Some(expected));
+        assert_eq!(
+            ram.read_bytes(0x2000, 4),
+            Some([16, 128, 16, 128].as_slice())
+        );
+        assert_eq!(framebuffer.depth[WIDTH + 1], 0x123456);
+        assert_eq!(framebuffer.depth[WIDTH + 2], 0);
+
+        bp[0x52] &= !COPY_CLEAR;
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        for row in [0x2000, 0x2020, 0x2040] {
+            assert_eq!(ram.read_bytes(row, 4), Some([82, 90, 82, 240].as_slice()));
+            assert_eq!(ram.read(row + 4, 4), Some(0xaaaa_aaaa));
+        }
+    }
+}

@@ -193,6 +193,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn report_devices(bus: &mut System) {
+    if let Some(buffer) = bus.0.latest_gx_display() {
+        println!(
+            "GX display buffer at {:#010x}, {}x{}, {} bytes per row",
+            buffer.address, buffer.width, buffer.height, buffer.stride
+        );
+    }
     if let (Some(cause), Some(mask)) = (
         bus.0.read(0xcc00_3000, 4),
         bus.0.read(0xcc00_3004, 4),

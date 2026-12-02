@@ -16,6 +16,7 @@ pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::gx_commands::GxCommands;
 pub use crate::gx_commands::GxDecodeError;
+pub use crate::gx_framebuffer::DisplayBuffer;
 use crate::ios::Ios;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
@@ -443,6 +444,11 @@ impl BootMachine {
             .and_then(|commands| commands.error)
     }
 
+    /// Most recent completed GX copy to a packed display buffer in guest RAM.
+    pub fn latest_gx_display(&self) -> Option<DisplayBuffer> {
+        self.gx_commands.as_ref()?.framebuffer.latest_display
+    }
+
     fn write_graphics_pipe(&mut self, bytes: u8, value: u64) -> bool {
         let written = self
             .gx
@@ -458,7 +464,7 @@ impl BootMachine {
             while commands.error.is_none()
                 && let Some(burst) = self.gx.take_burst(&mut self.ram)
             {
-                commands.push_burst(burst, &mut self.pixel, &self.ram);
+                commands.push_burst(burst, &mut self.pixel, &mut self.ram);
             }
         }
     }
