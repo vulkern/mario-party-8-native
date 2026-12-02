@@ -14,7 +14,7 @@ Play in the library starts the game directly. If a build is needed, the library
 shows setup progress and launches the game when setup succeeds. The library
 currently supports Mario Party 8.
 
-Use **Appearance** at the bottom of the sidebar to choose System, Light, or
+Use **Appearance** at the right of the top toolbar to choose System, Light, or
 Dark. Both windows read this preference on startup. System follows the Windows
 theme while the launcher is open.
 
