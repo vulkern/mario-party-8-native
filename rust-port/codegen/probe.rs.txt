@@ -16,6 +16,12 @@ use mp8_disc::performance_report::{TimingRecorder, TimingSource};
 
 struct System(BootMachine);
 
+#[derive(Default)]
+struct CapturePaths<'a> {
+    frame_bmp: Option<&'a OsStr>,
+    linked_text: Option<&'a std::path::Path>,
+}
+
 impl Bus for System {
     fn code_address(&self, pc: u32, relocation_enabled: bool) -> u32 {
         match (relocation_enabled, pc) {
@@ -30,6 +36,10 @@ impl Bus for System {
 
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         self.0.read(address, bytes)
+    }
+
+    fn fetch_instruction(&mut self, address: u32) -> Option<u32> {
+        self.0.ram.read(address, 4)
     }
 
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
@@ -90,7 +100,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
-    let mut frame_bmp = None;
+    let mut output = CapturePaths::default();
     #[cfg(feature = "present")]
     let mut window_fps = None;
     #[cfg(feature = "present")]
@@ -127,7 +137,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             [flag, mode] if flag == "--timing" && mode == "gx-capture" => {
                 measure_frames = true;
             }
-            [flag, path] if flag == "--frame-bmp" => frame_bmp = Some(path.as_os_str()),
+            [flag, path] if flag == "--frame-bmp" => output.frame_bmp = Some(path.as_os_str()),
+            [flag, path] if flag == "--linked-text-dump" => output.linked_text = Some(path.as_ref()),
             [flag, mode] if flag == "--dsp-dma-trace" && (mode == "writes" || mode == "transfers") => {
                 bus.0.enable_dsp_dma_writeback_report();
             }
@@ -232,7 +243,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if stop == Some(start_pc) {
             println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");
             report_trace(&state, &recent);
-            report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
+            report_devices(&mut bus, started, timing.as_ref(), &output)?;
             return Ok(());
         }
         if trace_limit != 0 {
@@ -279,7 +290,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         {
             if !window.update(&capture)? {
                 println!("Windows output closed after {} step calls", count + 1);
-                report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
+                report_devices(&mut bus, started, timing.as_ref(), &output)?;
                 return Ok(());
             }
             if let (Some(slot), Some(sample)) = (desktop_slot, window.take_remote_sample()) {
@@ -295,7 +306,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if trace_limit != 0 {
                 report_trace(&state, &recent);
             }
-            report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
+            report_devices(&mut bus, started, timing.as_ref(), &output)?;
             return Ok(());
         }
         let reason = match exit {
@@ -312,19 +323,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if let (Some(file), Some((start_code, start_in_vector))) = (discovery, discovery_origin)
                     && dol.text_range(code_address, 4).is_ok()
                 {
-                    let word = if start_in_vector {
-                        bus.0.ram.read(start_pc, 4)
-                    } else {
-                        dol.text_range(start_code, 4)
-                            .ok()
-                            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
-                    };
+                    let word = dol.text_range(start_code, 4)
+                        .ok().filter(|_| !start_in_vector)
+                        .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+                        .or_else(|| bus.0.ram.read(start_pc, 4));
                     if word.is_some_and(|word| word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 50 | 528)) {
                         std::fs::write(file, format!("{code_address:08x}\n"))?;
                     }
                 }
                 format!("untranslated PC {address:#010x}")
             }
+            Exit::StaleLinkedText(address) => format!("linked text changed at PC {address:#010x}"),
             Exit::Unsupported { word, .. } => format!("unsupported opcode {word:#010x}"),
             Exit::Memory { address, bytes, .. } => {
                 format!("unhandled memory access at {address:#010x} ({bytes} bytes)")
@@ -345,7 +354,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if trace_limit != 0 {
             report_trace(&state, &recent);
         }
-        report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
+        report_devices(&mut bus, started, timing.as_ref(), &output)?;
         return Ok(());
     }
     println!(
@@ -355,7 +364,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if trace_limit != 0 {
         report_trace(&state, &recent);
     }
-    report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
+    report_devices(&mut bus, started, timing.as_ref(), &output)?;
     Ok(())
 }
 
@@ -368,7 +377,7 @@ fn report_devices(
     bus: &mut System,
     started: Instant,
     timing: Option<&TimingRecorder>,
-    frame_bmp: Option<&OsStr>,
+    output: &CapturePaths<'_>,
 ) -> io::Result<()> {
     let elapsed = started.elapsed();
     if let Some(timing) = timing {
@@ -378,6 +387,9 @@ fn report_devices(
     }
     report_audio(bus);
     report_dsp_dma(&bus.0);
+    if let Some(directory) = output.linked_text {
+        report_linked_text(&bus.0, directory)?;
+    }
     let bluetooth = bus.0.wii_bluetooth_diagnostics();
     println!(
         "Wii Bluetooth: {} HCI commands, {} accepted links, {} connection events delivered, {} ready HID links, {} HID input reports delivered ({} controller samples), {} HID output reports processed",
@@ -392,6 +404,12 @@ fn report_devices(
         "Wii L2CAP signaling: {} packets delivered to guest, {} accepted from guest, {} rejected from guest",
         bluetooth.l2cap_signals_delivered, bluetooth.l2cap_signals_received, bluetooth.l2cap_signals_rejected,
     );
+    if let Some(response) = bluetooth.last_l2cap_connect_response {
+        println!(
+            "Last Wii L2CAP Connect Response: destination CID {:#06x}, source CID {:#06x}, result {:#06x}, status {:#06x}",
+            response.destination_cid, response.source_cid, response.result, response.status,
+        );
+    }
     if let Some(activity) = bus.0.gx_activity() {
         println!(
             "GX activity: {} display copies, {} accepted draw packets out of {}, {} vertices submitted",
@@ -404,14 +422,14 @@ fn report_devices(
         .or_else(|| bus.0.capture_gx_copy_rgba(&mut rgba).map(|size| ("Latest GX copy", size)));
     if let Some((source, (width, height))) = image {
         report_image(source, width, height, &rgba);
-        if let Some(path) = frame_bmp {
+        if let Some(path) = output.frame_bmp {
             let file = std::fs::File::create_new(path)?;
             let mut output = io::BufWriter::new(file);
             write_bmp(&mut output, width, height, &rgba)?;
             output.flush()?;
             println!("Saved {source} to {}", std::path::Path::new(path).display());
         }
-    } else if frame_bmp.is_some() {
+    } else if output.frame_bmp.is_some() {
         println!("No frame available to save");
     }
     if let Some(buffer) = bus.0.latest_gx_display() {
@@ -440,6 +458,30 @@ fn report_devices(
     let output = bus.0.take_debug_uart_output();
     if !output.is_empty() {
         println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
+    }
+    Ok(())
+}
+
+fn report_linked_text(machine: &BootMachine, directory: &std::path::Path) -> io::Result<()> {
+    let sections = match mp8_disc::rel::linked_text(&machine.ram) {
+        Ok(sections) => sections,
+        Err(error) => {
+            println!("Unable to capture linked Wii module text: {error}");
+            return Ok(());
+        }
+    };
+    if sections.is_empty() {
+        println!("No linked Wii module text was present to capture");
+        return Ok(());
+    }
+    std::fs::create_dir(directory)?;
+    for section in sections {
+        let name = format!("module-{:08x}-section-{}-{:08x}.bin", section.module_id,
+            section.section_index, section.address);
+        let mut file = std::fs::File::create_new(directory.join(&name))?;
+        file.write_all(section.bytes)?;
+        println!("Captured {} linked bytes at {:#010x} in {}", section.bytes.len(),
+            section.address, directory.join(name).display());
     }
     Ok(())
 }
@@ -503,6 +545,19 @@ fn report_dsp_dma(machine: &BootMachine) {
     let Some(report) = machine.dsp_dma_writeback_report() else {
         return;
     };
+    let samples = report.sample_reads();
+    println!(
+        "DSP sample accelerator: {} reads ({} nonzero, {} stopped, {} faulted), {} reads in other formats",
+        samples.reads, samples.nonzero, samples.stopped, samples.faults,
+        report.unlisted_sample_format_reads(),
+    );
+    for (format, samples) in report.sample_formats() {
+        println!(
+            "DSP accelerator format {format:#06x}: {} reads ({} nonzero, {} stopped, {} faulted), first PC {:04x?}, first nonzero PC {:04x?}",
+            samples.reads, samples.nonzero, samples.stopped, samples.faults,
+            samples.first_pc, samples.first_nonzero_pc,
+        );
+    }
     println!(
         "DSP DMA writebacks in current program: {} transfers, {} bytes, {} nonzero 16-bit words",
         report.total_transfers, report.total_bytes, report.total_nonzero_words,

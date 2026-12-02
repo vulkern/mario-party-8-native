@@ -2,7 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use wii_ppc_rust::{Error, translate, translate_dol, translate_dol_all_text};
+use wii_ppc_rust::{
+    Error, translate, translate_dol, translate_dol_all_text, translate_dol_linked_text,
+};
 
 const BASE: u32 = 0x8000_4000;
 
@@ -116,6 +118,113 @@ fn all_text_includes_unreferenced_regions_and_excludes_data() {
     assert_eq!(
         translate_dol_all_text(&dol, &[]),
         Err(Error::OverlappingText(BASE))
+    );
+}
+
+#[test]
+fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
+    let path = std::env::temp_dir().join(format!(
+        "wii-ppc-linked-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    fs::create_dir(&path).unwrap();
+    let fixture = Fixture(path);
+    let mut image = vec![0; 0x100];
+    for (offset, value) in [
+        (0, 0x100),
+        (0x48, BASE),
+        (0x90, 16),
+        (0xd8, 0xc000_6000),
+        (0xdc, 4),
+        (0xe0, BASE),
+    ] {
+        image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    image.extend(encode(&[
+        0x4800_1001, // bl to the linked section
+        d(14, 3, 3, 1),
+        0x4800_1000, // branch to linked text including an unsupported opcode
+        0x4e80_0020, // otherwise unreachable DOL return thunk called from the linked section
+    ]));
+    let dol = mp8_disc::loader::Dol::parse(&image).unwrap();
+    let section = encode(&[d(14, 3, 0, 41), 0x4bff_f008, 0x4400_0000]);
+    let base = BASE + 0x1000;
+    for (address, expected) in [
+        (BASE, Error::OverlappingLinkedText(BASE)),
+        (0x8000_6000, Error::OverlappingLinkedText(0x8000_6000)),
+        (0xcc00_5000, Error::InvalidLinkedText(0xcc00_5000)),
+        (base + 2, Error::InvalidLinkedText(base + 2)),
+    ] {
+        assert_eq!(
+            translate_dol_linked_text(&dol, &[], &[(address, &section)]),
+            Err(expected)
+        );
+    }
+    assert_eq!(
+        translate_dol_linked_text(&dol, &[], &[(base + 4, &section), (base, &section)]),
+        Err(Error::OverlappingLinkedText(base + 4))
+    );
+    let generated = translate_dol_linked_text(&dol, &[], &[(base, &section)]).unwrap();
+    fs::write(fixture.0.join("generated.rs"), generated).unwrap();
+    let harness = fixture.0.join("harness.rs");
+    fs::write(
+        &harness,
+        r#"
+mod generated;
+use generated::{Bus, Exit, State, run_with_bus_remaining};
+
+struct Memory([u32; 3]);
+impl Bus for Memory {
+    fn read(&mut self, address: u32, width: u8) -> Option<u32> {
+        (width == 4).then_some(())?;
+        self.0.get((address.checked_sub(0x8000_5000)? / 4) as usize).copied()
+    }
+    fn write(&mut self, _: u32, _: u8, _: u32) -> bool { false }
+}
+fn main() {
+    let initial = || State { pc: 0x8000_4000, ..State::default() };
+    let mut state = initial();
+    let mut memory = Memory([0x3860_0029, 0x4bff_f008, 0x4400_0000]);
+    let mut budget = 7;
+    assert_eq!(run_with_bus_remaining(&mut state, &mut memory, &mut budget),
+        Exit::Unsupported { pc: 0x8000_5008, word: 0x4400_0000 });
+    assert_eq!((state.r[3], budget), (42, 1));
+
+    let mut state = initial();
+    memory.0[0] = 0x3860_0028;
+    budget = 7;
+    assert_eq!(run_with_bus_remaining(&mut state, &mut memory, &mut budget),
+        Exit::StaleLinkedText(0x8000_5000));
+    assert_eq!((state.r[3], budget), (0, 6));
+}
+"#,
+    )
+    .unwrap();
+    let executable = fixture
+        .0
+        .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = Command::new(rustc)
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(harness)
+        .arg("-o")
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let execution = Command::new(executable).output().unwrap();
+    assert!(
+        execution.status.success(),
+        "{}",
+        String::from_utf8_lossy(&execution.stderr)
     );
 }
 

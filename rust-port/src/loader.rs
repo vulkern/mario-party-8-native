@@ -114,6 +114,22 @@ impl<'a> Dol<'a> {
             .map(|section| (section.address, section.size as usize))
     }
 
+    /// Whether a range overlaps initialized sections or BSS, including aliases.
+    pub fn overlaps_loaded_memory(&self, address: u32, size: u32) -> bool {
+        let start = u64::from(address & 0x3fff_ffff);
+        let end = start + u64::from(size);
+        size != 0
+            && self
+                .sections
+                .iter()
+                .map(|section| (section.address, section.size))
+                .chain([self.bss])
+                .any(|(address, size)| {
+                    let section_start = u64::from(address & 0x3fff_ffff);
+                    size != 0 && start < section_start + u64::from(size) && section_start < end
+                })
+    }
+
     /// Return an instruction range backed by a single DOL text section.
     pub fn text_range(&self, address: u32, size: usize) -> io::Result<&'a [u8]> {
         if size == 0 || address & 3 != 0 || size & 3 != 0 {

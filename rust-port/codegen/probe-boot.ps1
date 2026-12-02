@@ -6,10 +6,12 @@ param(
     [ValidateRange(1, 64)]
     [int] $PpcQuantum = 1,
     [string[]] $Root = @(),
+    [System.Collections.IDictionary] $LinkedText,
     [string] $FontDirectory,
     [string] $DiscPath,
     [string] $SaveDirectory,
     [string] $FrameDumpDirectory,
+    [string] $LinkedTextDumpDirectory,
     [ValidateRange(1, 4)]
     [int[]] $VirtualRemoteSlot = @(),
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
@@ -34,6 +36,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $dol = (Get-Item -LiteralPath $DolPath).FullName
+$linkedArgs = @()
+if ($LinkedText.Count) {
+    if ($TranslateAllText) { throw '-LinkedText currently uses reachable DOL translation.' }
+    foreach ($entry in $LinkedText.GetEnumerator()) {
+        $section = Get-Item -LiteralPath ([string] $entry.Value)
+        if ($section.PSIsContainer) { throw 'A linked text snapshot must be a binary file.' }
+        $linkedArgs += '--section', ([string] $entry.Key), $section.FullName
+    }
+}
 $probeArgs = @()
 if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
@@ -64,10 +75,16 @@ if ($PlayAudio) {
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $runId = [Guid]::NewGuid().ToString('N')
+if ($LinkedTextDumpDirectory) {
+    $directory = Get-Item -LiteralPath $LinkedTextDumpDirectory
+    if (!$directory.PSIsContainer) { throw 'The linked text dump destination must be a directory.' }
+    $probeArgs += '--linked-text-dump', (Join-Path $directory.FullName "rel-$runId")
+}
 $buildName = $runId
 if ($ReuseBuild) {
     $buildName = 'dol-' + (Get-FileHash -LiteralPath $dol -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($TranslateAllText) { $buildName += '-all-text' }
+    if ($linkedArgs.Count) { $buildName += '-linked-text' }
 }
 $work = Join-Path $probeRoot $buildName
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -77,7 +94,8 @@ try {
     Write-Host "Local Rust boot probe: $work"
 
     $codegen = Join-Path $PSScriptRoot 'Cargo.toml'
-    $translationMode = if ($TranslateAllText) { '--dol-all-text' } else { '--dol-entry' }
+    $translationMode = if ($linkedArgs.Count) { '--dol-linked-text' }
+        elseif ($TranslateAllText) { '--dol-all-text' } else { '--dol-entry' }
     $codegenTarget = Join-Path $probeRoot 'codegen-target'
     $manifest = Join-Path $work 'Cargo.toml'
     $manifestText = @'
@@ -133,7 +151,7 @@ mp8-disc = { path = "../../../rust-port" }
     $roots = @($roots | ForEach-Object { [Convert]::ToUInt32(($_ -replace '^0x', ''), 16).ToString('x8') } | Sort-Object -Unique)
     for ($pass = 0; $pass -le $DiscoveryPasses; $pass++) {
         $outputPath = if ($ReuseBuild) { Join-Path $work 'candidate.rs' } else { $generated }
-        cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- $translationMode $dol $outputPath @roots
+        cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- $translationMode $dol $outputPath @roots @linkedArgs
         if ($LASTEXITCODE -ne 0) { throw "DOL translation failed ($LASTEXITCODE)." }
         if ($ReuseBuild) {
             if ((Test-Path -LiteralPath $generated) -and

@@ -49,6 +49,8 @@ impl State {
 pub enum Exit {
     /// The next address is outside this module's translated code.
     Outside(u32),
+    /// A relocated instruction no longer matches the compiled snapshot.
+    StaleLinkedText(u32),
     /// An instruction at a discovered address is not modeled yet.
     Unsupported {
         pc: u32,
@@ -135,6 +137,10 @@ pub trait Bus {
 
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
+
+    fn fetch_instruction(&mut self, address: u32) -> Option<u32> {
+        self.read(address, 4)
+    }
 
     fn read_wide(&mut self, address: u32, bytes: u8) -> Option<u64> {
         if bytes > 4 {

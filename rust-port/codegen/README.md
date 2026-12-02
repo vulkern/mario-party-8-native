@@ -34,6 +34,13 @@ Use `-TranslateAllText` to compile every aligned instruction in initialized
 DOL text when an indirect call has no statically discovered target. This can
 increase build time and uses a separate reusable cache. Unsupported opcodes
 still stop at their guest address if executed.
+Use `-LinkedTextDumpDirectory ./captures` to capture executable REL sections
+from the guest's module queue at a probe stop. The log prints each file and its
+guest address. Pass those relocated sections to a later build with
+`-LinkedText @{ '80778600' = './captures/path-to-section.bin' }`, using the
+addresses recorded in your own run. The game's OSLink code still loads and
+relocates the module. The generated Rust checks each linked instruction against
+guest RAM and stops if the bytes differ. Keep these game-code captures local.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
 The GX summary counts complete draw packets, packets accepted by the renderer,
 and display copies. An accepted packet can still be culled or masked.

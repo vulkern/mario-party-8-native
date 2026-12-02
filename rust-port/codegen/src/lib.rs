@@ -17,6 +17,8 @@ pub enum Error {
     RootOutsideText(u32),
     InvalidTextSection(u32),
     OverlappingText(u32),
+    InvalidLinkedText(u32),
+    OverlappingLinkedText(u32),
     Unsupported { address: u32, word: u32 },
 }
 
@@ -42,6 +44,15 @@ impl fmt::Display for Error {
             }
             Self::OverlappingText(address) => {
                 write!(formatter, "overlapping DOL text section at {address:#010x}")
+            }
+            Self::InvalidLinkedText(address) => {
+                write!(formatter, "invalid linked text range at {address:#010x}")
+            }
+            Self::OverlappingLinkedText(address) => {
+                write!(
+                    formatter,
+                    "linked text overlaps other executable or DOL memory at {address:#010x}"
+                )
             }
             Self::Unsupported { address, word } => {
                 write!(
@@ -91,6 +102,79 @@ pub fn translate(bytes: &[u8], base: u32) -> Result<String, Error> {
 /// initialized virtual method tables contribute their targets automatically.
 /// Other indirect targets can be added as roots.
 pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
+    let code = reachable_dol_code(dol, roots)?;
+    paged_source(
+        code.into_iter()
+            .map(|(pc, instruction)| Ok((pc, instruction, None))),
+    )
+}
+
+/// Translate relocated PowerPC sections at their observed guest addresses.
+/// The guest linker owns mapping and relocations. Every compiled linked word
+/// is verified against guest instruction memory when executed.
+pub fn translate_dol_linked_text(
+    dol: &Dol<'_>,
+    roots: &[u32],
+    sections: &[(u32, &[u8])],
+) -> Result<String, Error> {
+    let mut sections = sections.to_vec();
+    sections.sort_unstable_by_key(|&(base, _)| base);
+    let mut prior_end = 0;
+    for &(base, bytes) in &sections {
+        let size = u32::try_from(bytes.len()).map_err(|_| Error::InvalidLinkedText(base))?;
+        let end = base
+            .checked_add(size)
+            .ok_or(Error::InvalidLinkedText(base))?;
+        if size == 0
+            || (base | size) & 3 != 0
+            || ![(0x8000_0000, 0x8180_0000), (0x9000_0000, 0x9400_0000)]
+                .into_iter()
+                .any(|(start, limit)| base >= start && end <= limit)
+        {
+            return Err(Error::InvalidLinkedText(base));
+        }
+        if base < prior_end || dol.overlaps_loaded_memory(base, size) {
+            return Err(Error::OverlappingLinkedText(base));
+        }
+        prior_end = end;
+    }
+    let mut dol_roots: BTreeSet<_> = roots.iter().copied().collect();
+    let mut code = BTreeMap::new();
+    for (base, bytes) in sections {
+        for (index, bytes) in bytes.chunks_exact(4).enumerate() {
+            let pc = base + (index * 4) as u32;
+            let word = u32::from_be_bytes(bytes.try_into().unwrap());
+            let target = match word >> 26 {
+                16 => Some(branch_target(pc, word, 0xfffc, 16)),
+                18 => Some(branch_target(pc, word, 0x03ff_fffc, 26)),
+                _ => None,
+            };
+            if let Some(target) = target
+                && dol.text_range(target, 4).is_ok()
+            {
+                dol_roots.insert(target);
+            }
+            code.insert(pc, (compile_instruction(pc, word)?, Some(word)));
+        }
+    }
+    let dol_roots: Vec<_> = dol_roots.into_iter().collect();
+    code.extend(
+        reachable_dol_code(dol, &dol_roots)?
+            .into_iter()
+            .map(|(pc, instruction)| (pc, (instruction, None))),
+    );
+    paged_source(
+        code.into_iter()
+            .map(|(pc, (instruction, expected))| Ok((pc, instruction, expected))),
+    )
+}
+
+type InstructionBody = Result<(String, bool), u32>;
+
+fn reachable_dol_code(
+    dol: &Dol<'_>,
+    roots: &[u32],
+) -> Result<BTreeMap<u32, InstructionBody>, Error> {
     let mut pending: BTreeSet<u32> = roots.iter().copied().chain([dol.entry()]).collect();
     for &address in &pending {
         if dol.text_range(address, 4).is_err() {
@@ -155,7 +239,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
         }
     }
 
-    paged_source(code.into_iter().map(Ok))
+    Ok(code)
 }
 
 /// Translate every whole instruction in the DOL's executable sections.
@@ -189,18 +273,22 @@ pub fn translate_dol_all_text(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Er
             .map(move |(index, bytes)| {
                 let address = start + (index * 4) as u32;
                 let instruction = u32::from_be_bytes(bytes.try_into().unwrap());
-                let mut body = String::new();
-                match emit(&mut body, address, instruction) {
-                    Ok(falls_through) => Ok((address, Ok((body, falls_through)))),
-                    Err(Error::Unsupported { .. }) => Ok((address, Err(instruction))),
-                    Err(error) => Err(error),
-                }
+                Ok((address, compile_instruction(address, instruction)?, None))
             })
     });
     paged_source(code)
 }
 
-type CompiledInstruction = (u32, Result<(String, bool), u32>);
+fn compile_instruction(address: u32, word: u32) -> Result<InstructionBody, Error> {
+    let mut body = String::new();
+    match emit(&mut body, address, word) {
+        Ok(falls_through) => Ok(Ok((body, falls_through))),
+        Err(Error::Unsupported { .. }) => Ok(Err(word)),
+        Err(error) => Err(error),
+    }
+}
+
+type CompiledInstruction = (u32, InstructionBody, Option<u32>);
 
 fn paged_source(
     code: impl IntoIterator<Item = Result<CompiledInstruction, Error>>,
@@ -210,7 +298,7 @@ fn paged_source(
     let mut source = module_header();
     let mut pages = Vec::new();
     for entry in code {
-        let (address, instruction) = entry?;
+        let (address, instruction, expected) = entry?;
         let page = address >> PAGE_SHIFT;
         if pages.last() != Some(&page) {
             if !pages.is_empty() {
@@ -219,10 +307,11 @@ fn paged_source(
             pages.push(page);
             writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{\n    let mut checked_address = Some(first_address);\n    loop {{\n        let code_address = if let Some(address) = checked_address.take() {{\n            address\n        }} else {{\n            state.poll_async_exceptions(bus, *budget);\n            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n            state.code_address(bus)\n        }};\n        match code_address {{").unwrap();
         }
+        write_arm_start(&mut source, address, expected);
         match instruction {
-            Ok((body, falls_through)) => write_arm(&mut source, address, &body, falls_through),
+            Ok((body, falls_through)) => write_arm_body(&mut source, &body, falls_through),
             Err(word) => {
-                writeln!(source, "            {address:#010x} => {{\n                if *budget == 0 {{ return Exit::Budget; }}\n                return Exit::Unsupported {{ pc: state.pc, word: {word:#010x} }};\n            }}").unwrap();
+                writeln!(source, "                return Exit::Unsupported {{ pc: state.pc, word: {word:#010x} }};\n            }}").unwrap();
             }
         }
     }
@@ -295,9 +384,21 @@ fn write_exception_dispatch(source: &mut String, boundary_already_polled: bool) 
 }
 
 fn write_arm(source: &mut String, address: u32, body: &str, falls_through: bool) {
+    write_arm_start(source, address, None);
+    write_arm_body(source, body, falls_through);
+}
+
+fn write_arm_start(source: &mut String, address: u32, expected: Option<u32>) {
     writeln!(source,
-        "            {address:#010x} => {{\n                if *budget == 0 {{ return Exit::Budget; }}\n                *budget -= 1;"
+        "            {address:#010x} => {{\n                if *budget == 0 {{ return Exit::Budget; }}"
     ).unwrap();
+    if let Some(word) = expected {
+        writeln!(source, "                if bus.fetch_instruction({address:#010x}) != Some({word:#010x}) {{ return Exit::StaleLinkedText(state.pc); }}").unwrap();
+    }
+}
+
+fn write_arm_body(source: &mut String, body: &str, falls_through: bool) {
+    source.push_str("                *budget -= 1;\n");
     source.push_str(body);
     if falls_through {
         source.push_str("                state.pc = state.pc.wrapping_add(4);\n");

@@ -29,6 +29,7 @@ pub mod performance_report;
 mod pixel_engine;
 mod processor_interface;
 pub mod recipes;
+pub mod rel;
 mod serial_interface;
 pub mod settings;
 mod sysconf;
@@ -36,8 +37,8 @@ pub mod video;
 mod video_interface;
 pub mod wii_bluetooth;
 pub mod wii_bluetooth_acl;
-pub mod wii_remote_reports;
 mod wii_remote_identity;
+pub mod wii_remote_reports;
 
 pub use nand_save::SaveError;
 
