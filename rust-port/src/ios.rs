@@ -1537,6 +1537,10 @@ mod tests {
             INVALID
         );
         assert_eq!(machine.ram.read(interrupt_request, 4), Some(IOCTLV));
+        assert_eq!(
+            machine.wii_bluetooth_diagnostics().l2cap_signals_rejected,
+            1
+        );
 
         let short = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 8);
         machine.ram.dma_bytes(0x1c00, 32).unwrap().fill(0xcc);
@@ -1573,6 +1577,15 @@ mod tests {
             &[
                 0, 0x21, 16, 0, 12, 0, 1, 0, 4, 2, 8, 0, 0x50, 0, 0, 0, 1, 2, 0x4f, 1
             ]
+        );
+        let signaling = machine.wii_bluetooth_diagnostics();
+        assert_eq!(
+            (
+                signaling.l2cap_signals_delivered,
+                signaling.l2cap_signals_received,
+                signaling.l2cap_signals_rejected
+            ),
+            (2, 2, 1)
         );
 
         let submit_signal = |machine: &mut BootMachine, payload: &[u8], expected: i32| {
@@ -1956,6 +1969,52 @@ mod tests {
                 Some(event)
             );
         }
+
+        let packet_type = bluetooth_control(&mut machine.ram, bt, &[0x0f, 4, 4, 2, 1, 0x18, 0xcc]);
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &packet_type), 7);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 6).unwrap(),
+            &[0x0f, 4, 0, 1, 0x0f, 4]
+        );
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 7);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 7).unwrap(),
+            &[0x1d, 5, 0, 2, 1, 0x18, 0xcc]
+        );
+
+        let policy = bluetooth_control(&mut machine.ram, bt, &[0x0d, 8, 4, 2, 1, 5, 0]);
+        let bulk_request = 0x1840;
+        let bulk_in = bluetooth_acl_in(&mut machine.ram, bt, 0x1c00, 32);
+        send_ipc(&mut machine, bulk_request, &bulk_in);
+        send_ipc(&mut machine, ctrl_request, &policy);
+        assert_eq!(read_ipc_reply(&mut machine, bulk_request, IOCTLV), 16);
+        assert_eq!(
+            machine.ram.read_bytes(0x1c00, 16).unwrap(),
+            &[2, 0x21, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 0x11, 0, 0x40, 0]
+        );
+        assert_eq!(read_ipc_reply(&mut machine, ctrl_request, IOCTLV), 7);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 8);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 8).unwrap(),
+            &[0x0e, 6, 1, 0x0d, 8, 0, 2, 1]
+        );
+        assert_eq!(
+            machine.wii_bluetooth_diagnostics().l2cap_signals_delivered,
+            1
+        );
+        assert_eq!(
+            machine.wii_bluetooth_diagnostics().l2cap_signals_received,
+            0
+        );
+
+        let timeout = bluetooth_control(&mut machine.ram, bt, &[0x37, 0x0c, 4, 2, 1, 0x80, 0x0c]);
+        assert_eq!(submit_ipc(&mut machine, ctrl_request, &timeout), 7);
+        assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 8);
+        assert_eq!(
+            machine.ram.read_bytes(event_buffer, 8).unwrap(),
+            &[0x0e, 6, 1, 0x37, 0x0c, 0, 2, 1]
+        );
 
         send_ipc(&mut machine, irq_request, &interrupt);
         assert!(machine.set_wii_remote_enabled(2, false));

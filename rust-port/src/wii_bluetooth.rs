@@ -24,6 +24,7 @@ use l2cap::{CONTROL_CID, HidChannels, INTERRUPT_CID, OutgoingSignal, SIGNALING_C
 const RESET: u16 = 0x0c03;
 const DISCONNECT: u16 = 0x0406;
 const ACCEPT_CONNECTION: u16 = 0x0409;
+const CHANGE_CONNECTION_PACKET_TYPE: u16 = 0x040f;
 const REMOTE_NAME_REQUEST: u16 = 0x0419;
 const READ_REMOTE_FEATURES: u16 = 0x041b;
 const READ_REMOTE_VERSION: u16 = 0x041d;
@@ -42,6 +43,8 @@ const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 const READ_CLASS_OF_DEVICE: u16 = 0x0c23;
 const WRITE_CLASS_OF_DEVICE: u16 = 0x0c24;
 const HOST_BUFFER_SIZE: u16 = 0x0c33;
+const READ_LINK_SUPERVISION_TIMEOUT: u16 = 0x0c36;
+const WRITE_LINK_SUPERVISION_TIMEOUT: u16 = 0x0c37;
 const READ_INQUIRY_SCAN_TYPE: u16 = 0x0c42;
 const WRITE_INQUIRY_SCAN_TYPE: u16 = 0x0c43;
 const READ_INQUIRY_MODE: u16 = 0x0c44;
@@ -63,10 +66,12 @@ const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
 const REMOTE_VERSION_COMPLETE: u8 = 0x0c;
 const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
 const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
+const CONNECTION_PACKET_TYPE_CHANGED: u8 = 0x1d;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
 const MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
+const COMMAND_DISALLOWED: u8 = 0x0c;
 const UNSUPPORTED_PARAMETER: u8 = 0x11;
 const INVALID_COMMAND_PARAMETERS: u8 = 0x12;
 const REMOTE_USER_TERMINATED: u8 = 0x13;
@@ -81,6 +86,8 @@ const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
 const DEFAULT_PAGE_TIMEOUT: u16 = 0x2000; // BR/EDR slots of 625 microseconds.
 const ACL_LINK: u8 = 1;
+const ACL_PACKET_TYPE_MASK: u16 = 0xff1e;
+const DEFAULT_LINK_SUPERVISION_TIMEOUT: u16 = 0x7d00;
 const FIRST_REMOTE_HANDLE: u16 = 0x100;
 const LINK_POLICY_MASK: u16 = 0x000f;
 const MAX_HID_REPLIES: usize = 16;
@@ -126,6 +133,12 @@ pub struct WiiBluetoothDiagnostics {
     pub hid_sample_reports_delivered: u64,
     /// Wii output reports accepted by the HID report codec.
     pub hid_output_reports_processed: u64,
+    /// L2CAP signaling packets delivered to the guest over bulk IN.
+    pub l2cap_signals_delivered: u64,
+    /// Guest L2CAP signaling packets accepted from bulk OUT.
+    pub l2cap_signals_received: u64,
+    /// Guest L2CAP signaling packets rejected after basic ACL framing.
+    pub l2cap_signals_rejected: u64,
     /// Fully framed HCI commands taken by the adapter, including unsupported ones.
     pub hci_commands_received: u64,
     /// Virtual links currently established in the adapter.
@@ -232,10 +245,25 @@ enum RemoteLink {
     GuestDisconnected,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct LinkData {
     policy: u16,
+    packet_types: u16,
+    supervision_timeout: u16,
+    local_peripheral: bool,
     hid_channels: HidChannels,
+}
+
+impl Default for LinkData {
+    fn default() -> Self {
+        Self {
+            policy: 0,
+            packet_types: 0,
+            supervision_timeout: DEFAULT_LINK_SUPERVISION_TIMEOUT,
+            local_peripheral: false,
+            hid_channels: HidChannels::default(),
+        }
+    }
 }
 
 struct ControllerConfig {
@@ -404,6 +432,11 @@ impl WiiBluetooth {
         match opcode {
             DISCONNECT => self.disconnect(parameters),
             ACCEPT_CONNECTION => self.accept_connection(parameters),
+            CHANGE_CONNECTION_PACKET_TYPE => self.change_packet_type(parameters),
+            READ_LINK_SUPERVISION_TIMEOUT | WRITE_LINK_SUPERVISION_TIMEOUT => {
+                let event = self.link_supervision_timeout(opcode, parameters);
+                self.events.push_back(event);
+            }
             REMOTE_NAME_REQUEST | READ_REMOTE_FEATURES | READ_REMOTE_VERSION
             | READ_CLOCK_OFFSET => {
                 let result = if opcode == REMOTE_NAME_REQUEST {
@@ -569,6 +602,68 @@ impl WiiBluetooth {
         (self.links.get(slot) == Some(&RemoteLink::Connected)).then_some(slot)
     }
 
+    fn change_packet_type(&mut self, parameters: &[u8]) {
+        let result = self.configure_packet_type(parameters);
+        let status = result.as_ref().err().copied().unwrap_or(SUCCESS);
+        self.events.push_back(HciEvent::command_status(
+            CHANGE_CONNECTION_PACKET_TYPE,
+            status,
+        ));
+        if let Ok(event) = result {
+            self.events.push_back(event);
+        }
+    }
+
+    fn configure_packet_type(&mut self, parameters: &[u8]) -> Result<HciEvent, u8> {
+        let [low, high, packet_low, packet_high] = *parameters else {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        };
+        let handle = u16::from_le_bytes([low, high]);
+        let packet_types = u16::from_le_bytes([packet_low, packet_high]);
+        if handle > 0x0eff || packet_types & !ACL_PACKET_TYPE_MASK != 0 {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        }
+        let slot = self.lookup_link(handle).ok_or(UNKNOWN_CONNECTION)?;
+        // Preserve the guest's ACL link policy. The virtual link carries HCI
+        // data directly and does not select physical baseband packet formats.
+        self.link_data[slot].packet_types = packet_types;
+        Ok(HciEvent::from_payload(
+            CONNECTION_PACKET_TYPE_CHANGED,
+            &[SUCCESS, low, high, packet_low, packet_high],
+            EventKind::Other,
+        ))
+    }
+
+    fn link_supervision_timeout(&mut self, opcode: u16, parameters: &[u8]) -> HciEvent {
+        let Some((handle_bytes, settings)) = parameters.split_first_chunk::<2>() else {
+            return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, &[]);
+        };
+        let write = match (opcode, settings) {
+            (READ_LINK_SUPERVISION_TIMEOUT, []) => None,
+            (WRITE_LINK_SUPERVISION_TIMEOUT, &[low, high]) => Some(u16::from_le_bytes([low, high])),
+            _ => return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, handle_bytes),
+        };
+        let handle = u16::from_le_bytes(*handle_bytes);
+        if handle > 0x0eff {
+            return HciEvent::complete(opcode, INVALID_COMMAND_PARAMETERS, handle_bytes);
+        }
+        let Some(slot) = self.lookup_link(handle) else {
+            return HciEvent::complete(opcode, UNKNOWN_CONNECTION, handle_bytes);
+        };
+        let link = &mut self.link_data[slot];
+        if let Some(timeout) = write {
+            if link.local_peripheral {
+                return HciEvent::complete(opcode, COMMAND_DISALLOWED, handle_bytes);
+            }
+            link.supervision_timeout = timeout;
+            HciEvent::complete(opcode, SUCCESS, handle_bytes)
+        } else {
+            let [low, high] = link.supervision_timeout.to_le_bytes();
+            let [handle_low, handle_high] = *handle_bytes;
+            HciEvent::complete(opcode, SUCCESS, &[handle_low, handle_high, low, high])
+        }
+    }
+
     fn remote_name(&self, parameters: &[u8]) -> Result<HciEvent, u8> {
         let Some((address, &[0..=2, 0, _, _])) = parameters.split_first_chunk::<6>() else {
             return Err(INVALID_COMMAND_PARAMETERS);
@@ -716,6 +811,8 @@ impl WiiBluetooth {
                 .acl_outgoing
                 .pop_front()
                 .expect("the front signal was encoded");
+            let count = &mut self.diagnostics.l2cap_signals_delivered;
+            *count = count.saturating_add(1);
             if let Some(signal) = self.link_data[slot].hid_channels.mark_sent(sent) {
                 self.acl_outgoing.push_back((slot, signal));
             }
@@ -793,11 +890,14 @@ impl WiiBluetooth {
                 if self.acl_outgoing.len() == MAX_ACL_SIGNALS {
                     return Err(AclSubmitError::EventQueueFull);
                 }
-                if let Some(signal) = self.link_data[slot]
-                    .hid_channels
-                    .receive(packet.payload)
-                    .map_err(|_| AclSubmitError::InvalidPacket)?
-                {
+                let Ok(signal) = self.link_data[slot].hid_channels.receive(packet.payload) else {
+                    let count = &mut self.diagnostics.l2cap_signals_rejected;
+                    *count = count.saturating_add(1);
+                    return Err(AclSubmitError::InvalidPacket);
+                };
+                let count = &mut self.diagnostics.l2cap_signals_received;
+                *count = count.saturating_add(1);
+                if let Some(signal) = signal {
                     self.acl_outgoing.push_back((slot, signal));
                 }
                 self.refresh_hid(slot);
@@ -891,7 +991,7 @@ impl WiiBluetooth {
     }
 
     fn accept_connection(&mut self, parameters: &[u8]) {
-        let Some((address, &[0 | 1])) = parameters.split_first_chunk::<6>() else {
+        let Some((address, &[role @ (0 | 1)])) = parameters.split_first_chunk::<6>() else {
             self.events.push_back(HciEvent::command_status(
                 ACCEPT_CONNECTION,
                 INVALID_COMMAND_PARAMETERS,
@@ -914,6 +1014,7 @@ impl WiiBluetooth {
         };
 
         self.links[slot] = RemoteLink::Connected;
+        self.link_data[slot].local_peripheral = role == 1;
         self.diagnostics.accepted_links = self.diagnostics.accepted_links.saturating_add(1);
         self.events
             .push_back(HciEvent::command_status(ACCEPT_CONNECTION, SUCCESS));
@@ -1010,6 +1111,70 @@ mod tests {
         expect_next_event(adapter, bytes);
         let mut output = [0; MAX_EVENT_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn link_settings_validate_acl_parameters_handles_and_local_role() {
+        let mut adapter = WiiBluetooth::default();
+        assert!(adapter.set_remote_enabled(0, true));
+        assert!(adapter.set_remote_enabled(1, true));
+        adapter.links[0] = RemoteLink::Connected;
+        adapter.links[1] = RemoteLink::AwaitingAccept;
+        assert_eq!(
+            adapter.submit_command(&[9, 4, 7, 1, 0, 0x1f, 0x19, 0, 1, 1]),
+            Ok(())
+        );
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 9, 4]);
+        expect_event(
+            &mut adapter,
+            &[3, 11, 0, 1, 1, 1, 0, 0x1f, 0x19, 0, 1, 1, 0],
+        );
+        let exchanges: &[(&[u8], &[u8])] = &[
+            (&[0x0f, 4, 2, 0, 1], &[0x0f, 4, 0x12, 1, 0x0f, 4]),
+            (&[0x0f, 4, 4, 0, 1, 0x20, 0], &[0x0f, 4, 0x12, 1, 0x0f, 4]),
+            (&[0x0f, 4, 4, 0, 0x0f, 0, 0], &[0x0f, 4, 0x12, 1, 0x0f, 4]),
+            (&[0x0f, 4, 4, 2, 1, 0x18, 0xcc], &[0x0f, 4, 2, 1, 0x0f, 4]),
+            (
+                &[0x36, 0x0c, 2, 0, 1],
+                &[0x0e, 8, 1, 0x36, 0x0c, 0, 0, 1, 0, 0x7d],
+            ),
+            (
+                &[0x37, 0x0c, 3, 0, 1, 0x80],
+                &[0x0e, 6, 1, 0x37, 0x0c, 0x12, 0, 1],
+            ),
+            (
+                &[0x37, 0x0c, 4, 2, 1, 0x80, 0x0c],
+                &[0x0e, 6, 1, 0x37, 0x0c, 2, 2, 1],
+            ),
+            (
+                &[0x37, 0x0c, 4, 1, 1, 0x80, 0x0c],
+                &[0x0e, 6, 1, 0x37, 0x0c, 0x0c, 1, 1],
+            ),
+            (
+                &[0x36, 0x0c, 2, 1, 1],
+                &[0x0e, 8, 1, 0x36, 0x0c, 0, 1, 1, 0, 0x7d],
+            ),
+            (
+                &[0x37, 0x0c, 4, 0, 1, 0, 0],
+                &[0x0e, 6, 1, 0x37, 0x0c, 0, 0, 1],
+            ),
+            (
+                &[0x36, 0x0c, 2, 0, 1],
+                &[0x0e, 8, 1, 0x36, 0x0c, 0, 0, 1, 0, 0],
+            ),
+        ];
+        for &(command, event) in exchanges {
+            assert_eq!(adapter.submit_command(command), Ok(()));
+            expect_event(&mut adapter, event);
+        }
+        assert_eq!(
+            adapter.submit_command(&[0x0f, 4, 4, 0, 1, 0x18, 0xcc]),
+            Ok(())
+        );
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 0x0f, 4]);
+        expect_event(&mut adapter, &[0x1d, 5, 0, 0, 1, 0x18, 0xcc]);
+        assert_eq!(adapter.link_data[0].packet_types, 0xcc18);
+        assert_eq!(adapter.link_data[1].packet_types, 0);
     }
 
     #[test]

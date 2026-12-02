@@ -365,6 +365,10 @@ fn report_devices(
     if !bluetooth.recent_hci_opcodes().is_empty() {
         println!("Recent Wii HCI opcodes {:04x?}", bluetooth.recent_hci_opcodes());
     }
+    println!(
+        "Wii L2CAP signaling: {} packets delivered to guest, {} accepted from guest, {} rejected from guest",
+        bluetooth.l2cap_signals_delivered, bluetooth.l2cap_signals_received, bluetooth.l2cap_signals_rejected,
+    );
     if let Some(activity) = bus.0.gx_activity() {
         println!(
             "GX activity: {} display copies, {} accepted draw packets out of {}, {} vertices submitted",
