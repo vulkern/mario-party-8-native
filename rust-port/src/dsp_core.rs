@@ -29,6 +29,7 @@ const DMA_DSP_ADDRESS: u16 = 0xffcd;
 const DMA_CPU_HIGH: u16 = 0xffce;
 const DMA_CPU_LOW: u16 = 0xffcf;
 const DMA_MASK: u16 = 0xffef;
+type ExtensionWrites = [Option<(usize, u16)>; 4];
 
 #[derive(Clone, Copy)]
 enum AddressStep {
@@ -277,6 +278,10 @@ impl DspCore {
                 );
                 self.apply_extension(writes);
             }
+            0x8000..=0x80ff | 0x8800..=0x88ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                self.apply_extension(writes);
+            }
             0x8100..=0x81ff | 0x8900..=0x89ff | 0xb100..=0xb1ff | 0xb900..=0xb9ff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let accumulator = &mut self.accumulators[usize::from((op >> 11) & 1)];
@@ -399,7 +404,7 @@ impl DspCore {
         opcode: u16,
         mail: &mut DspMailbox,
         ram: &mut WiiRam,
-    ) -> Result<[Option<(usize, u16)>; 2], DspFault> {
+    ) -> Result<ExtensionWrites, DspFault> {
         let extension = opcode as u8;
         let address_register = usize::from(extension & 3);
         let address = self.registers[address_register];
@@ -415,24 +420,61 @@ impl DspCore {
             ))
         };
         match extension {
-            0..=3 => Ok([None, None]),
+            0..=3 => Ok([None; 4]),
             0x20..=0x3f => {
                 let next = advance();
                 let value = self.read_register(0x1c + usize::from((extension >> 3) & 3));
                 self.write_data(pc, address, value, mail, ram)?;
-                Ok([None, next])
+                Ok([None, next, None, None])
             }
             0x40..=0x7f => {
                 let next = advance();
                 let destination = 0x18 + usize::from((extension >> 3) & 7);
                 let value = self.read_data(pc, address, mail)?;
-                Ok([Some((destination, value)), next])
+                Ok([Some((destination, value)), next, None, None])
+            }
+            0xc0..=0xff => {
+                let select = usize::from((extension >> 4) & 1);
+                let (source, first, second) = if address_register == 3 {
+                    (
+                        usize::from((extension >> 5) & 1),
+                        0x1a + select,
+                        0x18 + select,
+                    )
+                } else {
+                    (
+                        address_register,
+                        0x18 + usize::from((extension >> 5) & 1) * 2,
+                        0x19 + select * 2,
+                    )
+                };
+                let left_address = self.registers[source];
+                let ar3 = self.registers[3];
+                // The two read ports share the first address on the same 1 Kiword bank.
+                let right_address = if left_address >> 10 == ar3 >> 10 {
+                    left_address
+                } else {
+                    ar3
+                };
+                let left = self.read_data(pc, left_address, mail)?;
+                let right = self.read_data(pc, right_address, mail)?;
+                let next_ar3 = if extension & 8 == 0 {
+                    AddressStep::Increment
+                } else {
+                    AddressStep::Index
+                };
+                Ok([
+                    Some((first, left)),
+                    Some((second, right)),
+                    Some((source, self.advance_address(source, step))),
+                    Some((3, self.advance_address(3, next_ar3))),
+                ])
             }
             _ => Err(DspFault::Opcode { pc, opcode }),
         }
     }
 
-    fn apply_extension(&mut self, writes: [Option<(usize, u16)>; 2]) {
+    fn apply_extension(&mut self, writes: ExtensionWrites) {
         for (register, value) in writes.into_iter().flatten() {
             self.load_register(register, value);
         }
@@ -722,6 +764,39 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_dsp_reads_use_two_banks_and_step_both_addresses() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x80f1_80c1));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[1] = 0x250;
+        core.registers[3] = 0x252;
+        core.data[0x250] = 0x1001;
+        core.data[0x252] = 0x2002;
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(&core.registers[0x1a..0x1c], &[0x1001, 0x1001]);
+        assert_eq!(core.registers[1], 0x251);
+        assert_eq!(core.registers[3], 0x253);
+
+        core.registers[3] = 0x653;
+        core.data[0x251] = 0x3003;
+        core.data[0x653] = 0x4004;
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(&core.registers[0x18..0x1a], &[0x3003, 0x4004]);
+        assert_eq!(core.registers[1], 0x252);
+        assert_eq!(core.registers[3], 0x654);
+    }
 
     #[test]
     fn nested_calls_and_stack_register_reads_restore_the_return_address() {
