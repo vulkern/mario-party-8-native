@@ -33,6 +33,8 @@ param(
     [switch] $SoftwareGx,
     [switch] $MeasureFrames,
     [switch] $InstructionClock,
+    [ValidateRange(1, 64)]
+    [int] $CyclesPerStep = 1,
     [switch] $ProfilePpc,
     [switch] $TraceDspDma,
     [switch] $Present,
@@ -94,7 +96,9 @@ foreach ($address in $WatchWord) { $probeArgs += '--watch-word', $address }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
-if ($InstructionClock) { $probeArgs += '--clock', 'instruction' }
+if ($InstructionClock -or $PSBoundParameters.ContainsKey('CyclesPerStep')) {
+    $probeArgs += '--clock', "instruction:$CyclesPerStep"
+}
 if ($ProfilePpc) { $probeArgs += '--profile', 'ppc-pages' }
 if ($TraceDspDma) { $probeArgs += '--dsp-dma-trace', 'transfers' }
 if ($Present) {

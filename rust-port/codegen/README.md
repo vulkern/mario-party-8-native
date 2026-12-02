@@ -28,12 +28,14 @@ the recent PCs, link register, argument registers, and device state.
 Use `-WatchPc @('80004000', '80005000')` to log the first visit to each
 address and continue booting. Each line includes the step count, display copies,
 Bluetooth signaling and input counters, and the current argument registers.
-`-WatchWord @('800030c8')` also prints up to eight aligned guest RAM words at
-each watched address.
+`-WatchWord @('800030c8')` prints up to eight aligned guest RAM words when the
+probe stops and at any watched instruction addresses.
 Use `-InstructionClock` for a repeatable diagnostic run with one Wii time-base
-tick per twelve PowerPC instructions. This nominal schedule isolates game and
-device timing from host load. Frame timing reports still measure host elapsed
-time. Use the default clock for real-time output.
+tick per twelve PowerPC steps. Pass `-CyclesPerStep 12` to assign twelve nominal
+Broadway cycles per step, or one time-base tick. This diagnostic schedule
+isolates device timing from host load and uses a fixed cycle estimate. Frame
+timing reports still measure host elapsed time. Use the default clock for
+real-time output.
 `-ProfilePpc` samples the guest instruction address every 4,096 CPU steps and
 reports the eight most visited pages and instruction addresses. It helps locate a persistent startup loop
 when an interrupt handler happens to be running at the end of the test.
@@ -101,8 +103,9 @@ With `-DiscPath`, pass `-SaveDirectory` to enable persistent virtual NAND for
 the mounted title. Use an existing directory dedicated to the Rust probe.
 A boot replay with this option reads and writes the same per-title snapshot.
 Pass `-VirtualRemoteSlot @(1)` to exercise the virtual Wii Remote identity
-and Bluetooth connection for slot 1. Slots 1–4 are available. An enabled slot
-provides neutral controller reports before receiving host input. With `-Present`,
+and Bluetooth connection for slot 1. Slots 1–4 are available. After the game
+selects a report mode, an enabled slot provides neutral reports until it
+receives host input. With `-Present`,
 the first selected slot uses the focused window's buttons, pointer and shake key
 once the guest establishes the Bluetooth HID transport.
 The probe reports connection and HID counts and up to 16 recent HCI opcodes.

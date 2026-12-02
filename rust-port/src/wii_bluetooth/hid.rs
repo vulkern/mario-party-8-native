@@ -26,7 +26,11 @@ mod tests {
             buttons: 0x0800,
             ..Default::default()
         };
-        assert!(remote.poll(0, None, true).is_none());
+        assert!(remote.poll(0, Some(sample), true).is_none());
+        assert!(remote.stream.is_none());
+        remote
+            .receive(&[0xa2, 0x12, 0, 0x30], None, 0x51, Some(sample))
+            .unwrap();
         remote.poll(REPORT_TICKS - 1, Some(sample), true);
         assert!(remote.stream.is_none());
         remote.poll(REPORT_TICKS, Some(sample), true);
@@ -89,6 +93,7 @@ impl HidFrame {
 #[derive(Default)]
 pub(super) struct HidRemote {
     reports: RemoteReports,
+    report_mode_set: bool,
     next_report: u64,
     last_report: Option<RemoteReport>,
     pub(super) stream: Option<RemoteReport>,
@@ -134,6 +139,7 @@ impl HidRemote {
             (None, Err(_)) => return Err(()),
         };
         if changed_mode {
+            self.report_mode_set = true;
             // A mode change invalidates the unsent sample encoded in the old mode.
             self.stream = None;
             self.last_report = None;
@@ -154,7 +160,7 @@ impl HidRemote {
             return None;
         }
         self.next_report = now.saturating_add(REPORT_TICKS);
-        if let Some(sample) = sample {
+        if self.report_mode_set && let Some(sample) = sample {
             let report = self.reports.sample_report(&sample);
             // Sensor modes stream steadily even with the guest's continuous
             // flag clear. Wii pointer smoothing advances on incoming reports.

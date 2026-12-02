@@ -22,6 +22,7 @@ struct ProbeOutput<'a> {
     first_nonblack_bmp: Option<&'a OsStr>,
     linked_text: Option<&'a std::path::Path>,
     ppc_samples: Option<BTreeMap<u32, u64>>,
+    watch_words: BTreeSet<u32>,
 }
 
 const PPC_SAMPLE_STRIDE: u64 = 4096;
@@ -98,7 +99,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut discovery = None;
     let mut stop = None;
     let mut watch = BTreeSet::new();
-    let mut watch_words = BTreeSet::new();
     let mut trace_limit = None;
     let mut ppc_quantum = 1;
     let mut boot_from_disc = false;
@@ -106,7 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
-    let mut instruction_clock = false;
+    let mut instruction_cycles = None;
     let mut output = ProbeOutput::default();
     #[cfg(feature = "present")]
     let mut window_fps = None;
@@ -152,7 +152,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 measure_frames = true;
             }
             [flag, mode] if flag == "--clock" && mode == "instruction" => {
-                instruction_clock = true;
+                instruction_cycles = Some(1u64);
+            }
+            [flag, mode] if flag == "--clock" => {
+                let cycles = mode.to_str().and_then(|mode| mode.strip_prefix("instruction:"))
+                    .ok_or("expected instruction clock mode")?.parse::<u64>()?;
+                if !(1..=64).contains(&cycles) {
+                    return Err("instruction clock cycles per step must be between 1 and 64".into());
+                }
+                instruction_cycles = Some(cycles);
             }
             [flag, mode] if flag == "--profile" && mode == "ppc-pages" => {
                 output.ppc_samples = Some(BTreeMap::new());
@@ -179,8 +187,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             [flag, address] if flag == "--watch-word" => {
-                watch_words.insert(parse_word_address(address)?);
-                if watch_words.len() > 8 {
+                output.watch_words.insert(parse_word_address(address)?);
+                if output.watch_words.len() > 8 {
                     return Err("at most eight RAM words can be watched".into());
                 }
             }
@@ -205,15 +213,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    if !watch_words.is_empty() && watch.is_empty() {
-        return Err("--watch-word requires --watch-pc".into());
-    }
     if !boot_from_disc && !boot_arguments.is_empty() {
         return Err("--boot-argument requires --disc".into());
     }
-    if instruction_clock {
+    if let Some(cycles) = instruction_cycles {
         bus.0.set_probe_time_base(0);
-        println!("Using instruction clock (12 PowerPC instructions per Wii time-base tick)");
+        println!("Using instruction clock ({cycles} Broadway cycles per PowerPC step)");
     }
     #[cfg(feature = "audio-output")]
     let mut audio = play_audio.then(probe_audio::ProbeAudio::open_default).transpose()?;
@@ -251,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
     let mut recent = VecDeque::with_capacity(trace_limit);
-    let precise_observation = instruction_clock || capture_requested || output.first_nonblack_bmp.is_some()
+    let precise_observation = instruction_cycles.is_some() || capture_requested || output.first_nonblack_bmp.is_some()
         || discovery.is_some() || trace_limit != 0
         || !watch.is_empty();
     #[cfg(feature = "audio-output")]
@@ -263,10 +268,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut count = 0;
     while count < limit {
-        if instruction_clock {
+        if let Some(cycles) = instruction_cycles {
             // The Broadway CPU runs at twelve times the hardware time-base frequency.
-            // A nominal cycle per instruction gives a repeatable device schedule.
-            bus.0.set_probe_time_base(count / 12);
+            bus.0.set_probe_time_base(count.saturating_mul(cycles) / 12);
         }
         if count % 64 == 0 {
             bus.0.advance_dsp(8);
@@ -291,9 +295,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 state.lr,
                 &state.r[3..8],
             );
-            for &address in &watch_words {
-                println!("  Guest RAM {address:#010x}: {:08x?}", bus.0.ram.read(address, 4));
-            }
+            report_guest_words(&bus, &output.watch_words);
         }
         if stop == Some(start_pc) {
             println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");
@@ -415,8 +417,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         report_devices(&mut bus, started, timing.as_ref(), &output)?;
         return Ok(());
     }
-    if instruction_clock {
-        bus.0.set_probe_time_base(count / 12);
+    if let Some(cycles) = instruction_cycles {
+        bus.0.set_probe_time_base(count.saturating_mul(cycles) / 12);
     }
     println!(
         "Completed {limit} step calls; budget reached at PC {:#010x}",
@@ -435,6 +437,12 @@ fn report_trace(state: &State, recent: &VecDeque<u32>) {
     println!("PowerPC exception context: SRR0 {:#010x}, SRR1 {:#010x}, active vector {:03x?}", state.srr0, state.srr1, state.exception_vector);
 }
 
+fn report_guest_words(bus: &System, addresses: &BTreeSet<u32>) {
+    for &address in addresses {
+        println!("  Guest RAM {address:#010x}: {:08x?}", bus.0.ram.read(address, 4));
+    }
+}
+
 fn report_devices(
     bus: &mut System,
     started: Instant,
@@ -442,6 +450,10 @@ fn report_devices(
     output: &ProbeOutput<'_>,
 ) -> io::Result<()> {
     let elapsed = started.elapsed();
+    if !output.watch_words.is_empty() {
+        println!("Guest RAM at probe stop:");
+        report_guest_words(bus, &output.watch_words);
+    }
     if let Some(samples) = &output.ppc_samples {
         let total: u64 = samples.values().sum();
         let mut page_counts = BTreeMap::<u32, u64>::new();
