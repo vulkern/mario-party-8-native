@@ -64,7 +64,7 @@ pub(crate) fn constructor_targets(dol: &Dol<'_>, call: u32) -> Option<Vec<u32>> 
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
-    local_table_targets(dol, branch).or_else(|| loop_table_targets(dol, branch))
+    local_table_targets(dol, branch).or_else(|| hoisted_table_targets(dol, branch))
 }
 
 fn local_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
@@ -166,7 +166,7 @@ fn table_entries(dol: &Dol<'_>, high: u32, low: u32, compare: u32) -> Option<Vec
         .collect()
 }
 
-fn loop_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+fn hoisted_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     let guard_address = branch.checked_sub(5 * 4)?;
     let mut words = dol
         .text_range(guard_address, 6 * 4)
@@ -174,7 +174,7 @@ fn loop_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         .chunks_exact(4)
         .map(word);
     let [guard, low, scale, load, counter, jump] = std::array::from_fn(|_| words.next().unwrap());
-    let (compare_address, compare, _) = switch_compare(dol, guard_address)?;
+    let (compare_address, compare, guard_writes) = switch_compare(dol, guard_address)?;
     let default = switch_default(guard_address, compare, guard)?;
     let base = ra(low);
     let temporary = rs(low);
@@ -182,6 +182,7 @@ fn loop_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         || low >> 26 != 14
         || base == 0
         || base == temporary
+        || guard_writes & (1 << base) != 0
         || temporary == ra(compare)
         || scale >> 26 != 21
         || scale & 0x7ff != 0x03a
@@ -199,6 +200,15 @@ fn loop_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         return None;
     }
 
+    // The upper half can be scheduled in the same block before the guard,
+    // even when addi writes the completed pointer to a different register.
+    if let Some((start, high)) = earlier_table_base(dol, compare_address, base) {
+        if (start..=branch).contains(&default) {
+            return None;
+        }
+        return table_entries(dol, high, low, compare);
+    }
+
     // The preheader jumps forward to the loop test. The test's backedge enters
     // the guarded body, which must preserve the high-half register throughout.
     let entry = earlier_loop_entry(dol, compare_address, branch, base)?;
@@ -211,7 +221,7 @@ fn loop_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
                 value >> 26 == 16 && value & 3 == 0 && branch_target(pc, value, 0xfffc, 16) == body
             })
         })?;
-    let high = loop_table_base(dol, entry, base)?;
+    let (_, high) = earlier_table_base(dol, entry, base)?;
     let valid_case = |target| (branch + 4..=header).contains(&target);
     let targets = table_entries(dol, high, low, compare)?;
     if !valid_case(default) || !targets.iter().copied().all(valid_case) {
@@ -250,11 +260,12 @@ fn earlier_loop_entry(dol: &Dol<'_>, compare: u32, branch: u32, base: u32) -> Op
     None
 }
 
-fn loop_table_base(dol: &Dol<'_>, entry: u32, base: u32) -> Option<u32> {
+fn earlier_table_base(dol: &Dol<'_>, entry: u32, base: u32) -> Option<(u32, u32)> {
     for distance in 1..=SWITCH_LOOKBACK {
-        let value = instruction(dol, entry.checked_sub(distance * 4)?)?;
+        let pc = entry.checked_sub(distance * 4)?;
+        let value = instruction(dol, pc)?;
         if value >> 26 == 15 && ra(value) == 0 && rs(value) == base {
-            return Some(value);
+            return Some((pc, value));
         }
         if loop_writes(value)? & (1 << base) != 0 {
             return None;
@@ -465,6 +476,32 @@ mod tests {
             let bytes = image(&changed, &entries);
             assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 40).is_none());
         }
+    }
+
+    #[test]
+    fn discovers_switch_when_table_upper_half_precedes_the_guard() {
+        let mut words = [
+            0x3c80_8002, // lis r4,0x8002
+            0x3920_0001, // li r9,1
+            0x2805_0001, // cmplwi r5,1
+            0x4181_0020, // bgt default
+            0x3864_8040, // addi r3,r4,-32704
+            0x54a5_103a, // slwi r5,r5,2
+            0x7c63_282e, // lwzx r3,r3,r5
+            0x7c69_03a6, // mtctr r3
+            0x4e80_0420, // bctr
+            0x4e80_0020, // first case
+            0x4e80_0020, // second case
+            0x4e80_0020, // default
+        ];
+        let entries = [TEXT + 36, TEXT + 40];
+        let bytes = image(&words, &entries);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 32), Some(entries.to_vec()));
+
+        words[1] = 0x3880_0000;
+        let bytes = image(&words, &entries);
+        assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 32).is_none());
     }
 
     #[test]
