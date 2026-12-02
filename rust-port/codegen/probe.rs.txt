@@ -19,6 +19,7 @@ struct System(BootMachine);
 #[derive(Default)]
 struct ProbeOutput<'a> {
     frame_bmp: Option<&'a OsStr>,
+    first_nonblack_bmp: Option<&'a OsStr>,
     linked_text: Option<&'a std::path::Path>,
     ppc_samples: Option<BTreeMap<u32, u64>>,
 }
@@ -157,6 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 output.ppc_samples = Some(BTreeMap::new());
             }
             [flag, path] if flag == "--frame-bmp" => output.frame_bmp = Some(path.as_os_str()),
+            [flag, path] if flag == "--first-nonblack-bmp" => output.first_nonblack_bmp = Some(path.as_os_str()),
             [flag, path] if flag == "--linked-text-dump" => output.linked_text = Some(path.as_ref()),
             [flag, mode] if flag == "--dsp-dma-trace" && (mode == "writes" || mode == "transfers") => {
                 bus.0.enable_dsp_dma_writeback_report();
@@ -249,7 +251,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
     let mut recent = VecDeque::with_capacity(trace_limit);
-    let precise_observation = instruction_clock || capture_requested || discovery.is_some() || trace_limit != 0
+    let precise_observation = instruction_clock || capture_requested || output.first_nonblack_bmp.is_some()
+        || discovery.is_some() || trace_limit != 0
         || !watch.is_empty();
     #[cfg(feature = "audio-output")]
     let precise_observation = precise_observation || audio.is_some();
@@ -320,11 +323,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         {
             audio.service(&mut bus.0, started.elapsed());
         }
-        if capture_requested {
+        if capture_requested || output.first_nonblack_bmp.is_some() {
             let copies = bus.0.gx_display_copies();
             if copies != last_display_copy {
                 last_display_copy = copies;
                 let dimensions = bus.0.capture_gx_copy_rgba(&mut capture);
+                if let Some((width, height)) = dimensions {
+                    output.save_first_nonblack(width, height, &capture)?;
+                }
                 if dimensions.is_some()
                     && let Some(timing) = &mut timing
                 {
@@ -488,10 +494,7 @@ fn report_devices(
     if let Some((source, (width, height))) = image {
         report_image(source, width, height, &rgba);
         if let Some(path) = output.frame_bmp {
-            let file = std::fs::File::create_new(path)?;
-            let mut output = io::BufWriter::new(file);
-            write_bmp(&mut output, width, height, &rgba)?;
-            output.flush()?;
+            save_bmp(path, width, height, &rgba)?;
             println!("Saved {source} to {}", std::path::Path::new(path).display());
         }
     } else if output.frame_bmp.is_some() {
@@ -551,6 +554,25 @@ fn report_linked_text(machine: &BootMachine, directory: &std::path::Path) -> io:
     Ok(())
 }
 
+impl ProbeOutput<'_> {
+    fn save_first_nonblack(&mut self, width: usize, height: usize, rgba: &[u8]) -> io::Result<()> {
+        if let Some(path) = self.first_nonblack_bmp
+            && rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3])
+        {
+            save_bmp(path, width, height, rgba)?;
+            self.first_nonblack_bmp = None;
+            println!("Saved first nonblack GX copy ({width}x{height}) to {}", std::path::Path::new(path).display());
+        }
+        Ok(())
+    }
+}
+
+fn save_bmp(path: &OsStr, width: usize, height: usize, rgba: &[u8]) -> io::Result<()> {
+    let mut output = io::BufWriter::new(std::fs::File::create_new(path)?);
+    write_bmp(&mut output, width, height, rgba)?;
+    output.flush()
+}
+
 fn write_bmp(mut output: impl Write, width: usize, height: usize, rgba: &[u8]) -> io::Result<()> {
     const HEADER_SIZE: u32 = 54;
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid BMP image dimensions");
@@ -603,6 +625,22 @@ mod capture_tests {
         let error = write_bmp(&mut output, 3, 2, &[0; 8]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn keeps_first_nonblack_copy_when_later_frames_change() {
+        let scratch = std::env::temp_dir().join(format!(
+            "wii-first-nonblack-{}-{}.bmp", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut output = ProbeOutput { first_nonblack_bmp: Some(scratch.as_os_str()), ..Default::default() };
+        output.save_first_nonblack(1, 1, &[0, 0, 0, 255]).unwrap();
+        assert!(!scratch.exists());
+        output.save_first_nonblack(1, 1, &[10, 20, 30, 255]).unwrap();
+        output.save_first_nonblack(1, 1, &[40, 50, 60, 255]).unwrap();
+        let captured = std::fs::read(&scratch).unwrap();
+        std::fs::remove_file(&scratch).unwrap();
+        assert_eq!(&captured[54..], &[30, 20, 10, 255]);
     }
 }
 

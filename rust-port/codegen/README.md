@@ -69,8 +69,9 @@ presentation needs its own timing source.
 Use `-TraceDspDma` to record bounded summaries of DSP reads and writes.
 The trace compares writeback addresses with the audio buffer.
 Use `-FrameDumpDirectory` with an existing local directory to save the last
-available scanout or display copy as a BMP. Each probe run picks a unique
-name, and writes no file if execution never produced a frame.
+available scanout or display copy as a BMP. The probe also saves the first
+nonblack GX copy as soon as it appears, so a later fade or stall leaves that
+image available. Each run picks unique names.
 On Windows pass `-Present` to open a resizable output window once the probe
 captures a GX display copy. `-PresentationFps` accepts 30–240 or 0 for
 uncapped new-image submissions. The cap does not change guest timing.

@@ -192,6 +192,7 @@ mp8-disc = { path = "../../../rust-port" }
         if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
         if ($frameDump) {
             $argsForPass += '--frame-bmp', (Join-Path $frameDump "wii-frame-$runId-$pass.bmp")
+            $argsForPass += '--first-nonblack-bmp', (Join-Path $frameDump "wii-first-nonblack-$runId-$pass.bmp")
         }
         cargo @cargoToolchain run --offline --manifest-path $manifest @cargoFeatures -- $dol $InstructionLimit @argsForPass
         if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
