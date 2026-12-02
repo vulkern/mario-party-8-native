@@ -1175,6 +1175,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ax_stereo_staging_saturates_and_interleaves_right_then_left() {
+        const ENTRY: u16 = 0x07a4;
+        const FRAMES: usize = 96;
+        const RIGHT: usize = 0x00c0;
+        const LEFT: usize = 0;
+        const STAGING: usize = 0x0400;
+        const CASES: [(i32, i32, [u16; 2]); 6] = [
+            (0x1234, -0x4321, [0x1234, 0xbcdf]),
+            (32_767, -32_768, [0x7fff, 0x8000]),
+            (32_768, -32_769, [0x7fff, 0x8000]),
+            (-32_769, 32_768, [0x8000, 0x7fff]),
+            (-75_000, 85_000, [0x8000, 0x7fff]),
+            (-1, 0, [0xffff, 0]),
+        ];
+        let mut ram = WiiRam::default();
+        // Exact instruction encodings from AX stereo staging, with synthetic
+        // sample data supplied separately below.
+        let program = [
+            0x0081, 0x0400, // LRI AR1, staging.
+            0x0083, 0x0000, // LRI AR3, left channel.
+            0x0082, 0x00c0, // LRI AR2, right channel.
+            0x8f00, 0x8100, // SET40 and clear AC0.
+            0x1160, 0x07b3, // BLOOPI 96.
+            0x8972, 0x195c, 0xf07b, 0x197d, 0xf131, 0x8139,
+        ];
+        for (index, word) in program.iter().copied().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, word));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: program.len() as u16 * 2,
+                destination: ENTRY,
+                entry: ENTRY,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        for frame in 0..FRAMES {
+            let (right, left, _) = CASES[frame % CASES.len()];
+            for (sample, bank) in [(right, RIGHT), (left, LEFT)] {
+                core.data[bank + 2 * frame] = (sample >> 16) as u16;
+                core.data[bank + 2 * frame + 1] = sample as u16;
+            }
+        }
+        core.data[STAGING - 1] = 0xdead;
+        core.data[STAGING + FRAMES * 2] = 0xbeef;
+
+        // Six setup instructions and six instructions per stereo frame.
+        for _ in 0..6 + FRAMES * 6 {
+            core.step(&mut mail, &mut ram).unwrap();
+        }
+        assert_eq!(core.pc, 0x07b4);
+        assert_eq!(&core.registers[1..4], &[0x04c0, 0x0180, 0x00c0]);
+        assert_eq!(core.data[STAGING - 1], 0xdead);
+        assert_eq!(core.data[STAGING + FRAMES * 2], 0xbeef);
+        for (frame, packed) in core.data[STAGING..STAGING + FRAMES * 2]
+            .chunks_exact(2)
+            .enumerate()
+        {
+            assert_eq!(packed, CASES[frame % CASES.len()].2, "frame {frame}");
+        }
+    }
+
+    #[test]
     fn dma_writeback_intersections_follow_buffer_changes_and_count_only_written_overlap() {
         let mut ram = WiiRam::default();
         let mut core = DspCore::load(
