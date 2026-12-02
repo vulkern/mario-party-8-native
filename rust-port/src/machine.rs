@@ -552,7 +552,15 @@ impl BootMachine {
     }
 
     pub fn advance_dsp(&mut self, cycles: u8) {
-        self.dsp.advance(&mut self.ram, cycles);
+        let monitor = if self.dsp.monitors_dma_writebacks() {
+            let source = self.audio_dma.source_snapshot();
+            source.latched.filter(|_| source.enabled).map(|buffer| {
+                buffer.physical_address..buffer.physical_address.saturating_add(buffer.bytes())
+            })
+        } else {
+            None
+        };
+        self.dsp.advance(&mut self.ram, cycles, monitor);
     }
 
     pub fn dsp_fault(&self) -> Option<DspFault> {
@@ -1074,6 +1082,8 @@ mod tests {
             assert!(machine.write(to_dsp, 4, mail));
         }
         assert_eq!(machine.ram.read(audio_source, 4), Some(0));
+        assert!(machine.audio_dma.write(0x0c00_5030, 4, audio_source, 0));
+        assert!(machine.audio_dma.write(0x0c00_5036, 2, 0x8001, 0));
         machine.advance_dsp(64);
         assert_eq!(machine.dsp_fault(), None);
         assert_eq!(
@@ -1092,6 +1102,14 @@ mod tests {
                 report.total_transfers,
                 report.total_bytes,
                 report.total_nonzero_words
+            ),
+            (1, 32, 16)
+        );
+        assert_eq!(
+            (
+                report.overlap_transfers,
+                report.overlap_bytes,
+                report.overlap_nonzero_words
             ),
             (1, 32, 16)
         );

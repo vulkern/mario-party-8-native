@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use std::ops::Range;
+
 use crate::{
     dsp_core::{DspCore, DspDmaWritebackReport, DspFault},
     dsp_mailbox::DspMailbox,
@@ -78,7 +80,12 @@ impl DspControl {
         self.configuration & HALT != 0
     }
 
-    pub(crate) fn advance(&mut self, ram: &mut WiiRam, cycles: u8) {
+    pub(crate) fn advance(
+        &mut self,
+        ram: &mut WiiRam,
+        cycles: u8,
+        dma_monitor: Option<Range<u32>>,
+    ) {
         if self.halted() || cycles == 0 || self.fault.is_some() {
             return;
         }
@@ -100,6 +107,9 @@ impl DspControl {
         let Some(core) = &mut self.core else {
             return;
         };
+        if self.report_dma_writebacks {
+            core.set_dma_writeback_monitor(dma_monitor);
+        }
         for _ in 0..cycles {
             if core.halted {
                 break;
@@ -124,6 +134,10 @@ impl DspControl {
         if let Some(core) = &mut self.core {
             core.enable_dma_writeback_report();
         }
+    }
+
+    pub(crate) fn monitors_dma_writebacks(&self) -> bool {
+        self.report_dma_writebacks
     }
 
     pub(crate) fn dma_writeback_report(&self) -> Option<&DspDmaWritebackReport> {

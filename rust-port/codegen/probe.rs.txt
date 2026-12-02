@@ -407,6 +407,10 @@ fn report_dsp_dma(machine: &BootMachine) {
         "DSP DMA writebacks in current program: {} transfers, {} bytes, {} nonzero 16-bit words",
         report.total_transfers, report.total_bytes, report.total_nonzero_words,
     );
+    println!(
+        "DSP writes intersecting the active audio buffer at transfer time: {} transfers, {} overlapping bytes, {} nonzero 16-bit words in the overlap",
+        report.overlap_transfers, report.overlap_bytes, report.overlap_nonzero_words,
+    );
     let audio = machine.audio_dma_source_snapshot();
     let overlap = if let Some(buffer) = audio.latched {
         println!(
@@ -425,8 +429,9 @@ fn report_dsp_dma(machine: &BootMachine) {
     );
     for record in report.recent().rev().take(12).rev() {
         println!(
-            "DSP {:#06x}, DMEM {:#06x} -> Wii {:#010x}, {} bytes, {} nonzero words",
+            "DSP {:#06x}, DMEM {:#06x} -> Wii {:#010x}, {} bytes, {} nonzero words, {} active-audio overlap bytes",
             record.pc, record.dsp_word, record.physical_address, record.bytes, record.nonzero_words,
+            record.overlap_bytes,
         );
     }
 }

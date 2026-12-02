@@ -2,6 +2,7 @@
 //! Instruction execution for programs uploaded to the Wii audio DSP.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::{
     dsp_mailbox::{DspMailbox, DspProgramUpload},
@@ -49,6 +50,10 @@ pub struct DspDmaWriteback {
     pub bytes: u16,
     /// Number of nonzero 16-bit words in this entire transfer.
     pub nonzero_words: u16,
+    /// Bytes written inside the range monitored when this transfer occurred.
+    pub overlap_bytes: u16,
+    /// Transfer words with a nonzero byte inside that intersection.
+    pub overlap_nonzero_words: u16,
 }
 
 impl DspDmaWriteback {
@@ -68,6 +73,11 @@ pub struct DspDmaWritebackReport {
     pub total_transfers: u64,
     pub total_bytes: u64,
     pub total_nonzero_words: u64,
+    /// Totals across all ranges monitored during this trace session.
+    pub overlap_transfers: u64,
+    pub overlap_bytes: u64,
+    pub overlap_nonzero_words: u64,
+    monitored_range: Option<Range<u32>>,
     recent: VecDeque<DspDmaWriteback>,
 }
 
@@ -77,6 +87,10 @@ impl DspDmaWritebackReport {
             total_transfers: 0,
             total_bytes: 0,
             total_nonzero_words: 0,
+            overlap_transfers: 0,
+            overlap_bytes: 0,
+            overlap_nonzero_words: 0,
+            monitored_range: None,
             recent: VecDeque::with_capacity(RECENT_WRITEBACKS),
         }
     }
@@ -86,10 +100,31 @@ impl DspDmaWritebackReport {
         self.recent.iter()
     }
 
-    fn record(&mut self, entry: DspDmaWriteback) {
+    fn record(&mut self, mut entry: DspDmaWriteback, written: &[u8]) {
         self.total_transfers += 1;
         self.total_bytes += u64::from(entry.bytes);
         self.total_nonzero_words += u64::from(entry.nonzero_words);
+        if let Some(range) = &self.monitored_range {
+            let base = entry.physical_address;
+            let start = base.max(range.start);
+            let end = (base + u32::from(entry.bytes)).min(range.end);
+            if start < end {
+                let offset = (start - base) as usize;
+                let overlap = &written[offset..(end - base) as usize];
+                // Keep the transfer's word alignment for partial intersections.
+                let (leading, aligned) = overlap.split_at(offset & 1);
+                let nonzero = leading.iter().filter(|&&byte| byte != 0).count()
+                    + aligned
+                        .chunks(2)
+                        .filter(|word| word.iter().any(|&byte| byte != 0))
+                        .count();
+                entry.overlap_bytes = overlap.len() as u16;
+                entry.overlap_nonzero_words = nonzero as u16;
+                self.overlap_transfers += 1;
+                self.overlap_bytes += u64::from(entry.overlap_bytes);
+                self.overlap_nonzero_words += u64::from(entry.overlap_nonzero_words);
+            }
+        }
         if self.recent.len() == RECENT_WRITEBACKS {
             self.recent.pop_front();
         }
@@ -188,6 +223,14 @@ impl DspCore {
 
     pub(crate) fn dma_writeback_report(&self) -> Option<&DspDmaWritebackReport> {
         self.dma.writebacks.as_ref()
+    }
+
+    /// Change the end-exclusive Wii physical range monitored for future writes.
+    /// A disabled report ignores this setting. Trace totals survive range changes.
+    pub(crate) fn set_dma_writeback_monitor(&mut self, range: Option<Range<u32>>) {
+        if let Some(report) = &mut self.dma.writebacks {
+            report.monitored_range = range;
+        }
     }
 
     pub(crate) fn load(upload: DspProgramUpload, ram: &WiiRam) -> Result<Self, DspFault> {
@@ -1104,13 +1147,18 @@ impl DspDma {
                 out.copy_from_slice(&word.to_be_bytes());
             }
             if let Some(report) = &mut self.writebacks {
-                report.record(DspDmaWriteback {
-                    pc,
-                    dsp_word: self.dsp_address,
-                    physical_address: self.cpu_address & 0x3fff_ffff,
-                    bytes: bytes as u16,
-                    nonzero_words: words.iter().filter(|&&word| word != 0).count() as u16,
-                });
+                report.record(
+                    DspDmaWriteback {
+                        pc,
+                        dsp_word: self.dsp_address,
+                        physical_address: self.cpu_address & 0x3fff_ffff,
+                        bytes: bytes as u16,
+                        nonzero_words: words.iter().filter(|&&word| word != 0).count() as u16,
+                        overlap_bytes: 0,
+                        overlap_nonzero_words: 0,
+                    },
+                    target,
+                );
             }
         } else {
             let input = ram.read_bytes(self.cpu_address, bytes).ok_or(fault)?;
@@ -1125,6 +1173,74 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_writeback_intersections_follow_buffer_changes_and_count_only_written_overlap() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let first = 0x1000_2000;
+        let second = first + 32;
+        core.data[0x200..0x204].copy_from_slice(&[0x8000, 0x00ff, 0x0044, 0x5000]);
+        core.dma.control = 1;
+        core.dma.dsp_address = 0x200;
+        core.dma.cpu_address = first | 0x8000_0000;
+
+        core.set_dma_writeback_monitor(Some(first..first + 8));
+        core.enable_dma_writeback_report();
+        core.write_data(1, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        assert_eq!(core.dma_writeback_report().unwrap().overlap_transfers, 0);
+
+        core.set_dma_writeback_monitor(Some(first + 1..first + 5));
+        core.write_data(2, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        assert_eq!(ram.read(first, 4), Some(0x8000_00ff));
+        // Only the middle complete word has an in-range nonzero byte.
+        let partial = *core
+            .dma_writeback_report()
+            .unwrap()
+            .recent()
+            .next_back()
+            .unwrap();
+        assert_eq!(
+            (partial.overlap_bytes, partial.overlap_nonzero_words),
+            (4, 1)
+        );
+
+        core.set_dma_writeback_monitor(Some(second..second + 4));
+        core.write_data(3, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        core.dma.cpu_address = second | 0xc000_0000;
+        core.write_data(4, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        core.set_dma_writeback_monitor(None);
+        core.write_data(5, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+
+        let report = core.dma_writeback_report().unwrap();
+        assert_eq!(report.total_transfers, 5);
+        assert_eq!(report.overlap_transfers, 2);
+        assert_eq!(report.overlap_bytes, 8);
+        assert_eq!(report.overlap_nonzero_words, 3);
+        let entries: Vec<_> = report
+            .recent()
+            .map(|entry| (entry.pc, entry.overlap_bytes, entry.overlap_nonzero_words))
+            .collect();
+        assert_eq!(
+            entries,
+            [(1, 0, 0), (2, 4, 1), (3, 0, 0), (4, 4, 2), (5, 0, 0)]
+        );
+    }
 
     #[test]
     fn pal_lsl16_wraps_to_40_bits_and_keeps_parallel_store_inputs() {
@@ -1275,6 +1391,8 @@ mod tests {
                 physical_address: 0x1000_1000 + 65 * 32,
                 bytes: 8,
                 nonzero_words: 2,
+                overlap_bytes: 0,
+                overlap_nonzero_words: 0,
             }
         );
         assert!(last.overlaps(last.physical_address + 7, 1));
