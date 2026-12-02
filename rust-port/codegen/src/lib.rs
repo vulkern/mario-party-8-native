@@ -79,8 +79,9 @@ pub fn translate(bytes: &[u8], base: u32) -> Result<String, Error> {
 
 /// Generate a Rust dispatcher for instructions reachable from the DOL entry and
 /// additional roots. Unsupported instructions terminate discovery on that path
-/// and return a diagnostic if executed. Bounded absolute switch tables contribute
-/// their targets automatically. Other indirect targets can be added as roots.
+/// and return a diagnostic if executed. Bounded absolute switch tables and
+/// initialized virtual method tables contribute their targets automatically.
+/// Other indirect targets can be added as roots.
 pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
     let mut pending: BTreeSet<u32> = roots.iter().copied().chain([dol.entry()]).collect();
     for &address in &pending {
@@ -125,11 +126,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                             pending.extend(targets);
                         }
                     }
-                    15 => {
-                        if let Some(target) = code_pointer::target(dol, address, word) {
-                            pending.insert(target);
-                        }
-                    }
+                    15 => pending.extend(code_pointer::targets(dol, address, word)),
                     _ => {}
                 }
                 code.insert(address, Ok((body, falls_through)));

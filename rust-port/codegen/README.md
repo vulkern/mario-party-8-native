@@ -20,6 +20,8 @@ Run the CPU boot probe against a local DOL from any Wii title:
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
 Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
+Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
+same DOL. The script recompiles when the generated Rust or runtime changes.
 Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
 targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
