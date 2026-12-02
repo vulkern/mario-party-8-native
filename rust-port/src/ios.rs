@@ -2048,6 +2048,58 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_startup_page_timeout_and_empty_key_store_use_command_complete() {
+        let mut machine = BootMachine::default();
+        assert!(machine.set_wii_remote_enabled(0, true));
+        let fd = open_bluetooth(&mut machine);
+        let control_request = 0x1400;
+        let interrupt_request = 0x1800;
+        let interrupt = bluetooth_interrupt(&mut machine.ram, fd, 0x1a00, 32);
+
+        let exchanges: &[(&[u8], u8, &[u8])] = &[
+            (&[0x18, 0x0c, 2, 0, 0x80], 0, &[]),
+            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[0; 4]),
+            (&[0x0d, 0x0c, 7, 1, 0, 0x1f, 0x19, 0, 0, 0], 0, &[0; 4]),
+            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 2], 0x12, &[]),
+            (&[0x0d, 0x0c, 6, 0, 0, 0, 0, 0, 0], 0x12, &[]),
+            (&[0x18, 0x0c, 2, 0, 0], 0x12, &[]),
+            (&[0x18, 0x0c, 1, 0x80], 0x12, &[]),
+            (&[0x17, 0x0c, 0], 0, &[0, 0x80]),
+            (&[0x03, 0x0c, 0], 0, &[]),
+            (&[0x17, 0x0c, 0], 0, &[0, 0x20]),
+            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[0; 4]),
+        ];
+        for &(command, status, data) in exchanges {
+            let control = bluetooth_control(&mut machine.ram, fd, command);
+            assert_eq!(
+                submit_ipc(&mut machine, control_request, &control),
+                command.len() as i32
+            );
+            assert_eq!(
+                submit_ipc(&mut machine, interrupt_request, &interrupt),
+                (6 + data.len()) as i32
+            );
+            assert_eq!(
+                machine.ram.read_bytes(0x1a00, 6),
+                Some(
+                    &[
+                        0x0e,
+                        4 + data.len() as u8,
+                        1,
+                        command[0],
+                        command[1],
+                        status
+                    ][..]
+                )
+            );
+            assert_eq!(machine.ram.read_bytes(0x1a06, data.len()), Some(data));
+        }
+
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+    }
+
+    #[test]
     fn bluetooth_usb_arms_acl_in_before_reset_without_consuming_hci_events() {
         let mut machine = BootMachine::default();
         machine.enable_ios();

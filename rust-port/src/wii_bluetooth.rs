@@ -32,8 +32,11 @@ const READ_LINK_POLICY: u16 = 0x080c;
 const WRITE_LINK_POLICY: u16 = 0x080d;
 const READ_PIN_TYPE: u16 = 0x0c09;
 const WRITE_PIN_TYPE: u16 = 0x0c0a;
+const READ_STORED_LINK_KEY: u16 = 0x0c0d;
 const WRITE_LOCAL_NAME: u16 = 0x0c13;
 const READ_LOCAL_NAME: u16 = 0x0c14;
+const READ_PAGE_TIMEOUT: u16 = 0x0c17;
+const WRITE_PAGE_TIMEOUT: u16 = 0x0c18;
 const READ_SCAN_ENABLE: u16 = 0x0c19;
 const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 const READ_CLASS_OF_DEVICE: u16 = 0x0c23;
@@ -76,6 +79,7 @@ const LOCAL_NAME_LEN: usize = 248;
 const MAX_EVENT_LEN: usize = 2 + u8::MAX as usize;
 const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
+const DEFAULT_PAGE_TIMEOUT: u16 = 0x2000; // BR/EDR slots of 625 microseconds.
 const ACL_LINK: u8 = 1;
 const FIRST_REMOTE_HANDLE: u16 = 0x100;
 const LINK_POLICY_MASK: u16 = 0x000f;
@@ -239,6 +243,7 @@ struct ControllerConfig {
     pin_type: u8,
     local_name: [u8; LOCAL_NAME_LEN],
     class_of_device: [u8; 3],
+    page_timeout: u16,
     host_buffers: Option<[u8; 7]>,
     inquiry_scan_type: u8,
     inquiry_mode: u8,
@@ -252,6 +257,7 @@ impl Default for ControllerConfig {
             pin_type: 0,
             local_name: [0; LOCAL_NAME_LEN],
             class_of_device: [0; 3],
+            page_timeout: DEFAULT_PAGE_TIMEOUT,
             host_buffers: None,
             inquiry_scan_type: 0,
             inquiry_mode: 0,
@@ -423,6 +429,7 @@ impl WiiBluetooth {
     }
 
     fn submit_controller_command(&mut self, opcode: u16, parameters: &[u8]) {
+        let page_timeout = self.config.page_timeout.to_le_bytes();
         let (status, data): (u8, &[u8]) = match (opcode, parameters) {
             (RESET, []) => {
                 self.close_transport();
@@ -436,6 +443,15 @@ impl WiiBluetooth {
             (READ_PIN_TYPE, []) => (SUCCESS, std::slice::from_ref(&self.config.pin_type)),
             (WRITE_PIN_TYPE, [kind @ 0..=1]) => {
                 self.config.pin_type = *kind;
+                (SUCCESS, &[])
+            }
+            (READ_STORED_LINK_KEY, [_, _, _, _, _, _, 0 | 1]) => {
+                // Virtual remote identities are registered independently of HCI link keys.
+                (SUCCESS, &[0; 4])
+            }
+            (READ_PAGE_TIMEOUT, []) => (SUCCESS, &page_timeout),
+            (WRITE_PAGE_TIMEOUT, &[low, high]) if low != 0 || high != 0 => {
+                self.config.page_timeout = u16::from_le_bytes([low, high]);
                 (SUCCESS, &[])
             }
             (READ_LOCAL_NAME, []) => (SUCCESS, &self.config.local_name),
@@ -525,8 +541,11 @@ impl WiiBluetooth {
                 | READ_BD_ADDR
                 | READ_PIN_TYPE
                 | WRITE_PIN_TYPE
+                | READ_STORED_LINK_KEY
                 | READ_LOCAL_NAME
                 | WRITE_LOCAL_NAME
+                | READ_PAGE_TIMEOUT
+                | WRITE_PAGE_TIMEOUT
                 | READ_CLASS_OF_DEVICE
                 | WRITE_CLASS_OF_DEVICE
                 | HOST_BUFFER_SIZE
