@@ -30,6 +30,7 @@ pub(crate) fn target(dol: &Dol<'_>, address: u32, high: u32) -> Option<u32> {
         match opcode {
             7 | 8 | 12..=15 | 32 | 34 | 40 | 42 if rt != register => {}
             20 | 21 | 23..=29 if ra != register => {}
+            31 if (word >> 1) & 0x3ff == 444 && ra != register => {} // or, including mr
             10 | 11 | 36 | 38 | 44 | 47 | 48 | 50 | 52 | 54 => {}
             _ => break,
         }

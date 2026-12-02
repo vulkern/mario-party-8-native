@@ -300,7 +300,7 @@ fn generated_rust_executes_a_synthetic_region() {
         31 << 26 | (5 << 21) | (146 << 1), // mtmsr r5
         d(14, 4, 0, 5),                    // continue after mtmsr
         d(15, 7, 0, 0x8000u16 as i16),     // lis r7,0x8000
-        d(24, 0, 0, 0),                    // nop can be scheduled between the halves
+        x(444, 3, 31, 3),                  // an independent mr can separate the halves
         d(14, 7, 7, 0x6004),               // materialize the callback pointer
         0x4e80_0020,                       // blr
     ]));
