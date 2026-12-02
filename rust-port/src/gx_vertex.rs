@@ -3,6 +3,7 @@
 
 pub use crate::gx_framebuffer::GxRenderTarget;
 use crate::gx_tev::GxTevRegisters;
+use crate::gx_texture::GxTlut;
 use crate::memory::WiiRam;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +51,8 @@ pub struct GxDraw<'a> {
     pub xf: &'a [u32],
     /// Read-only guest RAM when available for texture sampling.
     pub guest_ram: Option<&'a WiiRam>,
+    /// Loaded palette state for draws that read indexed textures.
+    pub tlut: Option<&'a GxTlut>,
     pub target: GxRenderTarget<'a>,
 }
 

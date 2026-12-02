@@ -3,6 +3,7 @@
 use crate::{
     gx_framebuffer::Framebuffer,
     gx_tev::GxTevRegisters,
+    gx_texture::{GxTlut, GxTlutLoadError},
     gx_vertex::{GxDraw, GxDrawSink, GxTopology, GxVertex, GxVertexError, VertexLayout},
     memory::WiiRam,
     pixel_engine::PixelEngine,
@@ -21,6 +22,7 @@ pub enum GxDecodeError {
     IncompleteDisplayList { address: u32, offset: usize },
     NestedDisplayList,
     EfbCopy(&'static str),
+    TlutLoad(GxTlutLoadError),
     Vertex { opcode: u8, error: GxVertexError },
     DrawRequiresRenderer { topology: GxTopology, vertices: u16 },
     DrawRejected(&'static str),
@@ -56,6 +58,7 @@ impl std::fmt::Display for GxDecodeError {
             }
             Self::NestedDisplayList => write!(formatter, "nested GX display list"),
             Self::EfbCopy(reason) => write!(formatter, "GX framebuffer copy stopped: {reason}"),
+            Self::TlutLoad(error) => error.fmt(formatter),
             Self::Vertex { opcode, error } => write!(formatter, "GX draw {opcode:#04x}: {error}"),
             Self::DrawRequiresRenderer { topology, vertices } => {
                 write!(
@@ -83,6 +86,7 @@ pub(crate) struct GxCommands {
     cp: [u32; 256],
     bp: [u32; 256],
     tev_registers: GxTevRegisters,
+    tlut: GxTlut,
     xf: Box<[u32]>,
     pub(crate) framebuffer: Framebuffer,
     pending: Vec<u8>,
@@ -100,6 +104,7 @@ impl Default for GxCommands {
             cp: [0; 256],
             bp,
             tev_registers: GxTevRegisters::default(),
+            tlut: GxTlut::default(),
             xf: vec![0; 0x1058].into_boxed_slice(),
             framebuffer: Framebuffer::default(),
             pending: Vec::new(),
@@ -235,6 +240,10 @@ impl GxCommands {
                             .framebuffer
                             .copy(&self.bp, ram)
                             .map_err(GxDecodeError::EfbCopy)?,
+                        0x65 => self
+                            .tlut
+                            .load(self.bp[0x64], value, ram)
+                            .map_err(GxDecodeError::TlutLoad)?,
                         0xe0..=0xe7 => {
                             self.tev_registers.write_bp(command[1], value);
                         }
@@ -286,6 +295,7 @@ impl GxCommands {
             tev_registers: &self.tev_registers,
             xf: &self.xf,
             guest_ram: Some(ram),
+            tlut: Some(&self.tlut),
             target: self.framebuffer.render_target(),
         })
         .map_err(GxDecodeError::DrawRejected)?;
@@ -319,14 +329,79 @@ mod tests {
 
     #[test]
     fn renders_a_fifo_tex0_modulate_triangle_with_xf_texgen_and_alpha() {
+        let mut texture = [0; 64];
+        texture[..6].copy_from_slice(&[128, 128, 255, 255, 127, 240]);
+        texture[32..38].copy_from_slice(&[64, 255, 128, 64, 10, 250]);
+        assert_eq!(
+            render_fifo_tex0_modulate_triangle(6, &texture, None),
+            [[97, 32, 64, 255], [192, 65, 16, 255], [0; 4]]
+        );
+    }
+
+    #[test]
+    fn renders_ci4_and_short_ci8_palettes_loaded_through_masked_bp_writes() {
+        let mut ci8 = [255; 32]; // Tile padding must not require entry 255.
+        for row in ci8.chunks_exact_mut(8) {
+            row[..4].copy_from_slice(&[87, 0, 10, 0]);
+        }
+        let mut rgb565 = [0; 192]; // Six lines cover the 88 entries needed by PAL demoboot.
+        for (index, color) in [(87, [0xf8, 0x00]), (0, [0x07, 0xe0]), (10, [0x00, 0x1f])] {
+            rgb565[2 * index..2 * index + 2].copy_from_slice(&color);
+        }
+        assert_eq!(
+            render_fifo_tex0_modulate_triangle(9, &ci8, Some((1, &rgb565))),
+            [[192, 0, 0, 255], [0, 128, 0, 255], [0, 0, 64, 255]]
+        );
+
+        let mut ci4 = [0; 32];
+        for row in ci4.chunks_exact_mut(4) {
+            row[..2].copy_from_slice(&[0x12, 0x30]);
+        }
+        let mut ia8 = [0; 32];
+        ia8[2..8].copy_from_slice(&[128, 255, 255, 0, 127, 255]);
+        assert_eq!(
+            render_fifo_tex0_modulate_triangle(8, &ci4, Some((0, &ia8))),
+            [[192, 128, 64, 255], [0, 0, 0, 255], [0; 4]]
+        );
+    }
+
+    fn render_fifo_tex0_modulate_triangle(
+        format: u32,
+        texture: &[u8],
+        palette: Option<(u32, &[u8])>,
+    ) -> [[u8; 4]; 3] {
         let mut gx = GxCommands::default();
         gx.set_draw_sink(Box::new(GxSoftwareRenderer::default()));
         let mut pixel = PixelEngine::default();
         let mut ram = WiiRam::default();
         let address = 0x2000;
-        let texture = ram.dma_bytes(address, 64).unwrap();
-        texture[..6].copy_from_slice(&[128, 128, 255, 255, 127, 240]);
-        texture[32..38].copy_from_slice(&[64, 255, 128, 64, 10, 250]);
+        ram.dma_bytes(address, texture.len())
+            .unwrap()
+            .copy_from_slice(texture);
+        let bank = 0x21c;
+        if let Some((_, palette)) = palette {
+            let source = 0x1000_3000;
+            ram.dma_bytes(source, palette.len())
+                .unwrap()
+                .copy_from_slice(palette);
+            let source_field = source >> 5;
+            let lines = u32::try_from(palette.len() / 32).unwrap();
+            let mut burst = [0; 32];
+            for (command, (register, value)) in burst.chunks_exact_mut(5).zip([
+                (0x64_u32, source_field & !0xff),
+                (0xfe, 0xff),
+                (0x64, 0x0022_0000 | (source_field & 0xff)),
+                (0x65, bank), // Zero lines is a no-op.
+                (0xfe, 0x001f_fc00),
+                (0x65, (lines << 10) | 0x155), // Only the line count changes.
+            ]) {
+                command[0] = 0x61;
+                command[1..].copy_from_slice(&((register << 24) | value).to_be_bytes());
+            }
+            gx.push_burst(burst, &mut pixel, &mut ram);
+            assert_eq!(gx.error, None);
+            ram.dma_bytes(source, palette.len()).unwrap().fill(0);
+        }
         let mut fifo = Vec::new();
         for (register, value) in [
             (0x30, 3_u32 << 6), // TEX0 position matrix row 3, position matrix row 0.
@@ -384,8 +459,9 @@ mod tests {
             (0x31, 3),
             (0x41, 8),
             (0x44, 3),
-            (0x88, (6 << 20) | (3 << 10) | 3),
+            (0x88, (format << 20) | (3 << 10) | 3),
             (0x94, address >> 5),
+            (0x98, palette.map_or(0, |(format, _)| bank | (format << 10))),
             // PAL recipe: RGB=(0,TEXC,RASC,0), alpha=(0,TEXA,RASA,0).
             (0xc0, (1 << 19) | 0xf8af),
             (0xc1, (1 << 19) | 0xf2f0),
@@ -421,13 +497,7 @@ mod tests {
             }
         );
         let target = gx.framebuffer.render_target();
-        assert_eq!(target.color[2 * target.width + 2], [97, 32, 64, 255]);
-        assert_eq!(target.color[2 * target.width + 3], [192, 65, 16, 255]);
-        assert_eq!(
-            target.color[2 * target.width + 4],
-            [0; 4],
-            "alpha 127 is below the threshold"
-        );
+        std::array::from_fn(|i| target.color[2 * target.width + 2 + i])
     }
 
     #[test]

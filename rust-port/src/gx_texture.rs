@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Read-only sampling of tiled, unpaletted textures from a RAM-backed GX unit.
+//! Read-only sampling of tiled textures from a RAM-backed GX unit.
 //!
 //! The tiled layout and sampler conventions are documented by Dolphin's
 //! [texel decoder](https://github.com/dolphin-emu/dolphin/blob/master/Source/Core/VideoCommon/TextureDecoder_Common.cpp)
@@ -80,26 +80,89 @@ impl GxTlut {
             .all(|loaded| *loaded)
             .then(|| &self.bytes[start..end])
     }
+
+    fn palette_prefix(&self, selector: u32, max_entries: usize) -> &[u8] {
+        let start = (selector & TLUT_ADDRESS_MASK) as usize * TLUT_BANK_BYTES;
+        let Some(lines) = self.loaded_lines.get(start / TLUT_LINE_BYTES..) else {
+            return &[];
+        };
+        let loaded = lines
+            .iter()
+            .take((max_entries * 2).div_ceil(TLUT_LINE_BYTES))
+            .take_while(|&&line| line)
+            .count();
+        &self.bytes[start..start + (loaded * TLUT_LINE_BYTES).min(max_entries * 2)]
+    }
 }
 
 #[derive(Clone, Copy)]
-enum TextureFormat {
+enum PaletteFormat {
+    Ia8,
+    Rgb565,
+    Rgb5A3,
+}
+
+#[derive(Clone, Copy)]
+struct Palette<'a> {
+    bytes: &'a [u8],
+    format: PaletteFormat,
+}
+
+impl<'a> Palette<'a> {
+    fn from_state(
+        tlut: Option<&'a GxTlut>,
+        selector: u32,
+        entries: usize,
+    ) -> Result<Self, GxTextureError> {
+        let format = match (selector >> 10) & 3 {
+            0 => PaletteFormat::Ia8,
+            1 => PaletteFormat::Rgb565,
+            2 => PaletteFormat::Rgb5A3,
+            _ => return Err(GxTextureError::PaletteFormat),
+        };
+        let bytes = tlut
+            .map(|tlut| tlut.palette_prefix(selector, entries))
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or(GxTextureError::PaletteUnloaded)?;
+        Ok(Self { bytes, format })
+    }
+
+    fn decode(self, index: usize) -> [u8; 4] {
+        let packed = [self.bytes[2 * index], self.bytes[2 * index + 1]];
+        match self.format {
+            PaletteFormat::Ia8 => [packed[1], packed[1], packed[1], packed[0]],
+            PaletteFormat::Rgb565 => rgb565(u16::from_be_bytes(packed)),
+            PaletteFormat::Rgb5A3 => rgb5a3(u16::from_be_bytes(packed)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TextureFormat<'a> {
     I4,
     I8,
     Rgb565,
     Rgb5A3,
     Rgba8,
+    Ci4(Palette<'a>),
+    Ci8(Palette<'a>),
     Cmpr,
 }
 
-impl TextureFormat {
-    fn from_bp(format: u8) -> Result<Self, GxTextureError> {
+impl<'a> TextureFormat<'a> {
+    fn from_bp(
+        format: u8,
+        tlut: Option<&'a GxTlut>,
+        selector: u32,
+    ) -> Result<Self, GxTextureError> {
         match format {
             0 => Ok(Self::I4),
             1 => Ok(Self::I8),
             4 => Ok(Self::Rgb565),
             5 => Ok(Self::Rgb5A3),
             6 => Ok(Self::Rgba8),
+            8 => Ok(Self::Ci4(Palette::from_state(tlut, selector, 16)?)),
+            9 => Ok(Self::Ci8(Palette::from_state(tlut, selector, 256)?)),
             14 => Ok(Self::Cmpr),
             _ => Err(GxTextureError::Format(format)),
         }
@@ -108,8 +171,8 @@ impl TextureFormat {
     // Log2 width, log2 height and byte length of a complete tile.
     fn tile_layout(self) -> (usize, usize, usize) {
         match self {
-            Self::I4 | Self::Cmpr => (3, 3, 32),
-            Self::I8 => (3, 2, 32),
+            Self::I4 | Self::Ci4(_) | Self::Cmpr => (3, 3, 32),
+            Self::I8 | Self::Ci8(_) => (3, 2, 32),
             Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
             Self::Rgba8 => (2, 2, 64),
         }
@@ -117,32 +180,14 @@ impl TextureFormat {
 
     fn decode(self, tile: &[u8], index: usize) -> [u8; 4] {
         match self {
-            Self::I4 => {
-                let shift = 4 * (1 - index % 2);
-                let intensity = ((tile[index / 2] >> shift) & 15) * 17;
-                [intensity; 4]
-            }
+            Self::I4 => [nibble_index(tile, index) * 17; 4],
             Self::I8 => [tile[index]; 4],
             Self::Rgb565 | Self::Rgb5A3 => {
                 let word = u16::from_be_bytes([tile[2 * index], tile[2 * index + 1]]);
                 if matches!(self, Self::Rgb565) {
                     rgb565(word)
-                } else if word & 0x8000 != 0 {
-                    [
-                        expand_5((word >> 10) & 31),
-                        expand_5((word >> 5) & 31),
-                        expand_5(word & 31),
-                        255,
-                    ]
                 } else {
-                    let nibble = |shift: usize| (((word >> shift) & 15) * 17) as u8;
-                    let alpha = (word >> 12) as u8;
-                    [
-                        nibble(8),
-                        nibble(4),
-                        nibble(0),
-                        (alpha << 5) | (alpha << 2) | (alpha >> 1),
-                    ]
+                    rgb5a3(word)
                 }
             }
             Self::Rgba8 => {
@@ -150,9 +195,16 @@ impl TextureFormat {
                 let gb = ar + PLANE_BYTES;
                 [tile[ar + 1], tile[gb], tile[gb + 1], tile[ar]]
             }
+            Self::Ci4(palette) => palette.decode(usize::from(nibble_index(tile, index))),
+            Self::Ci8(palette) => palette.decode(usize::from(tile[index])),
             Self::Cmpr => decode_cmpr(tile, index),
         }
     }
+}
+
+fn nibble_index(tile: &[u8], index: usize) -> u8 {
+    let shift = 4 * (1 - index % 2);
+    (tile[index / 2] >> shift) & 15
 }
 
 fn expand_5(value: u16) -> u8 {
@@ -166,6 +218,25 @@ fn rgb565(word: u16) -> [u8; 4] {
         ((green << 2) | (green >> 4)) as u8,
         expand_5(word & 31),
         255,
+    ]
+}
+
+fn rgb5a3(word: u16) -> [u8; 4] {
+    if word & 0x8000 != 0 {
+        return [
+            expand_5((word >> 10) & 31),
+            expand_5((word >> 5) & 31),
+            expand_5(word & 31),
+            255,
+        ];
+    }
+    let nibble = |shift: usize| (((word >> shift) & 15) * 17) as u8;
+    let alpha = (word >> 12) as u8;
+    [
+        nibble(8),
+        nibble(4),
+        nibble(0),
+        (alpha << 5) | (alpha << 2) | (alpha >> 1),
     ]
 }
 
@@ -212,6 +283,8 @@ pub enum GxTextureError {
     WrapMode,
     Filter,
     ManualTextureMemory,
+    PaletteFormat,
+    PaletteUnloaded,
     UnmappedImage { address: u32, bytes: usize },
 }
 
@@ -225,6 +298,10 @@ impl GxTextureError {
                 "GX texture sampler requires matching min/mag filters without mipmaps or anisotropy"
             }
             Self::ManualTextureMemory => "GX texture sampler requires a RAM-backed texture",
+            Self::PaletteFormat => "unsupported GX texture palette format",
+            Self::PaletteUnloaded => {
+                "GX texture references palette entries that have not been loaded"
+            }
             Self::UnmappedImage { .. } => "GX texture image extends outside mapped RAM",
         }
     }
@@ -250,7 +327,7 @@ impl std::error::Error for GxTextureError {}
 /// The RAM borrow covers the draw, so its image cannot change while sampling.
 pub struct GxTexture<'a> {
     bytes: &'a [u8],
-    format: TextureFormat,
+    format: TextureFormat<'a>,
     linear: bool,
     width: usize,
     height: usize,
@@ -266,6 +343,16 @@ pub type GxRgba8Texture<'a> = GxTexture<'a>;
 impl<'a> GxTexture<'a> {
     /// Validate the unit's complete base image before accessing any texels.
     pub fn from_bp(bp: &[u32; 256], unit: u8, ram: &'a WiiRam) -> Result<Self, GxTextureError> {
+        Self::from_bp_with_tlut(bp, unit, ram, None)
+    }
+
+    /// Validate a texture and the initialized palette entries it uses, when indexed.
+    pub fn from_bp_with_tlut(
+        bp: &[u32; 256],
+        unit: u8,
+        ram: &'a WiiRam,
+        tlut: Option<&'a GxTlut>,
+    ) -> Result<Self, GxTextureError> {
         if unit >= 8 {
             return Err(GxTextureError::TextureUnit(unit));
         }
@@ -283,7 +370,8 @@ impl<'a> GxTexture<'a> {
             return Err(GxTextureError::ManualTextureMemory);
         }
         let image = bp[0x88 + unit_offset];
-        let format = TextureFormat::from_bp(((image >> 20) & 15) as u8)?;
+        let format =
+            TextureFormat::from_bp(((image >> 20) & 15) as u8, tlut, bp[0x98 + unit_offset])?;
         let (tile_x_shift, tile_y_shift, tile_bytes) = format.tile_layout();
         let width = (image & 0x3ff) as usize + 1;
         let height = ((image >> 10) & 0x3ff) as usize + 1;
@@ -296,7 +384,7 @@ impl<'a> GxTexture<'a> {
                 address,
                 bytes: byte_count,
             })?;
-        Ok(Self {
+        let texture = Self {
             bytes,
             format,
             linear,
@@ -306,7 +394,22 @@ impl<'a> GxTexture<'a> {
             tile_x_shift,
             tile_y_shift,
             tile_bytes,
-        })
+        };
+        if let TextureFormat::Ci8(palette) = texture.format {
+            let entries = palette.bytes.len() / 2;
+            // The load may cover fewer than 256 entries. Ignore unused tile padding.
+            if entries < 256
+                && (0..height).any(|y| {
+                    (0..width).any(|x| {
+                        let (tile, index) = texture.tile_texel(x, y);
+                        usize::from(tile[index]) >= entries
+                    })
+                })
+            {
+                return Err(GxTextureError::PaletteUnloaded);
+            }
+        }
+        Ok(texture)
     }
 
     /// Sample scaled GX texture coordinates with seven fractional bits using the BP filter.
@@ -343,13 +446,17 @@ impl<'a> GxTexture<'a> {
     fn texel(&self, x: i32, y: i32) -> [u8; 4] {
         let x = x.clamp(0, self.width as i32 - 1) as usize;
         let y = y.clamp(0, self.height as i32 - 1) as usize;
+        let (tile, index) = self.tile_texel(x, y);
+        self.format.decode(tile, index)
+    }
+
+    fn tile_texel(&self, x: usize, y: usize) -> (&[u8], usize) {
         let tile = (y >> self.tile_y_shift) * self.tiles_per_row + (x >> self.tile_x_shift);
         let in_tile_x = x & ((1 << self.tile_x_shift) - 1);
         let in_tile_y = y & ((1 << self.tile_y_shift) - 1);
         let texel = (in_tile_y << self.tile_x_shift) | in_tile_x;
         let start = tile * self.tile_bytes;
-        self.format
-            .decode(&self.bytes[start..start + self.tile_bytes], texel)
+        (&self.bytes[start..start + self.tile_bytes], texel)
     }
 }
 
@@ -482,6 +589,45 @@ mod tests {
         assert_eq!(tlut.palette_bytes(bank + 1, 32), Some(&[0x8e; 32][..]));
         assert!(tlut.palette_bytes(bank + 1, 33).is_none());
         assert!(tlut.palette_bytes(bank, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn validates_visible_ci8_indices_and_filters_decoded_palette_colors() {
+        let mut ram = WiiRam::default();
+        let source = ADDRESS + 32;
+        let bank = 0x230;
+        let mut tlut = GxTlut::default();
+        let palette = ram.dma_bytes(source, 32).unwrap();
+        palette[30..32].copy_from_slice(&[0xfc, 0]); // Entry 15 is opaque red.
+        palette[..2].copy_from_slice(&[0x0f, 0xff]); // Entry zero is transparent white.
+        tlut.load(source >> 5, bank | (1 << 10), &ram).unwrap();
+        let image = ram.dma_bytes(ADDRESS, 32).unwrap();
+        image.fill(255);
+        image[..2].copy_from_slice(&[15, 0]);
+
+        let mut bp = [0; 256];
+        bp[0x88] = (9 << 20) | 1;
+        bp[0x94] = ADDRESS >> 5;
+        bp[0x98] = bank | (2 << 10);
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        assert!(matches!(
+            GxTexture::from_bp(&bp, 0, &ram),
+            Err(GxTextureError::PaletteUnloaded)
+        ));
+        let texture = GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)).unwrap();
+        assert_eq!(texture.sample(128, 64), [255, 127, 127, 127]);
+
+        bp[0x98] |= 1 << 10;
+        assert!(matches!(
+            GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
+            Err(GxTextureError::PaletteFormat)
+        ));
+        bp[0x98] &= !(1 << 10);
+        ram.dma_bytes(ADDRESS, 1).unwrap()[0] = 16;
+        assert!(matches!(
+            GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
+            Err(GxTextureError::PaletteUnloaded)
+        ));
     }
 
     #[test]
@@ -677,10 +823,10 @@ mod tests {
         bp[0x88] = 0; // A complete padded I4 tile is 32 bytes and fits here.
         assert!(GxTexture::from_bp(&bp, 0, &ram).is_ok());
         bp[0x94] = ADDRESS >> 5;
-        bp[0x88] = 8 << 20;
+        bp[0x88] = 10 << 20;
         assert!(matches!(
             GxTexture::from_bp(&bp, 0, &ram),
-            Err(GxTextureError::Format(8))
+            Err(GxTextureError::Format(10))
         ));
         bp[0x88] = 6 << 20;
         bp[0x80] = 1;

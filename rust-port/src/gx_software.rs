@@ -256,7 +256,8 @@ impl<'a> DrawState<'a> {
                 .ok_or("GX software texture requires guest RAM")?;
             Some(RasterTexture {
                 layout: GxTexCoord0::from_state(bp, xf)?,
-                image: GxTexture::from_bp(bp, 0, ram).map_err(GxTextureError::message)?,
+                image: GxTexture::from_bp_with_tlut(bp, 0, ram, draw.tlut)
+                    .map_err(GxTextureError::message)?,
             })
         } else {
             None
@@ -747,6 +748,7 @@ mod tests {
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 guest_ram: None,
+                tlut: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -819,6 +821,7 @@ mod tests {
                     tev_registers: &registers,
                     xf: &xf,
                     guest_ram: None,
+                    tlut: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -897,6 +900,7 @@ mod tests {
                     tev_registers: &registers,
                     xf: &xf,
                     guest_ram: None,
+                    tlut: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -942,6 +946,7 @@ mod tests {
                     tev_registers: &registers,
                     xf: &xf,
                     guest_ram: None,
+                    tlut: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -972,6 +977,7 @@ mod tests {
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 guest_ram: None,
+                tlut: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -1016,6 +1022,7 @@ mod tests {
                     tev_registers: &registers,
                     xf: &xf,
                     guest_ram: None,
+                    tlut: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -1059,6 +1066,7 @@ mod tests {
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 guest_ram: None,
+                tlut: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -1097,6 +1105,7 @@ mod tests {
                             tev_registers: &GxTevRegisters::default(),
                             xf: &xf,
                             guest_ram: None,
+                            tlut: None,
                             target: GxRenderTarget {
                                 width: 8,
                                 height: 8,
@@ -1183,6 +1192,7 @@ mod tests {
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
                 guest_ram: None,
+                tlut: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
