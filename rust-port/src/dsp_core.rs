@@ -43,6 +43,7 @@ const DMA_MASK: u16 = 0xffef;
 const ACCELERATOR_SAMPLE: u16 = 0xffdd;
 const ACCELERATOR_SAMPLE_END_VECTOR: u16 = 0x000a;
 const RECENT_DMA_TRANSFERS: usize = 64;
+const SAMPLE_TRACE_FORMAT_LIMIT: usize = 8;
 
 /// A completed DSP data RAM writeback to Wii physical memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +83,33 @@ pub struct DspDmaRead {
     pub instruction_memory: bool,
 }
 
+/// Counts of ACDSAMP accesses, including attempts that faulted or were stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DspSampleReadStats {
+    pub reads: u64,
+    pub nonzero: u64,
+    pub stopped: u64,
+    pub faults: u64,
+    pub first_pc: Option<u16>,
+    pub first_nonzero_pc: Option<u16>,
+}
+
+impl DspSampleReadStats {
+    fn record(&mut self, pc: u16, stopped: bool, sample: Option<u16>) {
+        self.reads += 1;
+        self.first_pc.get_or_insert(pc);
+        match sample {
+            None => self.faults += 1,
+            Some(_) if stopped => self.stopped += 1,
+            Some(0) => {}
+            Some(_) => {
+                self.nonzero += 1;
+                self.first_nonzero_pc.get_or_insert(pc);
+            }
+        }
+    }
+}
+
 /// Cumulative diagnostics since tracing was enabled for this DSP core.
 #[derive(Debug)]
 pub struct DspDmaWritebackReport {
@@ -98,6 +126,9 @@ pub struct DspDmaWritebackReport {
     monitored_range: Option<Range<u32>>,
     recent: VecDeque<DspDmaWriteback>,
     recent_reads: VecDeque<DspDmaRead>,
+    sample_reads: DspSampleReadStats,
+    sample_formats: Vec<(u16, DspSampleReadStats)>,
+    unlisted_sample_format_reads: u64,
 }
 
 impl DspDmaWritebackReport {
@@ -115,6 +146,9 @@ impl DspDmaWritebackReport {
             monitored_range: None,
             recent: VecDeque::with_capacity(RECENT_DMA_TRANSFERS),
             recent_reads: VecDeque::with_capacity(RECENT_DMA_TRANSFERS),
+            sample_reads: DspSampleReadStats::default(),
+            sample_formats: Vec::with_capacity(SAMPLE_TRACE_FORMAT_LIMIT),
+            unlisted_sample_format_reads: 0,
         }
     }
 
@@ -126,6 +160,39 @@ impl DspDmaWritebackReport {
     /// The most recent 64 reads, oldest first. Totals include evicted entries.
     pub fn recent_reads(&self) -> impl DoubleEndedIterator<Item = &DspDmaRead> + ExactSizeIterator {
         self.recent_reads.iter()
+    }
+
+    pub fn sample_reads(&self) -> &DspSampleReadStats {
+        &self.sample_reads
+    }
+
+    /// Exact FORMAT values for the first eight distinct formats, in access order.
+    pub fn sample_formats(&self) -> impl ExactSizeIterator<Item = (u16, &DspSampleReadStats)> {
+        self.sample_formats
+            .iter()
+            .map(|(format, stats)| (*format, stats))
+    }
+
+    /// Accesses included in aggregate totals for formats without a separate entry.
+    pub fn unlisted_sample_format_reads(&self) -> u64 {
+        self.unlisted_sample_format_reads
+    }
+
+    fn record_sample_read(&mut self, pc: u16, format: u16, stopped: bool, sample: Option<u16>) {
+        self.sample_reads.record(pc, stopped, sample);
+        if let Some((_, stats)) = self
+            .sample_formats
+            .iter_mut()
+            .find(|(key, _)| *key == format)
+        {
+            stats.record(pc, stopped, sample);
+        } else if self.sample_formats.len() < SAMPLE_TRACE_FORMAT_LIMIT {
+            let mut stats = DspSampleReadStats::default();
+            stats.record(pc, stopped, sample);
+            self.sample_formats.push((format, stats));
+        } else {
+            self.unlisted_sample_format_reads += 1;
+        }
     }
 
     fn record_read(&mut self, entry: DspDmaRead) {
@@ -1056,14 +1123,19 @@ impl DspCore {
             DMA_CPU_HIGH => Ok((self.dma.cpu_address >> 16) as u16),
             DMA_CPU_LOW => Ok(self.dma.cpu_address as u16),
             DMA_MASK => Ok(self.dma.mask),
-            ACCELERATOR_SAMPLE => self
-                .accelerator
-                .read_sample(ram)
-                .ok_or(DspFault::Accelerator {
+            ACCELERATOR_SAMPLE => {
+                let stopped = self.accelerator.reads_stopped;
+                let sample = self.accelerator.read_sample(ram);
+                let format = self.accelerator.format;
+                if let Some(report) = &mut self.dma.writebacks {
+                    report.record_sample_read(pc, format, stopped, sample);
+                }
+                sample.ok_or(DspFault::Accelerator {
                     pc,
-                    format: self.accelerator.format,
+                    format,
                     sample_address: self.accelerator.current,
-                }),
+                })
+            }
             0xfffc..=0xffff => Ok(mail.dsp_read(address as u8)),
             _ => self
                 .data
@@ -1500,6 +1572,98 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_trace_counts_stopped_reads_and_faults_without_recording_samples() {
+        let mut ram = WiiRam::default();
+        let mut mail = DspMailbox::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        core.accelerator.format = 0x000a;
+        core.accelerator.gain = 0x0800;
+        core.accelerator.current = 0x200;
+        core.accelerator.start = 0x200;
+        core.accelerator.end = 0x202;
+        assert!(ram.write(0x404, 2, 0x8102));
+        assert_eq!(
+            core.read_data(0x082e, ACCELERATOR_SAMPLE, &mut mail, &ram),
+            Ok(0)
+        );
+        assert!(core.dma_writeback_report().is_none());
+
+        core.enable_dma_writeback_report();
+        assert_eq!(
+            core.read_data(0x082f, ACCELERATOR_SAMPLE, &mut mail, &ram),
+            Ok(0)
+        );
+        assert_eq!(
+            core.read_data(0x0830, ACCELERATOR_SAMPLE, &mut mail, &ram),
+            Ok(0x8102)
+        );
+        assert_eq!(
+            core.read_data(0x0831, ACCELERATOR_SAMPLE, &mut mail, &ram),
+            Ok(0)
+        );
+        assert!(core.accelerator.write_config(0xffdc, 0));
+        core.accelerator.format = 0x1177;
+        assert_eq!(
+            core.read_data(0x0832, ACCELERATOR_SAMPLE, &mut mail, &ram),
+            Err(DspFault::Accelerator {
+                pc: 0x0832,
+                format: 0x1177,
+                sample_address: 0x200
+            })
+        );
+        let report = core.dma_writeback_report().unwrap();
+        assert_eq!(
+            *report.sample_reads(),
+            DspSampleReadStats {
+                reads: 4,
+                nonzero: 1,
+                stopped: 1,
+                faults: 1,
+                first_pc: Some(0x082f),
+                first_nonzero_pc: Some(0x0830),
+            }
+        );
+        let mut formats = report.sample_formats();
+        let (format, pcm) = formats.next().unwrap();
+        assert_eq!(format, 0x000a);
+        assert_eq!(
+            (pcm.reads, pcm.nonzero, pcm.stopped, pcm.faults),
+            (3, 1, 1, 0)
+        );
+        let (format, unsupported) = formats.next().unwrap();
+        assert_eq!(format, 0x1177);
+        assert_eq!(unsupported.faults, 1);
+        assert_eq!(unsupported.first_pc, Some(0x0832));
+        assert_eq!(unsupported.first_nonzero_pc, None);
+        assert_eq!(formats.len(), 0);
+        assert_eq!(report.unlisted_sample_format_reads(), 0);
+    }
+
+    #[test]
+    fn accelerator_trace_keeps_aggregate_totals_after_the_format_table_fills() {
+        let mut report = DspDmaWritebackReport::new();
+        for format in 0..10 {
+            report.record_sample_read(0x100, format, false, None);
+        }
+        report.record_sample_read(0x101, 0, false, Some(1));
+        assert_eq!(report.sample_reads().reads, 11);
+        assert_eq!(report.sample_reads().faults, 10);
+        assert_eq!(report.sample_reads().first_nonzero_pc, Some(0x101));
+        assert_eq!(report.unlisted_sample_format_reads(), 2);
+        assert_eq!(report.sample_formats().len(), SAMPLE_TRACE_FORMAT_LIMIT);
+        assert_eq!(report.sample_formats().next().unwrap().1.reads, 2);
+    }
 
     #[test]
     fn ax_voice_setup_programs_accelerator_configuration_with_hardware_masks() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Diagnostic GX renderer for unlit triangles.
+//! Diagnostic GX renderer for unlit triangles and quads.
 
 use crate::{
     gx_framebuffer::quantize_rgba6,
@@ -668,19 +668,48 @@ fn edge(first: ScreenVertex, second: ScreenVertex, x: f64, y: f64) -> f64 {
 
 impl GxDrawSink for GxSoftwareRenderer {
     fn draw(&mut self, mut draw: GxDraw<'_>) -> Result<(), &'static str> {
-        if draw.topology != GxTopology::Triangles || !draw.vertices.len().is_multiple_of(3) {
-            return Err("GX software requires complete independent triangles");
-        }
+        let quads = match draw.topology {
+            GxTopology::Triangles if draw.vertices.len().is_multiple_of(3) => false,
+            GxTopology::Triangles => {
+                return Err("GX software requires complete independent triangles");
+            }
+            GxTopology::Quads => true,
+            _ => return Err("GX software supports only independent triangles and quads"),
+        };
+        let vertices = draw
+            .vertices
+            .iter()
+            .filter(|vertex| !quads || vertex.position.is_some());
+        let count = if quads {
+            let count = vertices.clone().count();
+            let tail = count % 4;
+            if tail == 3 { count } else { count - tail }
+        } else {
+            draw.vertices.len()
+        };
         let state = DrawState::from_draw(&draw)?;
         self.vertices.clear();
         self.vertices
-            .try_reserve(draw.vertices.len())
+            .try_reserve(count)
             .map_err(|_| "GX software transform buffer allocation")?;
-        for vertex in draw.vertices {
+        for vertex in vertices.take(count) {
             self.vertices.push(state.transform(vertex, draw.xf)?);
         }
-        for triangle in self.vertices.chunks_exact(3) {
-            state.clip_and_rasterize([triangle[0], triangle[1], triangle[2]], &mut draw.target);
+
+        if quads {
+            // GX uses the 0–2 diagonal and draws a final group of three as a triangle.
+            let (complete, remainder) = self.vertices.as_chunks::<4>();
+            for &[a, b, c, d] in complete {
+                state.clip_and_rasterize([a, b, c], &mut draw.target);
+                state.clip_and_rasterize([a, c, d], &mut draw.target);
+            }
+            if let &[a, b, c] = remainder {
+                state.clip_and_rasterize([a, b, c], &mut draw.target);
+            }
+        } else {
+            for &triangle in self.vertices.as_chunks::<3>().0 {
+                state.clip_and_rasterize(triangle, &mut draw.target);
+            }
         }
         Ok(())
     }
@@ -917,6 +946,89 @@ mod tests {
         assert_eq!(color[2 * 8 + 4], [0; 4], "nearer stored depth");
         assert_eq!(depth[2 * 8 + 4], 2);
         assert_eq!(color[4 * 8 + 4], [0; 4], "outside triangle");
+    }
+
+    #[test]
+    fn draws_quads_in_gx_winding_and_consumes_partial_groups() {
+        let (mut bp, mut xf) = state();
+        bp[0] |= CULL_BACK << CULL_SHIFT;
+        bp[0x40] = 1 | (7 << 1) | 16; // Always write depth so overlap is visible in blending.
+        bp[0x41] = 8 | 1 | (4 << 8) | (5 << 5);
+        xf[0x1010] = 1;
+        let [mut a, mut b, mut d] = triangle();
+        let mut c = d;
+        c.position = Some([0.0, -0.5, -0.5]);
+        for (vertex, color) in [&mut a, &mut b, &mut c, &mut d].into_iter().zip([
+            [255, 0, 0, 128],
+            [0, 255, 0, 128],
+            [0, 0, 255, 128],
+            [255, 255, 255, 128],
+        ]) {
+            vertex.colors = [Some(color), None];
+        }
+
+        let mut renderer = GxSoftwareRenderer::default();
+        let registers = GxTevRegisters::default();
+        let mut render = |topology, vertices: &[GxVertex]| {
+            let mut color = [[0; 4]; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            renderer
+                .draw(GxDraw {
+                    topology,
+                    vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    guest_ram: None,
+                    tlut: None,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+            (color, depth)
+        };
+        let expected = render(GxTopology::Triangles, &[a, b, c, a, c, d]);
+        assert_eq!(render(GxTopology::Quads, &[a, b, c, d]), expected);
+        let (color, depth) = expected;
+        // The 0–2 diagonal crosses pixel centers here. Each gets one blend, with no seam.
+        assert_eq!(color[2 * 8 + 2], [112, 0, 16, 255]);
+        for y in 0..8 {
+            for x in 0..8 {
+                let covered = (2..6).contains(&x) && (2..6).contains(&y);
+                assert_eq!(depth[y * 8 + x], if covered { 4 } else { MAX_DEPTH });
+            }
+        }
+
+        let skipped = GxVertex {
+            position: None,
+            ..a
+        };
+        let extra = GxVertex {
+            position: Some([f32::NAN, 0.0, 0.0]),
+            ..a
+        };
+        assert_eq!(render(GxTopology::Quads, &[a, skipped, b, c, d]), expected);
+        assert_eq!(render(GxTopology::Quads, &[a, b, c, d, extra]), expected);
+        assert_eq!(
+            render(GxTopology::Quads, &[a, b, c, d, extra, extra]),
+            expected
+        );
+        assert_eq!(
+            render(GxTopology::Quads, &[extra, extra]),
+            ([[0; 4]; 64], [MAX_DEPTH; 64])
+        );
+        assert_eq!(
+            render(GxTopology::Quads, &[a, b, c]),
+            render(GxTopology::Triangles, &[a, b, c])
+        );
+        assert_eq!(
+            render(GxTopology::Quads, &[a, b, c, d, a, b, c]),
+            render(GxTopology::Triangles, &[a, b, c, a, c, d, a, b, c])
+        );
     }
 
     #[test]

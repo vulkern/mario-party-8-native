@@ -139,6 +139,8 @@ pub struct WiiBluetoothDiagnostics {
     pub l2cap_signals_received: u64,
     /// Guest L2CAP signaling packets rejected after basic ACL framing.
     pub l2cap_signals_rejected: u64,
+    /// Most recent correctly framed guest Connection Response, including refusals.
+    pub last_l2cap_connect_response: Option<WiiL2capConnectionResponse>,
     /// Fully framed HCI commands taken by the adapter, including unsupported ones.
     pub hci_commands_received: u64,
     /// Virtual links currently established in the adapter.
@@ -147,6 +149,19 @@ pub struct WiiBluetoothDiagnostics {
     pub hid_ready_links: u8,
     recent: [u16; HCI_TRACE_CAPACITY],
     recent_len: usize,
+}
+
+/// Guest L2CAP Connection Response fields in wire order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WiiL2capConnectionResponse {
+    /// CID assigned by the guest to the requested channel.
+    pub destination_cid: u16,
+    /// CID originally proposed by the virtual remote.
+    pub source_cid: u16,
+    /// Connection result code.
+    pub result: u16,
+    /// Additional status, such as a pending authentication request.
+    pub status: u16,
 }
 
 impl WiiBluetoothDiagnostics {
@@ -886,6 +901,9 @@ impl WiiBluetooth {
         }
         match u16::from_le_bytes([cid_low, cid_high]) {
             SIGNALING_CID => {
+                if let Some(response) = l2cap::connection_response_metadata(packet.payload) {
+                    self.diagnostics.last_l2cap_connect_response = Some(response);
+                }
                 // Each accepted command can enqueue one signaling packet.
                 if self.acl_outgoing.len() == MAX_ACL_SIGNALS {
                     return Err(AclSubmitError::EventQueueFull);
@@ -1111,6 +1129,64 @@ mod tests {
         expect_next_event(adapter, bytes);
         let mut output = [0; MAX_EVENT_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn diagnostics_retain_only_the_last_framed_l2cap_connection_response() {
+        let mut adapter = WiiBluetooth::default();
+        adapter.links[0] = RemoteLink::Connected;
+        assert_eq!(adapter.diagnostics().last_l2cap_connect_response, None);
+        assert_eq!(adapter.submit_command(&[0x0d, 8, 4, 0, 1, 5, 0]), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 6, 1, 0x0d, 8, 0, 0, 1]);
+        assert_eq!(adapter.read_acl(&mut [0; 32]), Ok(Some(16)));
+
+        let mut response = [
+            0, 0x21, 16, 0, 12, 0, 1, 0, 3, 1, 8, 0, 0x50, 0, 0x40, 0, 1, 0, 1, 0,
+        ];
+        assert_eq!(adapter.submit_acl(&response), Ok(()));
+        let pending = WiiL2capConnectionResponse {
+            destination_cid: 0x50,
+            source_cid: 0x40,
+            result: 1,
+            status: 1,
+        };
+        assert_eq!(
+            adapter.diagnostics().last_l2cap_connect_response,
+            Some(pending)
+        );
+        expect_event(&mut adapter, &[0x13, 5, 1, 0, 1, 1, 0]);
+        response[10] = 7;
+        assert_eq!(
+            adapter.submit_acl(&response),
+            Err(AclSubmitError::InvalidPacket)
+        );
+        assert_eq!(
+            adapter.diagnostics().last_l2cap_connect_response,
+            Some(pending)
+        );
+
+        response[10] = 8;
+        response[12] = 0;
+        response[16] = 3;
+        response[18] = 0;
+        assert_eq!(adapter.submit_acl(&response), Ok(()));
+        expect_event(&mut adapter, &[0x13, 5, 1, 0, 1, 1, 0]);
+        let refused = WiiL2capConnectionResponse {
+            destination_cid: 0,
+            source_cid: 0x40,
+            result: 3,
+            status: 0,
+        };
+        assert_eq!(
+            adapter.diagnostics().last_l2cap_connect_response,
+            Some(refused)
+        );
+        assert_eq!(adapter.read_acl(&mut [0; 32]), Ok(None));
+        adapter.close_transport();
+        assert_eq!(
+            adapter.diagnostics().last_l2cap_connect_response,
+            Some(refused)
+        );
     }
 
     #[test]

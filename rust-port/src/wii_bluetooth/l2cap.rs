@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Basic-mode L2CAP signaling for a virtual Wii Remote’s two HID channels.
 
+use super::WiiL2capConnectionResponse;
 use crate::wii_bluetooth_acl::MAX_PAYLOAD_LEN;
 
 pub(super) const SIGNALING_CID: u16 = 1;
@@ -299,17 +300,13 @@ impl HidChannels {
         id: u8,
         body: &[u8],
     ) -> Result<Option<OutgoingSignal>, InvalidSignal> {
-        let &[dl, dh, sl, sh, rl, rh, tl, th] = body else {
-            return Err(InvalidSignal);
-        };
+        let response = parse_connection_response(body).ok_or(InvalidSignal)?;
         let channel = self.channels.iter().position(|phase| {
             matches!(phase, Channel::Connecting { id: expected, sent: true } if *expected == id)
         }).ok_or(InvalidSignal)?;
-        let peer_cid = u16::from_le_bytes([dl, dh]);
-        let local_cid = u16::from_le_bytes([sl, sh]);
-        let result = u16::from_le_bytes([rl, rh]);
-        let status = u16::from_le_bytes([tl, th]);
-        match (result, status) {
+        let peer_cid = response.destination_cid;
+        let local_cid = response.source_cid;
+        match (response.result, response.status) {
             (0, _) if local_cid == LOCAL_CIDS[channel] && peer_cid >= MIN_DYNAMIC_CID => {
                 if self.has_peer_cid(peer_cid) {
                     return Err(InvalidSignal);
@@ -418,6 +415,25 @@ impl HidChannels {
             None
         })
     }
+}
+
+pub(super) fn connection_response_metadata(payload: &[u8]) -> Option<WiiL2capConnectionResponse> {
+    let [12, 0, 1, 0, CONNECTION_RESPONSE, 1..=255, 8, 0, body @ ..] = payload else {
+        return None;
+    };
+    parse_connection_response(body)
+}
+
+fn parse_connection_response(body: &[u8]) -> Option<WiiL2capConnectionResponse> {
+    let [dl, dh, sl, sh, rl, rh, tl, th] = *body else {
+        return None;
+    };
+    Some(WiiL2capConnectionResponse {
+        destination_cid: u16::from_le_bytes([dl, dh]),
+        source_cid: u16::from_le_bytes([sl, sh]),
+        result: u16::from_le_bytes([rl, rh]),
+        status: u16::from_le_bytes([tl, th]),
+    })
 }
 
 fn channel_for(cid: u16) -> Result<usize, InvalidSignal> {
