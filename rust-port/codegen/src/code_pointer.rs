@@ -59,13 +59,11 @@ pub(crate) fn small_data_targets(
         _ => return None,
     };
     let table = anchors[slot].wrapping_add(word as i16 as i32 as u32);
-    if table & 3 != 0
-        || dol.data_range(table, 8).is_err()
-        || !stored_as_object_table(dol, address, destination)
-    {
+    if table & 3 != 0 || dol.data_range(table, 8).is_err() {
         return None;
     }
-    virtual_methods(dol, table).or_else(|| method_run(dol, table, 0))
+    let methods = virtual_methods(dol, table).or_else(|| method_run(dol, table, 0))?;
+    stored_as_object_table(dol, address, destination).then_some(methods)
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
@@ -97,9 +95,8 @@ pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
         if let Some((destination, target)) = materialized {
             if dol.text_range(target, 4).is_ok() {
                 targets.push(target);
-            } else if dol.data_range(target, 12).is_ok()
+            } else if let Some(methods) = virtual_methods(dol, target)
                 && stored_as_object_table(dol, next, destination)
-                && let Some(methods) = virtual_methods(dol, target)
             {
                 targets.extend(methods);
             }
@@ -120,6 +117,7 @@ fn preserves_register(word: u32, register: u32) -> bool {
         7 | 8 | 12..=15 | 32 | 34 | 40 | 42 => rt != register,
         20 | 21 | 23..=29 => ra != register,
         31 => match (word >> 1) & 0x3ff {
+            0 | 32 => true,                        // cmp, cmpl
             11 | 75 | 266 | 778 => rt != register, // mulhwu, mulhw, add, addo
             444 => ra != register,                 // or, including mr
             _ => false,
@@ -130,20 +128,39 @@ fn preserves_register(word: u32, register: u32) -> bool {
 }
 
 fn stored_as_object_table(dol: &Dol<'_>, materialized: u32, register: u32) -> bool {
-    for offset in (4..=32).step_by(4) {
-        let Some(word) = materialized
-            .checked_add(offset)
-            .and_then(|pc| text_word(dol, pc))
-        else {
-            break;
+    // EABI nonvolatile registers often hold a shared table at a loop's entry.
+    // Follow their value across local branches and returning calls.
+    const WINDOW: usize = 256;
+    let mut visited = [false; WINDOW];
+    let mut pending = vec![materialized.wrapping_add(4)];
+    while let Some(pc) = pending.pop() {
+        let Some(offset) = pc.checked_sub(materialized) else {
+            continue;
+        };
+        let index = (offset / 4) as usize;
+        if index == 0 || index >= WINDOW || std::mem::replace(&mut visited[index], true) {
+            continue;
+        }
+        let Some(word) = text_word(dol, pc) else {
+            continue;
         };
         let rt = (word >> 21) & 31;
         let ra = (word >> 16) & 31;
         if word >> 26 == 36 && rt == register && ra != 0 && ra != register && word as u16 == 0 {
             return true;
         }
-        if !preserves_register(word, register) {
-            break;
+        let next = pc.wrapping_add(4);
+        match word >> 26 {
+            16 if word & 1 == 0 => {
+                pending.push(next);
+                pending.push(crate::branch_target(pc, word, 0xfffc, 16));
+            }
+            18 if word & 1 == 0 => {
+                pending.push(crate::branch_target(pc, word, 0x03ff_fffc, 26));
+            }
+            16 | 18 if register >= 14 => pending.push(next),
+            _ if preserves_register(word, register) => pending.push(next),
+            _ => {}
         }
     }
     false
@@ -274,5 +291,34 @@ mod tests {
         image[last..].copy_from_slice(b"NW4R");
         let dol = Dol::parse(&image).unwrap();
         assert_eq!(targets(&dol, TEXT, 0x3c60_8023), [TEXT + 16, TEXT + 20]);
+    }
+
+    #[test]
+    fn follows_nonvolatile_table_pointer_into_a_loop_after_a_call() {
+        const WORDS: usize = 32;
+        let mut image = fixture(0x901f_0000, TEXT + 16);
+        let table = image.split_off(0x118);
+        image.truncate(0x100);
+        image[0x1c..0x20].copy_from_slice(&(0x100u32 + 4 * WORDS as u32).to_be_bytes());
+        image[0x90..0x94].copy_from_slice(&(4 * WORDS as u32).to_be_bytes());
+        let mut code = [RETURN; WORDS];
+        code[0] = 0x3e60_8023; // lis r19,0x8023
+        code[1] = 0x3a73_1000; // addi r19,r19,0x1000
+        code[2] = 0x4800_0058; // b .+88 to the loop condition
+        code[4] = 0x4800_006d; // bl .+108 to a returning callee
+        code[5] = 0x927f_0000; // stw r19,0(r31)
+        code[24] = 0x4082_ffb0; // bne .-80 to the loop body
+        image.extend(code.into_iter().flat_map(u32::to_be_bytes));
+        image.extend(table);
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(targets(&dol, TEXT, code[0]), [TEXT + 16, TEXT + 20]);
+
+        // A call can clobber a volatile register, so the same layout alone
+        // cannot prove a table installation through r3.
+        image[0x100..0x104].copy_from_slice(&0x3c60_8023u32.to_be_bytes());
+        image[0x104..0x108].copy_from_slice(&0x3863_1000u32.to_be_bytes());
+        image[0x114..0x118].copy_from_slice(&0x907f_0000u32.to_be_bytes());
+        let dol = Dol::parse(&image).unwrap();
+        assert!(targets(&dol, TEXT, 0x3c60_8023).is_empty());
     }
 }
