@@ -9,6 +9,10 @@ use crate::{
 const RAM_WORDS: usize = 0x1000;
 const CR: usize = 0x12;
 const SR: usize = 0x13;
+const PRODL: usize = 0x14;
+const PRODM: usize = 0x15;
+const PRODH: usize = 0x16;
+const PRODM2: usize = 0x17;
 const ACM: usize = 0x1e;
 const CALL_STACK: usize = 0;
 const DATA_STACK: usize = 1;
@@ -352,6 +356,27 @@ impl DspCore {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let [left, right] = self.accumulators;
                 self.compare(left, right);
+                self.apply_extension(writes);
+            }
+            0x8400..=0x84ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                // The two middle words sum to 0x1_0000, cancelling the signed
+                // high word. AX can read these individual register values.
+                self.registers[PRODL..=PRODM2].copy_from_slice(&[0, 0xfff0, 0x00ff, 0x0010]);
+                self.apply_extension(writes);
+            }
+            0x8500..=0x85ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let high = i64::from(self.registers[PRODH] as i8) << 32;
+                let middle = i64::from(self.registers[PRODM]) + i64::from(self.registers[PRODM2]);
+                let product = high + (middle << 16) + i64::from(self.registers[PRODL]);
+                self.result_flags(
+                    product,
+                    false,
+                    false,
+                    product != i64::from(product as i32),
+                    product >> 30,
+                );
                 self.apply_extension(writes);
             }
             0x8a00..=0x8fff => {
@@ -731,7 +756,7 @@ impl DspCore {
                 let acc = &mut self.accumulators[reg - 0x10];
                 *acc = (*acc & 0xffff_ffff) | (i64::from(value as i8) << 32);
             }
-            CR | 0x16 => self.registers[reg] = value & 0xff,
+            CR | PRODH => self.registers[reg] = value & 0xff,
             SR => self.registers[SR] = value & !0x100,
             0x1c..=0x1d => {
                 let acc = &mut self.accumulators[reg - 0x1c];
@@ -900,6 +925,60 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_the_product_to_its_observable_register_encoding() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x8400_8500));
+        assert!(ram.write(0x104, 4, 0x8440_8500));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let original = [0x1234_5678, -0x1000];
+        core.accumulators = original;
+        core.registers[PRODL..=PRODM2].fill(0x1234);
+        let unchanged = SR_STICKY | SR_LOGIC_ZERO | SR_40_BIT;
+        core.registers[SR] = unchanged | SR_CARRY | SR_OVERFLOW | SR_SIGN | SR_WIDE;
+        let flags = core.registers[SR];
+
+        core.step(&mut mail, &mut ram).unwrap(); // PAL CLRP 0x8400.
+        assert_eq!(core.pc, 1);
+        assert_eq!(
+            &core.registers[PRODL..=PRODM2],
+            &[0, 0xfff0, 0x00ff, 0x0010]
+        );
+        assert_eq!(core.accumulators, original);
+        assert_eq!(core.registers[SR], flags);
+
+        core.step(&mut mail, &mut ram).unwrap(); // TSTPROD sees mathematical zero.
+        let zero = unchanged | SR_ZERO | SR_TOP_EQUAL;
+        assert_eq!(core.registers[SR], zero);
+
+        core.registers[0] = 0x200;
+        core.data[0x200] = 0xabcd;
+        core.step(&mut mail, &mut ram).unwrap(); // CLRP with a parallel load.
+        assert_eq!(core.registers[0x18], 0xabcd);
+        assert_eq!(core.registers[0], 0x201);
+        assert_eq!(core.registers[SR], zero);
+
+        core.load_register(PRODL, 0xffff);
+        core.load_register(PRODM, 0);
+        core.load_register(PRODM2, 0);
+        core.step(&mut mail, &mut ram).unwrap(); // TSTPROD sees the signed high word.
+        assert_eq!(
+            core.registers[SR],
+            unchanged | SR_SIGN | SR_WIDE | SR_TOP_EQUAL
+        );
+        assert_eq!(core.accumulators, original);
+    }
 
     #[test]
     fn compares_signed_immediates_against_the_whole_accumulator_without_writing_it() {

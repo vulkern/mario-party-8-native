@@ -10,6 +10,8 @@
 //! <https://github.com/dolphin-emu/dolphin/tree/master/Source/Core/Core/IOS/USB/Bluetooth>
 
 const RESET: u16 = 0x0c03;
+const READ_SCAN_ENABLE: u16 = 0x0c19;
+const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
 const READ_LOCAL_VERSION: u16 = 0x1001;
 const READ_LOCAL_FEATURES: u16 = 0x1003;
 const READ_BUFFER_SIZE: u16 = 0x1005;
@@ -75,6 +77,7 @@ impl CompleteEvent {
 #[derive(Default)]
 pub(crate) struct WiiBluetooth {
     pending: Option<CompleteEvent>,
+    scan_enable: u8,
 }
 
 impl WiiBluetooth {
@@ -100,18 +103,27 @@ impl WiiBluetooth {
         }
 
         let opcode = u16::from_le_bytes([low, high]);
-        let payload: Option<&[u8]> = match opcode {
-            RESET => Some(&[]),
-            READ_LOCAL_VERSION => Some(&LOCAL_VERSION),
-            READ_LOCAL_FEATURES => Some(&LOCAL_FEATURES),
-            READ_BUFFER_SIZE => Some(&BUFFER_SIZE),
-            READ_BD_ADDR => Some(&BD_ADDR),
-            _ => None,
-        };
-        let (status, data) = match payload {
-            Some(data) if parameters.is_empty() => (SUCCESS, data),
-            Some(_) => (INVALID_COMMAND_PARAMETERS, &[][..]),
-            None => (UNKNOWN_COMMAND, &[][..]),
+        let scan_enable = [self.scan_enable];
+        let (status, data): (u8, &[u8]) = match (opcode, parameters) {
+            (RESET, []) => {
+                self.scan_enable = 0;
+                (SUCCESS, &[])
+            }
+            (READ_SCAN_ENABLE, []) => (SUCCESS, &scan_enable),
+            (WRITE_SCAN_ENABLE, [mode @ 0..=3]) => {
+                self.scan_enable = *mode;
+                (SUCCESS, &[])
+            }
+            (READ_LOCAL_VERSION, []) => (SUCCESS, &LOCAL_VERSION),
+            (READ_LOCAL_FEATURES, []) => (SUCCESS, &LOCAL_FEATURES),
+            (READ_BUFFER_SIZE, []) => (SUCCESS, &BUFFER_SIZE),
+            (READ_BD_ADDR, []) => (SUCCESS, &BD_ADDR),
+            (
+                RESET | READ_SCAN_ENABLE | WRITE_SCAN_ENABLE | READ_LOCAL_VERSION
+                | READ_LOCAL_FEATURES | READ_BUFFER_SIZE | READ_BD_ADDR,
+                _,
+            ) => (INVALID_COMMAND_PARAMETERS, &[]),
+            _ => (UNKNOWN_COMMAND, &[]),
         };
         self.pending = Some(CompleteEvent::new(opcode, status, data));
         Ok(())
@@ -209,7 +221,7 @@ mod tests {
                 actual: 1
             })
         );
-        let mut packet = [0; 259];
+        let mut packet = [0; MAX_COMMAND_LEN + 1];
         packet[2] = 255;
         assert_eq!(
             adapter.submit_command(&packet),
@@ -226,7 +238,7 @@ mod tests {
     fn valid_frames_return_protocol_errors_for_unsupported_or_invalid_commands() {
         let mut adapter = WiiBluetooth::default();
         // The largest possible command body can still be framed for an unknown opcode.
-        let mut packet = [0; 258];
+        let mut packet = [0; MAX_COMMAND_LEN];
         packet[..3].copy_from_slice(&[0xf0, 0xfc, 255]);
         assert_eq!(adapter.submit_command(&packet), Ok(()));
         expect_event(&mut adapter, &[0x0e, 4, 1, 0xf0, 0xfc, 0x01]);
@@ -256,5 +268,39 @@ mod tests {
         expect_event(&mut adapter, &[0x0e, 4, 1, 3, 12, 0]);
         assert_eq!(adapter.submit_command(&[3, 12, 0]), Ok(()));
         expect_event(&mut adapter, &[0x0e, 4, 1, 3, 12, 0]);
+    }
+
+    #[test]
+    fn scan_enable_tracks_valid_writes_and_clears_on_reset() {
+        let mut adapter = WiiBluetooth::default();
+        let read = [0x19, 0x0c, 0];
+        assert_eq!(adapter.submit_command(&read), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 5, 1, 0x19, 0x0c, 0, 0]);
+
+        // Page Scan is the setting used by the Wii controller startup fixture.
+        for mode in [0, 1, 3, 2] {
+            assert_eq!(adapter.submit_command(&[0x1a, 0x0c, 1, mode]), Ok(()));
+            expect_event(&mut adapter, &[0x0e, 4, 1, 0x1a, 0x0c, 0]);
+            assert_eq!(adapter.submit_command(&read), Ok(()));
+            expect_event(&mut adapter, &[0x0e, 5, 1, 0x19, 0x0c, 0, mode]);
+        }
+
+        for bad_write in [
+            &[0x1a, 0x0c, 0][..],
+            &[0x1a, 0x0c, 1, 4],
+            &[0x1a, 0x0c, 2, 0, 0],
+        ] {
+            assert_eq!(adapter.submit_command(bad_write), Ok(()));
+            expect_event(&mut adapter, &[0x0e, 4, 1, 0x1a, 0x0c, 0x12]);
+        }
+        assert_eq!(adapter.submit_command(&[0x03, 0x0c, 1, 0]), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 4, 1, 0x03, 0x0c, 0x12]);
+        assert_eq!(adapter.submit_command(&read), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 5, 1, 0x19, 0x0c, 0, 2]);
+
+        assert_eq!(adapter.submit_command(&[0x03, 0x0c, 0]), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 4, 1, 0x03, 0x0c, 0]);
+        assert_eq!(adapter.submit_command(&read), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 5, 1, 0x19, 0x0c, 0, 0]);
     }
 }
