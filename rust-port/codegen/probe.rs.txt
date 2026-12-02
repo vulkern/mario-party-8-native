@@ -1,6 +1,8 @@
 mod generated;
 #[cfg(feature = "present")]
 mod probe_window;
+#[cfg(feature = "audio-output")]
+mod probe_audio;
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -76,6 +78,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut measure_frames = false;
     #[cfg(feature = "present")]
     let mut window_fps = None;
+    #[cfg(feature = "audio-output")]
+    let mut play_audio = false;
     for option in extra.chunks(2) {
         match option {
             [flag, directory] if flag == "--fonts" => {
@@ -108,6 +112,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             [flag, fps] if flag == "--window-fps" => {
                 window_fps = Some(fps.to_str().ok_or("expected a frame cap")?.parse::<u16>()?);
             }
+            #[cfg(feature = "audio-output")]
+            [flag, mode] if flag == "--audio-output" && mode == "wasapi" => play_audio = true,
             [flag, address] if flag == "--stop-at-pc" => {
                 let address = address
                     .to_str()
@@ -133,6 +139,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    #[cfg(feature = "audio-output")]
+    let mut audio = play_audio.then(probe_audio::ProbeAudio::open_default).transpose()?;
     if let Some(directory) = save_directory {
         if !boot_from_disc {
             return Err("--save-directory requires --disc to identify the title".into());
@@ -189,6 +197,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             (code, in_vector)
         });
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
+        #[cfg(feature = "audio-output")]
+        if count % 1024 == 0
+            && let Some(audio) = &mut audio
+        {
+            audio.service(&mut bus.0, started.elapsed());
+        }
         if capture_requested {
             let copies = bus.0.gx_display_copies();
             if copies != last_display_copy {
@@ -290,8 +304,11 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
         println!("Rust boot execution wall time {:.3} s", elapsed.as_secs_f64());
     }
     report_audio(bus);
-    if let Some((width, height)) = bus.0.capture_vi_rgba(&mut Vec::new()) {
-        println!("VI selected an RGBA scanout of {width}x{height}");
+    let mut rgba = Vec::new();
+    if let Some((width, height)) = bus.0.capture_vi_rgba(&mut rgba) {
+        report_image("VI-selected scanout", width, height, &rgba);
+    } else if let Some((width, height)) = bus.0.capture_gx_copy_rgba(&mut rgba) {
+        report_image("Latest GX copy", width, height, &rgba);
     }
     if let Some(buffer) = bus.0.latest_gx_display() {
         println!(
@@ -320,6 +337,20 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     if !output.is_empty() {
         println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
     }
+}
+
+fn report_image(source: &str, width: usize, height: usize, rgba: &[u8]) {
+    let mut pixels = rgba.chunks_exact(4);
+    let Some(first) = pixels.next() else {
+        return;
+    };
+    let mut nonblack = usize::from(first[..3] != [0, 0, 0]);
+    let mut varying = 0;
+    for pixel in pixels {
+        nonblack += usize::from(pixel[..3] != [0, 0, 0]);
+        varying += usize::from(pixel[..3] != first[..3]);
+    }
+    println!("{source}: {width}x{height}, {nonblack} nonblack pixels, {varying} differing from the first pixel");
 }
 
 fn report_audio(bus: &mut System) {

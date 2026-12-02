@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{fmt, io::Write, time::Duration};
+
+use mp8_disc::machine::{AudioDmaBlock, BootMachine};
+use wii_recomp_audio_output::{AudioOutput, OpenError, UnsupportedSampleRate};
+
+const SERVICE_INTERVAL: Duration = Duration::from_millis(2);
+const BLOCKS_PER_SERVICE: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AudioHandoffStats {
+    pub completed_blocks_taken: u64,
+    pub frames_queued_to_host: u64,
+    pub frames_rejected_by_full_queue: u64,
+    pub blocks_rejected_by_rate: u64,
+    pub drain_budget_hits: u64,
+    pub stream_failed: bool,
+}
+
+impl fmt::Display for AudioHandoffStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Windows audio handoff acquired {} guest blocks, queued {} stereo frames, \
+             rejected {} frames due to a full host queue, rejected {} blocks due to rate, \
+             reached the service budget {} times, stream error {}",
+            self.completed_blocks_taken,
+            self.frames_queued_to_host,
+            self.frames_rejected_by_full_queue,
+            self.blocks_rejected_by_rate,
+            self.drain_budget_hits,
+            if self.stream_failed {
+                "observed"
+            } else {
+                "none observed"
+            },
+        )
+    }
+}
+
+#[derive(Default)]
+struct Handoff {
+    last_service: Option<Duration>,
+    stats: AudioHandoffStats,
+}
+
+impl Handoff {
+    fn service(
+        &mut self,
+        elapsed: Duration,
+        stream_failed: bool,
+        mut take: impl FnMut() -> Option<AudioDmaBlock>,
+        mut submit: impl FnMut(&AudioDmaBlock) -> Result<usize, UnsupportedSampleRate>,
+    ) {
+        self.stats.stream_failed |= stream_failed;
+        if self.stats.stream_failed
+            || self
+                .last_service
+                .is_some_and(|last| elapsed.saturating_sub(last) < SERVICE_INTERVAL)
+        {
+            return;
+        }
+        self.last_service = Some(elapsed);
+
+        for _ in 0..BLOCKS_PER_SERVICE {
+            let Some(block) = take() else { return };
+            self.stats.completed_blocks_taken += 1;
+            match submit(&block) {
+                Ok(accepted) => {
+                    // An unaccepted suffix is already late. Never wait for
+                    // the host, retry it, or call the DMA service here.
+                    self.stats.frames_queued_to_host += accepted as u64;
+                    self.stats.frames_rejected_by_full_queue +=
+                        (block.frames.len() - accepted) as u64;
+                }
+                Err(_) => self.stats.blocks_rejected_by_rate += 1,
+            }
+        }
+        self.stats.drain_budget_hits += 1;
+    }
+}
+
+pub(super) struct ProbeAudio {
+    output: Option<AudioOutput>,
+    handoff: Handoff,
+}
+
+impl ProbeAudio {
+    pub(super) fn open_default() -> Result<Self, OpenError> {
+        Ok(Self {
+            output: Some(AudioOutput::open_default()?),
+            handoff: Handoff::default(),
+        })
+    }
+
+    /// Drain already-completed DMA blocks. Call outside guest instruction or
+    /// device execution, using the host's elapsed timestamp for this quantum.
+    pub(super) fn service(&mut self, machine: &mut BootMachine, elapsed: Duration) {
+        let Some(output) = &mut self.output else {
+            return;
+        };
+        self.handoff.service(
+            elapsed,
+            output.stream_failed(),
+            || machine.take_buffered_audio_pcm(),
+            |block| output.submit(block.sample_rate_hz, &block.frames),
+        );
+    }
+}
+
+impl Drop for ProbeAudio {
+    fn drop(&mut self) {
+        if let Some(output) = self.output.take() {
+            self.handoff.stats.stream_failed |= output.stream_failed();
+            // Close the endpoint before reporting. There is no added delay
+            // to play out samples that are still queued at shutdown.
+            drop(output);
+            let stats = self.handoff.stats;
+            let _ = writeln!(std::io::stderr().lock(), "{stats}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    #[test]
+    fn handoff_is_bounded_and_counts_accepted_and_rejected_frames() {
+        let mut blocks: VecDeque<_> = (0..35)
+            .map(|marker| AudioDmaBlock {
+                sample_rate_hz: if marker % 2 == 0 { 32_000 } else { 48_000 },
+                frames: [[marker, -marker]; 8],
+            })
+            .collect();
+        let mut handoff = Handoff::default();
+        let mut seen = 0;
+        for (millis, consumed) in [(0, 16), (1, 16), (2, 32), (2, 32), (1, 32), (20, 35)] {
+            handoff.service(
+                Duration::from_millis(millis),
+                false,
+                || blocks.pop_front(),
+                |block| {
+                    assert_eq!(block.frames, [[seen, -seen]; 8]);
+                    let even = seen % 2 == 0;
+                    assert_eq!(block.sample_rate_hz, if even { 32_000 } else { 48_000 });
+                    seen += 1;
+                    Ok(if even { 8 } else { 3 })
+                },
+            );
+            assert_eq!(seen, consumed);
+        }
+        assert!(blocks.is_empty());
+        assert_eq!(
+            handoff.stats,
+            AudioHandoffStats {
+                completed_blocks_taken: 35,
+                frames_queued_to_host: 195,
+                frames_rejected_by_full_queue: 85,
+                drain_budget_hits: 2,
+                ..AudioHandoffStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_rates_are_counted_and_stream_failure_stops_the_handoff() {
+        let mut handoff = Handoff::default();
+        let mut invalid = Some(AudioDmaBlock {
+            sample_rate_hz: 44_100,
+            frames: [[0; 2]; 8],
+        });
+        handoff.service(
+            Duration::ZERO,
+            false,
+            || invalid.take(),
+            |block| Err(UnsupportedSampleRate(block.sample_rate_hz)),
+        );
+        assert_eq!(handoff.stats.completed_blocks_taken, 1);
+        assert_eq!(handoff.stats.blocks_rejected_by_rate, 1);
+        assert_eq!(handoff.stats.frames_queued_to_host, 0);
+        for (millis, failure) in [(1, true), (10, false)] {
+            handoff.service(
+                Duration::from_millis(millis),
+                failure,
+                || panic!("a failed stream must not drain guest PCM"),
+                |_| panic!("a failed stream must not accept PCM"),
+            );
+        }
+        assert!(handoff.stats.stream_failed);
+    }
+}

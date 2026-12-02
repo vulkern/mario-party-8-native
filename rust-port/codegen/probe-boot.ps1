@@ -19,6 +19,8 @@ param(
     [switch] $SoftwareGx,
     [switch] $MeasureFrames,
     [switch] $Present,
+    [switch] $PlayAudio,
+    [switch] $CompileOnly,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 240) })]
     [int] $PresentationFps = 0
 )
@@ -39,6 +41,10 @@ if ($Present) {
     $probeArgs += '--window-fps', $PresentationFps.ToString()
 } elseif ($PresentationFps -ne 0) {
     throw '-PresentationFps requires -Present.'
+}
+if ($PlayAudio) {
+    if ($env:OS -ne 'Windows_NT') { throw 'Rust audio playback through WASAPI requires Windows.' }
+    $probeArgs += '--audio-output', 'wasapi'
 }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
@@ -73,23 +79,30 @@ mp8-disc = { path = "../../../rust-port" }
     if ($Present) {
         $manifestText += "`n" + 'mp8-graphics-output = { path = "../../../rust-port/graphics-output" }'
     }
-    $manifestText += "`n`n[features]`npresent = []"
+    if ($PlayAudio) {
+        $manifestText += "`n" + 'wii-recomp-audio-output = { path = "../../../rust-port/audio-output" }'
+    }
+    $manifestText += "`n`n[features]`npresent = []`naudio-output = []"
     if (!(Test-Path -LiteralPath $manifest) -or (Get-Content -LiteralPath $manifest -Raw).TrimEnd() -cne $manifestText.TrimEnd()) {
         Set-Content -LiteralPath $manifest -Value $manifestText -Encoding Ascii
     }
-    $sourceProbe = Join-Path $PSScriptRoot 'probe.rs.txt'
-    $localProbe = Join-Path $work 'probe.rs'
-    if (!(Test-Path -LiteralPath $localProbe) -or
-        (Get-FileHash -LiteralPath $sourceProbe).Hash -ne (Get-FileHash -LiteralPath $localProbe).Hash) {
-        Copy-Item -LiteralPath $sourceProbe -Destination $localProbe
-    }
-    if ($Present) {
-        $sourceWindow = Join-Path $PSScriptRoot 'probe-window.rs.txt'
-        $localWindow = Join-Path $work 'probe_window.rs'
-        if (!(Test-Path -LiteralPath $localWindow) -or
-            (Get-FileHash -LiteralPath $sourceWindow).Hash -ne (Get-FileHash -LiteralPath $localWindow).Hash) {
-            Copy-Item -LiteralPath $sourceWindow -Destination $localWindow
+    $templates = @{ 'probe.rs.txt' = 'probe.rs' }
+    if ($Present) { $templates['probe-window.rs.txt'] = 'probe_window.rs' }
+    if ($PlayAudio) { $templates['probe-audio.rs.txt'] = 'probe_audio.rs' }
+    foreach ($template in $templates.GetEnumerator()) {
+        $source = Join-Path $PSScriptRoot $template.Key
+        $local = Join-Path $work $template.Value
+        if (!(Test-Path -LiteralPath $local) -or
+            (Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $local).Hash) {
+            Copy-Item -LiteralPath $source -Destination $local
         }
+    }
+    $cargoFeatures = @()
+    $cargoToolchain = @()
+    if ($Present) { $cargoFeatures += @('--features', 'present') }
+    if ($PlayAudio) {
+        $cargoFeatures += @('--features', 'audio-output')
+        $cargoToolchain += '+stable-x86_64-pc-windows-msvc'
     }
     $rootFile = Join-Path $work 'roots.txt'
     $roots = @($Root)
@@ -117,12 +130,15 @@ mp8-disc = { path = "../../../rust-port" }
             }
         }
 
+        if ($CompileOnly) {
+            cargo @cargoToolchain build --offline --manifest-path $manifest @cargoFeatures
+            if ($LASTEXITCODE -ne 0) { throw "Boot probe compilation failed ($LASTEXITCODE)." }
+            break
+        }
         $observed = Join-Path $work "indirect-$runId-$pass.txt"
         $argsForPass = @($probeArgs)
         if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
-        $cargoFeatures = @()
-        if ($Present) { $cargoFeatures = @('--features', 'present') }
-        cargo run --offline --manifest-path $manifest @cargoFeatures -- $dol $InstructionLimit @argsForPass
+        cargo @cargoToolchain run --offline --manifest-path $manifest @cargoFeatures -- $dol $InstructionLimit @argsForPass
         if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
         if (!(Test-Path -LiteralPath $observed -PathType Leaf)) { break }
 

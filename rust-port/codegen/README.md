@@ -31,6 +31,10 @@ presentation needs its own timing source.
 On Windows pass `-Present` to open a resizable output window once the probe
 captures a GX display copy. `-PresentationFps` accepts 30–240 or 0 for
 uncapped new-image submissions. The cap does not change guest timing.
+On Windows, `-PlayAudio` enables optional WASAPI output through the default
+device and builds the probe with Rust's stable MSVC toolchain. Combine it with
+`-CompileOnly` to verify the build without opening the device or running the
+guest. The default probe stays headless and silent.
 Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
 targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
