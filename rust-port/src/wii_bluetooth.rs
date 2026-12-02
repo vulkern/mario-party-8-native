@@ -95,12 +95,14 @@ const MAX_ACL_SIGNALS: usize = 16;
 const HCI_TRACE_CAPACITY: usize = 16;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
+// Match the controller revision exposed by the existing virtual adapter. The
+// Wii SDK requests a vendor firmware download when the low 12 bits are 0x0a7.
 const LOCAL_VERSION: [u8; 8] = [
     0x03, // HCI version
-    0xa7, 0x40, // HCI revision
+    0x40, 0x0c, // HCI revision
     0x03, // LMP version
     0x0f, 0x00, // Manufacturer
-    0x0e, 0x43, // LMP subversion
+    0x40, 0x0c, // LMP subversion
 ];
 const LOCAL_FEATURES: [u8; 8] = [0xff, 0xff, 0x8d, 0xfe, 0x9b, 0xf9, 0x00, 0x80];
 // The RVL-CNT-01 profile used by the existing runtime.
@@ -1518,7 +1520,7 @@ mod tests {
             (
                 [0x01, 0x10, 0],
                 &[
-                    0x0e, 12, 1, 0x01, 0x10, 0, 0x03, 0xa7, 0x40, 0x03, 0x0f, 0x00, 0x0e, 0x43,
+                    0x0e, 12, 1, 0x01, 0x10, 0, 0x03, 0x40, 0x0c, 0x03, 0x0f, 0x00, 0x40, 0x0c,
                 ],
             ),
             (
@@ -1536,6 +1538,18 @@ mod tests {
             assert_eq!(adapter.submit_command(command), Ok(()));
             expect_event(&mut adapter, event);
         }
+    }
+
+    #[test]
+    fn local_version_does_not_request_the_wii_sdk_vendor_firmware_download() {
+        let mut adapter = WiiBluetooth::default();
+        let mut event = [0; MAX_EVENT_LEN];
+        assert_eq!(adapter.submit_command(&[0x01, 0x10, 0]), Ok(()));
+        assert_eq!(adapter.read_event(&mut event), Ok(Some(14)));
+        assert_eq!(&event[..7], &[0x0e, 12, 1, 0x01, 0x10, 0, 3]);
+        let revision = u16::from_le_bytes([event[7], event[8]]);
+        assert_eq!(revision & 0x0fff, 0x0c40);
+        assert_ne!(revision & 0x0fff, 0x00a7);
     }
 
     #[test]
