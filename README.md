@@ -6,6 +6,12 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 **Supported Windows disc:** Europe (PAL), revision 1, ID `RM8P01`. Other revisions and regions are unverified.
 
+## Rust port progress
+
+`██████░░░░░░░░░░░░░░` **30% estimated** · Updated 2 December 2026
+
+The pure-Rust PAL boot test passes Wii system configuration, initializes the PowerPC timer, and executes startup callbacks. The remaining work includes playable graphics and audio, input, saves, and end-to-end testing. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md)
+
 ![Windows launcher home screen](docs/launcher.png)
 
 ## Install on Windows
