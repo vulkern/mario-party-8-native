@@ -28,6 +28,7 @@ param(
     [int] $TraceInstructions,
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0,
+    [switch] $DiscoverLinkedText,
     [switch] $ReuseBuild,
     [switch] $TranslateAllText,
     [switch] $SoftwareGx,
@@ -46,14 +47,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $dol = (Get-Item -LiteralPath $DolPath).FullName
-$linkedArgs = @()
-if ($LinkedTextFrom) {
-    if ($PSBoundParameters.ContainsKey('LinkedText')) { throw 'Use either -LinkedTextFrom or -LinkedText.' }
-    $capture = Get-Item -LiteralPath $LinkedTextFrom
-    if (!$capture.PSIsContainer) { throw '-LinkedTextFrom requires one REL snapshot directory.' }
-    $sections = @(Get-ChildItem -LiteralPath $capture.FullName -Force | Sort-Object -Property Name)
-    if (!$sections.Count) { throw 'The REL snapshot directory is empty.' }
-    foreach ($section in $sections) {
+function Read-LinkedTextSnapshot([string] $Path) {
+    $capture = Get-Item -LiteralPath $Path
+    if (!$capture.PSIsContainer) { throw 'Expected one REL snapshot directory.' }
+    $files = @(Get-ChildItem -LiteralPath $capture.FullName -Force | Sort-Object -Property Name)
+    if (!$files.Count) { throw 'The REL snapshot directory is empty.' }
+    foreach ($section in $files) {
         if ($section.PSIsContainer -or $section.Name -cnotmatch '^module-(?<id>[0-9a-f]{8})-section-(?<index>0|[1-9][0-9]{0,2})-(?<address>[0-9a-f]{8})\.bin$') {
             throw "Unexpected REL snapshot entry '$($section.Name)'. Select the generated rel-* directory itself."
         }
@@ -62,7 +61,20 @@ if ($LinkedTextFrom) {
             ([Convert]::ToUInt32($address, 16) -band 3) -or !$section.Length -or ($section.Length -band 3)) {
             throw "Invalid REL snapshot entry '$($section.Name)'."
         }
-        $linkedArgs += '--section', $address, $section.FullName
+        [pscustomobject]@{ Address = $address; File = $section }
+    }
+}
+function Get-LinkedTextKey([string] $Address, [string] $File) {
+    $hex = [Convert]::ToUInt32(($Address -replace '^0x', ''), 16).ToString('x8')
+    $hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash
+    "$hex/$hash"
+}
+
+$linkedArgs = @()
+if ($LinkedTextFrom) {
+    if ($PSBoundParameters.ContainsKey('LinkedText')) { throw 'Use either -LinkedTextFrom or -LinkedText.' }
+    foreach ($section in (Read-LinkedTextSnapshot $LinkedTextFrom)) {
+        $linkedArgs += '--section', $section.Address, $section.File.FullName
     }
 } elseif ($LinkedText.Count) {
     foreach ($entry in $LinkedText.GetEnumerator()) {
@@ -73,6 +85,7 @@ if ($LinkedTextFrom) {
         }
     }
 }
+if ($DiscoverLinkedText -and !$PSBoundParameters.ContainsKey('DiscoveryPasses')) { $DiscoveryPasses = 2 }
 $probeArgs = @()
 if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
@@ -125,6 +138,7 @@ if ($ReuseBuild) {
     $buildName = $baseBuildName
     if ($TranslateAllText) { $buildName += '-all-text' }
     if ($linkedArgs.Count) { $buildName += '-linked-text' }
+    if ($DiscoverLinkedText -and !$linkedArgs.Count) { $buildName += '-discover-linked' }
 }
 $work = Join-Path $probeRoot $buildName
 New-Item -ItemType Directory -Path $work -Force | Out-Null
@@ -132,15 +146,18 @@ $lock = [IO.File]::Open((Join-Path $work 'build.lock'), 'OpenOrCreate', 'ReadWri
 try {
     $generated = Join-Path $work 'generated.rs'
     Write-Host "Local Rust boot probe: $work"
+    $linkedKeys = [Collections.Generic.HashSet[string]]::new()
+    if ($DiscoverLinkedText) {
+        if (!$linkedDump) {
+            $linkedDump = Join-Path $work 'captures'
+            New-Item -ItemType Directory -Path $linkedDump -Force | Out-Null
+        }
+        for ($i = 0; $i -lt $linkedArgs.Count; $i += 3) {
+            $null = $linkedKeys.Add((Get-LinkedTextKey $linkedArgs[$i + 1] $linkedArgs[$i + 2]))
+        }
+    }
 
     $codegen = Join-Path $PSScriptRoot 'Cargo.toml'
-    $translationMode = if ($TranslateAllText) {
-        if ($linkedArgs.Count) { '--dol-all-text-linked-text' } else { '--dol-all-text' }
-    } elseif ($linkedArgs.Count) {
-        '--dol-linked-text'
-    } else {
-        '--dol-entry'
-    }
     $codegenTarget = Join-Path $probeRoot 'codegen-target'
     $manifest = Join-Path $work 'Cargo.toml'
     $manifestText = @'
@@ -186,7 +203,7 @@ mp8-disc = { path = "../../../rust-port" }
     }
     $rootFile = Join-Path $work 'roots.txt'
     $roots = @($Root)
-    if ($ReuseBuild -and $linkedArgs.Count -and !$TranslateAllText) {
+    if ($ReuseBuild -and ($linkedArgs.Count -or $DiscoverLinkedText) -and !$TranslateAllText) {
         $baseWork = Join-Path $probeRoot $baseBuildName
         $baseRoots = Join-Path $baseWork 'roots.txt'
         $baseLockPath = Join-Path $baseWork 'build.lock'
@@ -212,6 +229,13 @@ mp8-disc = { path = "../../../rust-port" }
     }
     $roots = @($roots | ForEach-Object { [Convert]::ToUInt32(($_ -replace '^0x', ''), 16).ToString('x8') } | Sort-Object -Unique)
     for ($pass = 0; $pass -le $DiscoveryPasses; $pass++) {
+        $translationMode = if ($TranslateAllText) {
+            if ($linkedArgs.Count) { '--dol-all-text-linked-text' } else { '--dol-all-text' }
+        } elseif ($linkedArgs.Count) {
+            '--dol-linked-text'
+        } else {
+            '--dol-entry'
+        }
         $outputPath = if ($ReuseBuild) { Join-Path $work 'candidate.rs' } else { $generated }
         cargo run --offline --locked --manifest-path $codegen --target-dir $codegenTarget -- $translationMode $dol $outputPath @roots @linkedArgs
         if ($LASTEXITCODE -ne 0) { throw "DOL translation failed ($LASTEXITCODE)." }
@@ -234,8 +258,12 @@ mp8-disc = { path = "../../../rust-port" }
         }
         $observed = Join-Path $work "indirect-$runId-$pass.txt"
         $argsForPass = @($probeArgs)
-        if ($linkedDump) { $argsForPass += '--linked-text-dump', (Join-Path $linkedDump "rel-$runId-$pass") }
-        if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
+        $capturePath = if ($linkedDump) { Join-Path $linkedDump "rel-$runId-$pass" }
+        if ($capturePath) { $argsForPass += '--linked-text-dump', $capturePath }
+        if ($pass -lt $DiscoveryPasses) {
+            $argsForPass += '--discovery-file', $observed
+            if ($DiscoverLinkedText) { $argsForPass += '--linked-discovery-file', $observed }
+        }
         if ($frameDump) {
             $argsForPass += '--frame-bmp', (Join-Path $frameDump "wii-frame-$runId-$pass.bmp")
             $argsForPass += '--first-nonblack-bmp', (Join-Path $frameDump "wii-first-nonblack-$runId-$pass.bmp")
@@ -245,6 +273,27 @@ mp8-disc = { path = "../../../rust-port" }
         if (!(Test-Path -LiteralPath $observed -PathType Leaf)) { break }
 
         $target = (Get-Content -LiteralPath $observed -Raw).Trim()
+        if ($DiscoverLinkedText -and $target -cmatch '^linked (?<pc>[0-9a-f]{8})$') {
+            $pc = [Convert]::ToUInt32($Matches.pc, 16)
+            if ($pc -band 3) { throw 'The observed REL instruction address is unaligned.' }
+            $snapshot = @(Read-LinkedTextSnapshot $capturePath)
+            $hasTarget = $false
+            $added = 0
+            foreach ($section in $snapshot) {
+                $start = [Convert]::ToUInt32($section.Address, 16)
+                if ($pc -ge $start -and [uint64]$pc + 4 -le [uint64]$start + [uint64]$section.File.Length) {
+                    $hasTarget = $true
+                }
+                if ($linkedKeys.Add((Get-LinkedTextKey $section.Address $section.File.FullName))) {
+                    $linkedArgs += '--section', $section.Address, $section.File.FullName
+                    $added++
+                }
+            }
+            if (!$hasTarget) { throw 'The captured REL text does not contain the observed instruction.' }
+            if (!$added) { break }
+            Write-Host "Retranslating with $added new linked text section(s) for PC $($pc.ToString('x8'))."
+            continue
+        }
         if ($target -notmatch '^[0-9a-f]{8}$') { throw "Invalid observed indirect target." }
         if ($roots -contains $target) { break }
         $roots += $target

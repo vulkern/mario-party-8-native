@@ -94,6 +94,13 @@ targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
 starts from fresh guest state. The combined roots are saved locally as
 `roots.txt` beside that run's generated source.
+Add `-DiscoverLinkedText` to also replay when execution reaches newly linked
+or changed REL instructions. The probe captures the linked text locally,
+adds any new section variants, and recompiles before the next pass. It stops
+when a capture adds no new variant or when the pass budget is used. This
+option defaults to two additional passes. `-LinkedTextDumpDirectory` controls
+where snapshots go and defaults to the local probe's `captures` directory
+in this mode.
 Pass `-FontDirectory` to load local `font_japanese.bin` and `font_western.bin`
 resources for firmware font reads over EXI.
 Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive and

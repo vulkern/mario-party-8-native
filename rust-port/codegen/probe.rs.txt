@@ -21,6 +21,7 @@ struct ProbeOutput<'a> {
     frame_bmp: Option<&'a OsStr>,
     first_nonblack_bmp: Option<&'a OsStr>,
     linked_text: Option<&'a std::path::Path>,
+    linked_discovery: Option<(&'a std::path::Path, u32)>,
     ppc_samples: Option<BTreeMap<u32, u64>>,
     watch_words: BTreeSet<u32>,
 }
@@ -97,6 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut bus = System(BootMachine::default());
     bus.0.enable_ios();
     let mut discovery = None;
+    let mut linked_discovery_file = None;
     let mut stop = None;
     let mut watch = BTreeSet::new();
     let mut trace_limit = None;
@@ -168,6 +170,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             [flag, path] if flag == "--frame-bmp" => output.frame_bmp = Some(path.as_os_str()),
             [flag, path] if flag == "--first-nonblack-bmp" => output.first_nonblack_bmp = Some(path.as_os_str()),
             [flag, path] if flag == "--linked-text-dump" => output.linked_text = Some(path.as_ref()),
+            [flag, path] if flag == "--linked-discovery-file" => {
+                linked_discovery_file = Some(std::path::Path::new(path));
+            }
             [flag, mode] if flag == "--dsp-dma-trace" && (mode == "writes" || mode == "transfers") => {
                 bus.0.enable_dsp_dma_writeback_report();
             }
@@ -215,6 +220,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if !boot_from_disc && !boot_arguments.is_empty() {
         return Err("--boot-argument requires --disc".into());
+    }
+    if linked_discovery_file.is_some() && output.linked_text.is_none() {
+        return Err("--linked-discovery-file requires --linked-text-dump".into());
     }
     if let Some(cycles) = instruction_cycles {
         bus.0.set_probe_time_base(0);
@@ -380,6 +388,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Exit::Outside(address) => {
                 let code_address =
                     bus.code_address(address, state.instruction_relocation_enabled());
+                output.linked_discovery = linked_discovery_file.map(|path| (path, code_address));
                 if let (Some(file), Some((start_code, start_in_vector))) = (discovery, discovery_origin)
                     && dol.text_range(code_address, 4).is_ok()
                 {
@@ -389,11 +398,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                         .or_else(|| bus.0.ram.read(start_pc, 4));
                     if word.is_some_and(|word| word >> 26 == 19 && matches!((word >> 1) & 1023, 16 | 50 | 528)) {
                         std::fs::write(file, format!("{code_address:08x}\n"))?;
+                        output.linked_discovery = None;
                     }
                 }
                 format!("untranslated PC {address:#010x}")
             }
-            Exit::StaleLinkedText(address) => format!("linked text changed at PC {address:#010x}"),
+            Exit::StaleLinkedText(address) => {
+                let code_address = bus.code_address(address, state.instruction_relocation_enabled());
+                output.linked_discovery = linked_discovery_file.map(|path| (path, code_address));
+                format!("linked text changed at PC {address:#010x}")
+            }
             Exit::Unsupported { word, .. } => format!("unsupported opcode {word:#010x}"),
             Exit::Memory { address, bytes, .. } => {
                 format!("unhandled memory access at {address:#010x} ({bytes} bytes)")
@@ -480,7 +494,7 @@ fn report_devices(
     report_audio(bus);
     report_dsp_dma(&bus.0);
     if let Some(directory) = output.linked_text {
-        report_linked_text(&bus.0, directory)?;
+        report_linked_text(&bus.0, directory, output.linked_discovery)?;
     }
     let bluetooth = bus.0.wii_bluetooth_diagnostics();
     println!(
@@ -551,7 +565,11 @@ fn report_devices(
     Ok(())
 }
 
-fn report_linked_text(machine: &BootMachine, directory: &std::path::Path) -> io::Result<()> {
+fn report_linked_text(
+    machine: &BootMachine,
+    directory: &std::path::Path,
+    discovery: Option<(&std::path::Path, u32)>,
+) -> io::Result<()> {
     let sections = match mp8_disc::rel::linked_text(&machine.ram) {
         Ok(sections) => sections,
         Err(error) => {
@@ -563,6 +581,13 @@ fn report_linked_text(machine: &BootMachine, directory: &std::path::Path) -> io:
         println!("No linked Wii module text was present to capture");
         return Ok(());
     }
+    let discovery = discovery.filter(|&(_, pc)| {
+        pc & 3 == 0 && sections.iter().any(|section| {
+            pc.checked_sub(section.address)
+                .and_then(|offset| section.bytes.get(offset as usize..))
+                .is_some_and(|remaining| remaining.len() >= 4)
+        })
+    });
     std::fs::create_dir(directory)?;
     for section in sections {
         let name = format!("module-{:08x}-section-{}-{:08x}.bin", section.module_id,
@@ -571,6 +596,9 @@ fn report_linked_text(machine: &BootMachine, directory: &std::path::Path) -> io:
         file.write_all(section.bytes)?;
         println!("Captured {} linked bytes at {:#010x} in {}", section.bytes.len(),
             section.address, directory.join(name).display());
+    }
+    if let Some((path, pc)) = discovery {
+        std::fs::write(path, format!("linked {pc:08x}\n"))?;
     }
     Ok(())
 }
