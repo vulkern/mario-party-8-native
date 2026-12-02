@@ -283,7 +283,7 @@ impl Framebuffer {
         let format = bp[0x43] & 7;
 
         if stride != 0 && control & COPY_TO_DISPLAY == 0 {
-            self.copy_rgb565_texture(bp, [left, top], [width, height], stride, ram)?;
+            self.copy_color_texture(bp, [left, top], [width, height], stride, ram)?;
         } else if stride != 0 {
             if control & (3 << 12) != 0 {
                 return Err("frame-to-field copy");
@@ -395,7 +395,7 @@ impl Framebuffer {
         Ok(())
     }
 
-    fn copy_rgb565_texture(
+    fn copy_color_texture(
         &mut self,
         bp: &[u32; 256],
         [left, top]: [usize; 2],
@@ -404,9 +404,11 @@ impl Framebuffer {
         ram: &mut WiiRam,
     ) -> Result<(), &'static str> {
         let control = bp[0x52];
-        if texture_copy_format(control) != 4 {
-            return Err("unsupported EFB texture copy format");
-        }
+        let rgba8 = match texture_copy_format(control) {
+            4 => false,
+            6 => true,
+            _ => return Err("unsupported EFB texture copy format"),
+        };
         if bp[0x43] & 7 > 1 || bp[0] & (1 << 9) != 0 {
             return Err("EFB texture copy requires an RGB8 or RGBA6 non-multisampled source");
         }
@@ -417,17 +419,20 @@ impl Framebuffer {
             return Err("unsupported EFB texture copy intensity conversion");
         }
 
-        // RGB565 tiles are 4x4, stored as sixteen big-endian words. BP gives
-        // the stride between tile rows, including padding or overlap.
+        // Both formats use 4x4 tiles. RGB565 stores a single plane of
+        // big-endian words; RGBA8 stores the AR plane followed by GB.
+        // BP gives the stride between tile rows, including padding or overlap.
+        let tile_bytes = if rgba8 { 64 } else { 32 };
         let tiles_wide = width.div_ceil(4);
         let tiles_high = height.div_ceil(4);
-        let row_bytes = tiles_wide * 32;
+        let row_bytes = tiles_wide * tile_bytes;
         let address = (bp[0x4b] & 0x00ff_ffff) << 5;
         let span = (tiles_high - 1) * stride + row_bytes;
         let target = ram
             .dma_bytes(address, span)
             .ok_or("unmapped EFB texture copy destination")?;
         self.materialize_color_view();
+        let has_alpha = bp[0x43] & 7 == 1;
         let weights = filter_weights(bp[0x53], bp[0x54]);
         let first_row = if control & 1 != 0 { top } else { 0 };
         let last_row = if control & 2 != 0 {
@@ -442,9 +447,29 @@ impl Framebuffer {
             });
             let start = tile_y * stride;
             for (tile_x, tile) in target[start..start + row_bytes]
-                .chunks_exact_mut(32)
+                .chunks_exact_mut(tile_bytes)
                 .enumerate()
             {
+                if rgba8 {
+                    // The GX copy filter affects RGB only. RGBA6 contributes
+                    // alpha from the center row; RGB8 contributes opaque alpha.
+                    let (ar, gb) = tile.split_at_mut(32);
+                    for (row, rows) in rows.into_iter().enumerate() {
+                        for column in 0..4 {
+                            let x = (left + tile_x * 4 + column).min(WIDTH - 1);
+                            let [red, green, blue] = self.filtered_rgb(x, rows, weights);
+                            let alpha = if has_alpha {
+                                self.color[rows[1] * WIDTH + x][3]
+                            } else {
+                                255
+                            };
+                            let offset = 2 * (row * 4 + column);
+                            ar[offset..offset + 2].copy_from_slice(&[alpha, red]);
+                            gb[offset..offset + 2].copy_from_slice(&[green, blue]);
+                        }
+                    }
+                    continue;
+                }
                 for (rows, line) in rows.into_iter().zip(tile.chunks_exact_mut(8)) {
                     for (column, word) in line.chunks_exact_mut(2).enumerate() {
                         let x = (left + tile_x * 4 + column).min(WIDTH - 1);
@@ -526,6 +551,7 @@ fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gx_texture::GxTexture;
 
     #[test]
     fn coalesces_format_switches_without_changing_the_public_expanded_pixels() {
@@ -828,6 +854,90 @@ mod tests {
         bp[0x4a] = 4;
         bp[0x4b] = bank_edge >> 5;
         bp[0x52] &= !(1 << 9);
+        assert_eq!(
+            framebuffer.copy(&bp, &mut ram),
+            Err("unmapped EFB texture copy destination")
+        );
+        assert_eq!(ram.read_bytes(bank_edge, 32), Some(&[0x44; 32][..]));
+    }
+
+    #[test]
+    fn copies_rgba6_to_rgba8_planes_with_unfiltered_alpha_and_bp_stride() {
+        let mut ram = WiiRam::default();
+        let address = 0x2000;
+        ram.dma_bytes(address, 320).unwrap().fill(0xaa);
+        let mut framebuffer = Framebuffer::default();
+        framebuffer.set_color_format(1);
+        let target = framebuffer.render_target();
+        target.color.fill([0, 0, 65, 130]);
+        for (x, y, pixel) in [
+            (2, 2, [255, 0, 0, 4]),
+            (2, 3, [0, 255, 0, 73]),
+            (2, 4, [0, 0, 255, 203]),
+            (6, 3, [0, 0, 65, 77]),
+            (7, 3, [0, 0, 65, 81]),
+            (2, 7, [81, 0, 0, 117]),
+            (2, 8, [0, 0, 255, 255]),
+        ] {
+            target.color[y * WIDTH + x] = pixel;
+        }
+
+        let mut bp = [0; 256];
+        bp[0x43] = 1;
+        bp[0x49] = 2 | (3 << 10);
+        bp[0x4a] = 4 | (4 << 10);
+        bp[0x4b] = address >> 5;
+        bp[0x4d] = 5;
+        bp[0x52] = (6 << 4) | 2; // Clamp the rows at the bottom of the source.
+        bp[0x53] = 16 | (32 << 18);
+        bp[0x54] = 16 << 6;
+        framebuffer.copy(&bp, &mut ram).unwrap();
+
+        let copied = ram.read_bytes(address, 320).unwrap();
+        assert_eq!(&copied[..2], &[73, 63]);
+        assert_eq!(&copied[32..34], &[127, 63]);
+        assert_eq!(&copied[64..68], &[77, 0, 81, 0]);
+        assert_eq!(&copied[128..160], &[0xaa; 32]);
+        assert_eq!(&copied[160..162], &[117, 60]);
+        assert_eq!(&copied[192..194], &[0, 16]);
+        assert_eq!(&copied[184..186], &[117, 81]);
+        assert_eq!(&copied[216..218], &[0, 0]);
+        assert_eq!(&copied[288..], &[0xaa; 32]);
+
+        // The title allocates a tightly packed image, so load that stride
+        // through the same sampler used by GX drawing.
+        bp[0x4d] = 4;
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        bp[0x88] = bp[0x4a] | (6 << 20);
+        bp[0x94] = bp[0x4b];
+        let image = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(image.sample_nearest(0, 0), [63, 127, 63, 73]);
+        assert_eq!(image.sample_nearest(4 << 7, 0), [0, 0, 65, 77]);
+        assert_eq!(image.sample_nearest(0, 4 << 7), [60, 0, 16, 117]);
+        assert_eq!(framebuffer.display_copies, 0);
+    }
+
+    #[test]
+    fn copies_opaque_rgb8_at_the_efb_edge_and_rejects_partial_rgba8_tiles() {
+        let mut ram = WiiRam::default();
+        let mut framebuffer = Framebuffer::default();
+        framebuffer.color[WIDTH * HEIGHT - 1] = [17, 83, 199, 0];
+        let address = 0x2000;
+        let mut bp = [0; 256];
+        bp[0x49] = (WIDTH as u32 - 1) | ((HEIGHT as u32 - 1) << 10);
+        bp[0x4a] = 4 | (4 << 10);
+        bp[0x4b] = address >> 5;
+        bp[0x4d] = 2;
+        bp[0x52] = 6 << 4;
+        bp[0x53] = (32 << 12) | (32 << 18);
+        framebuffer.copy(&bp, &mut ram).unwrap();
+        let copied = ram.read_bytes(address, 64).unwrap();
+        assert!(copied[..32].chunks_exact(2).all(|word| word == [255, 17]));
+        assert!(copied[32..].chunks_exact(2).all(|word| word == [83, 199]));
+
+        let bank_edge = 0x017f_ffe0;
+        ram.dma_bytes(bank_edge, 32).unwrap().fill(0x44);
+        bp[0x4b] = bank_edge >> 5;
         assert_eq!(
             framebuffer.copy(&bp, &mut ram),
             Err("unmapped EFB texture copy destination")
