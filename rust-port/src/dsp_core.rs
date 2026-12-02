@@ -435,6 +435,10 @@ impl DspCore {
         let unsupported = DspFault::Opcode { pc, opcode: op };
         match op {
             0 => {}
+            0x0004..=0x0007 => {
+                let address = usize::from(op & 3);
+                self.registers[address] = self.advance_address(address, AddressStep::Decrement);
+            }
             0x0010..=0x001f => {
                 let address = usize::from(op & 3);
                 let index = usize::from((op >> 2) & 3);
@@ -2763,6 +2767,77 @@ mod tests {
         );
         assert_eq!(core.accumulators[0], 0x1234_5678);
         assert_eq!(&core.registers[PRODL..=PRODM2], &raw_product);
+    }
+
+    #[test]
+    fn ax_dar_wraps_the_history_read_pointer_before_copying_samples() {
+        let mut ram = WiiRam::default();
+        let program = [
+            0x0004, 0x0082, 0x032e, 0x189f, 0x1adf, 0x189f, 0x1adf, 0x189f, 0x1adf, 0x189f, 0x1adf,
+        ];
+        for (index, opcode) in program.into_iter().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, opcode));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: program.len() as u16 * 2,
+                destination: 0x083b,
+                entry: 0x083b,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let status = SR_INT_ENABLE | SR_40_BIT | SR_STICKY | SR_LOGIC_ZERO | SR_CARRY;
+        core.registers[SR] = status;
+        core.registers[0] = 0x0d04;
+        core.registers[8] = 3;
+        core.data[0x0d04..=0x0d07].copy_from_slice(&[0x1234, 0x5678, 0xabcd, 0xef01]);
+        core.step(&mut mail, &mut ram).unwrap(); // DAR AR0.
+        assert_eq!(core.registers[0], 0x0d07);
+        assert_eq!(core.registers[SR], status);
+
+        for _ in 0..9 {
+            core.step(&mut mail, &mut ram).unwrap();
+        }
+        assert_eq!(
+            &core.data[0x032b..=0x032e],
+            &[0x1234, 0x5678, 0xabcd, 0xef01]
+        );
+        assert_eq!(core.registers[0], 0x0d07);
+        assert_eq!(core.registers[2], 0x032a);
+        assert_eq!(core.registers[SR], status);
+    }
+
+    #[test]
+    fn dar_only_changes_the_selected_address_register() {
+        let mut ram = WiiRam::default();
+        for (index, opcode) in (0x0004..=0x0007).enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, opcode));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let mut expected = [0x0100, 0x0201, 0x0302, 0x0403];
+        core.registers[..4].copy_from_slice(&expected);
+        core.registers[8..12].copy_from_slice(&[3, u16::MAX, 3, u16::MAX]);
+        let status = SR_INT_ENABLE | SR_OVERFLOW | SR_SIGN;
+        core.registers[SR] = status;
+        for (index, value) in [0x0103, 0x0200, 0x0301, 0x0402].into_iter().enumerate() {
+            core.step(&mut mail, &mut ram).unwrap();
+            expected[index] = value;
+            assert_eq!(core.registers[..4], expected);
+            assert_eq!(core.registers[SR], status);
+        }
     }
 
     #[test]
