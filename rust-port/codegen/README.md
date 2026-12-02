@@ -34,6 +34,9 @@ Use `-InstructionClock` for a repeatable diagnostic run with one Wii time-base
 tick per twelve PowerPC instructions. This nominal schedule isolates game and
 device timing from host load. Frame timing reports still measure host elapsed
 time. Use the default clock for real-time output.
+`-ProfilePpc` samples the guest instruction page every 4,096 CPU steps and
+reports the eight most visited pages. It helps locate a persistent startup loop
+when an interrupt handler happens to be running at the end of the test.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
 For headless performance comparisons, `-PpcQuantum 64` runs up to 64 PPC

@@ -4,7 +4,7 @@ mod probe_window;
 #[cfg(feature = "audio-output")]
 mod probe_audio;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
@@ -17,10 +17,13 @@ use mp8_disc::performance_report::{TimingRecorder, TimingSource};
 struct System(BootMachine);
 
 #[derive(Default)]
-struct CapturePaths<'a> {
+struct ProbeOutput<'a> {
     frame_bmp: Option<&'a OsStr>,
     linked_text: Option<&'a std::path::Path>,
+    ppc_samples: Option<BTreeMap<u32, u64>>,
 }
+
+const PPC_SAMPLE_STRIDE: u64 = 4096;
 
 impl Bus for System {
     fn code_address(&self, pc: u32, relocation_enabled: bool) -> u32 {
@@ -103,7 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut software_graphics = false;
     let mut measure_frames = false;
     let mut instruction_clock = false;
-    let mut output = CapturePaths::default();
+    let mut output = ProbeOutput::default();
     #[cfg(feature = "present")]
     let mut window_fps = None;
     #[cfg(feature = "present")]
@@ -149,6 +152,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             [flag, mode] if flag == "--clock" && mode == "instruction" => {
                 instruction_clock = true;
+            }
+            [flag, mode] if flag == "--profile" && mode == "ppc-pages" => {
+                output.ppc_samples = Some(BTreeMap::new());
             }
             [flag, path] if flag == "--frame-bmp" => output.frame_bmp = Some(path.as_os_str()),
             [flag, path] if flag == "--linked-text-dump" => output.linked_text = Some(path.as_ref()),
@@ -264,6 +270,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             bus.0.poll_wii_remotes();
         }
         let start_pc = state.pc;
+        if count % PPC_SAMPLE_STRIDE == 0
+            && let Some(samples) = &mut output.ppc_samples
+        {
+            let page = bus.code_address(start_pc, state.instruction_relocation_enabled()) & !0xfff;
+            *samples.entry(page).or_default() += 1;
+        }
         if !watch.is_empty() && watch.remove(&start_pc) {
             let bluetooth = bus.0.wii_bluetooth_diagnostics();
             println!(
@@ -420,9 +432,18 @@ fn report_devices(
     bus: &mut System,
     started: Instant,
     timing: Option<&TimingRecorder>,
-    output: &CapturePaths<'_>,
+    output: &ProbeOutput<'_>,
 ) -> io::Result<()> {
     let elapsed = started.elapsed();
+    if let Some(samples) = &output.ppc_samples {
+        let total: u64 = samples.values().sum();
+        let mut pages: Vec<_> = samples.iter().collect();
+        pages.sort_unstable_by_key(|(page, hits)| (std::cmp::Reverse(**hits), **page));
+        println!("PowerPC profile: {total} samples across {} code pages, stride {PPC_SAMPLE_STRIDE}", pages.len());
+        for (page, hits) in pages.into_iter().take(8) {
+            println!("  PowerPC page {page:#010x}: {hits} samples");
+        }
+    }
     if let Some(timing) = timing {
         println!("{}", timing.report(elapsed));
     } else {

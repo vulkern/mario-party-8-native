@@ -31,6 +31,7 @@ param(
     [switch] $SoftwareGx,
     [switch] $MeasureFrames,
     [switch] $InstructionClock,
+    [switch] $ProfilePpc,
     [switch] $TraceDspDma,
     [switch] $Present,
     [switch] $PlayAudio,
@@ -76,6 +77,7 @@ if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructio
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
 if ($InstructionClock) { $probeArgs += '--clock', 'instruction' }
+if ($ProfilePpc) { $probeArgs += '--profile', 'ppc-pages' }
 if ($TraceDspDma) { $probeArgs += '--dsp-dma-trace', 'transfers' }
 if ($Present) {
     if ($env:OS -ne 'Windows_NT') { throw 'The Rust output window is available on Windows.' }
