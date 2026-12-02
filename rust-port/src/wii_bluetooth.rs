@@ -65,6 +65,7 @@ const REMOTE_NAME_COMPLETE: u8 = 0x07;
 const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
 const REMOTE_VERSION_COMPLETE: u8 = 0x0c;
 const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
+const RETURN_LINK_KEYS: u8 = 0x15;
 const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
 const CONNECTION_PACKET_TYPE_CHANGED: u8 = 0x1d;
 const SUCCESS: u8 = 0;
@@ -81,6 +82,8 @@ const COMMAND_HEADER_LEN: usize = 3;
 pub(crate) const MAX_COMMAND_LEN: usize = COMMAND_HEADER_LEN + u8::MAX as usize;
 const COMPLETE_HEADER_LEN: usize = 6;
 const LOCAL_NAME_LEN: usize = 248;
+const LINK_KEY_LEN: usize = 16;
+const LINK_KEY_RECORD_LEN: usize = 6 + LINK_KEY_LEN;
 const MAX_EVENT_LEN: usize = 2 + u8::MAX as usize;
 const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
@@ -472,6 +475,10 @@ impl WiiBluetooth {
                 let event = self.link_policy(opcode, parameters);
                 self.events.push_back(event);
             }
+            READ_STORED_LINK_KEY => {
+                let completion = self.read_stored_link_keys(parameters);
+                self.events.push_back(completion);
+            }
             _ => self.submit_controller_command(opcode, parameters),
         }
         self.command_pending = true;
@@ -494,10 +501,6 @@ impl WiiBluetooth {
             (WRITE_PIN_TYPE, [kind @ 0..=1]) => {
                 self.config.pin_type = *kind;
                 (SUCCESS, &[])
-            }
-            (READ_STORED_LINK_KEY, [_, _, _, _, _, _, 0 | 1]) => {
-                // Virtual remote identities are registered independently of HCI link keys.
-                (SUCCESS, &[0; 4])
             }
             (READ_PAGE_TIMEOUT, []) => (SUCCESS, &page_timeout),
             (WRITE_PAGE_TIMEOUT, &[low, high]) if low != 0 || high != 0 => {
@@ -591,7 +594,6 @@ impl WiiBluetooth {
                 | READ_BD_ADDR
                 | READ_PIN_TYPE
                 | WRITE_PIN_TYPE
-                | READ_STORED_LINK_KEY
                 | READ_LOCAL_NAME
                 | WRITE_LOCAL_NAME
                 | READ_PAGE_TIMEOUT
@@ -612,6 +614,51 @@ impl WiiBluetooth {
         self.events
             .push_back(HciEvent::complete(opcode, status, data));
         self.offer_remote();
+    }
+
+    fn read_stored_link_keys(&mut self, parameters: &[u8]) -> HciEvent {
+        let Some((address, &[read_all @ (0 | 1)])) = parameters.split_first_chunk::<6>() else {
+            return HciEvent::complete(READ_STORED_LINK_KEY, INVALID_COMMAND_PARAMETERS, &[]);
+        };
+
+        let mut returned = [0; 1 + REMOTE_SLOTS * LINK_KEY_RECORD_LEN];
+        let mut count = 0;
+        for slot in 0..REMOTE_SLOTS {
+            let Some(identity) = self.remotes.identity(slot) else {
+                continue;
+            };
+            if read_all == 0 && identity.address != *address {
+                continue;
+            }
+            let start = 1 + count * LINK_KEY_RECORD_LEN;
+            returned[start..start + 6].copy_from_slice(&identity.address);
+            // Keep each virtual peer's seed stable across HCI resets so the
+            // guest can restore its paired slots.
+            let mut key = [
+                0x98, 0xf6, 0x54, 0x1b, 0x59, 0xc7, 0x5d, 0x72, 0x40, 0xe3, 0x3c, 0xa6, 0x31, 0xf5,
+                0x84, 0x0a,
+            ];
+            for (byte, address_byte) in key.iter_mut().zip(identity.address) {
+                *byte ^= address_byte;
+            }
+            returned[start + 6..start + LINK_KEY_RECORD_LEN].copy_from_slice(&key);
+            count += 1;
+        }
+        if count != 0 {
+            returned[0] = count as u8;
+            self.events.push_back(HciEvent::from_payload(
+                RETURN_LINK_KEYS,
+                &returned[..1 + count * LINK_KEY_RECORD_LEN],
+                EventKind::Other,
+            ));
+        }
+        let [capacity_lo, capacity_hi] = (REMOTE_SLOTS as u16).to_le_bytes();
+        let [count_lo, count_hi] = (count as u16).to_le_bytes();
+        HciEvent::complete(
+            READ_STORED_LINK_KEY,
+            SUCCESS,
+            &[capacity_lo, capacity_hi, count_lo, count_hi],
+        )
     }
 
     fn lookup_link(&self, handle: u16) -> Option<usize> {

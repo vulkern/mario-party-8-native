@@ -2146,9 +2146,63 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_returns_only_matching_virtual_keys_before_command_complete() {
+        let mut machine = BootMachine::default();
+        assert!(machine.set_wii_remote_enabled(2, true));
+        assert!(machine.set_wii_remote_enabled(0, true));
+        let fd = open_bluetooth(&mut machine);
+        let control_request = 0x1400;
+        let interrupt_request = 0x1800;
+        let buffer = 0x1a00;
+        let interrupt = bluetooth_interrupt(&mut machine.ram, fd, buffer, 260);
+        let read_all = [0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1];
+
+        send_ipc(&mut machine, interrupt_request, &interrupt);
+        assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
+        let control = bluetooth_control(&mut machine.ram, fd, &read_all);
+        send_ipc(&mut machine, control_request, &control);
+        assert_eq!(read_ipc_reply(&mut machine, interrupt_request, IOCTLV), 47);
+        assert_eq!(read_ipc_reply(&mut machine, control_request, IOCTLV), 10);
+        let event = machine.ram.read_bytes(buffer, 47).unwrap();
+        assert_eq!(&event[..9], &[0x15, 45, 2, 1, 0, 0x1f, 0x19, 0, 0]);
+        assert_eq!(&event[25..31], &[1, 0, 0x1f, 0x19, 0, 2]);
+        let slot_two_key: [u8; 16] = event[31..47].try_into().unwrap();
+        assert_ne!(&event[9..25], &slot_two_key);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 10);
+        assert_eq!(
+            machine.ram.read_bytes(buffer, 10).unwrap(),
+            &[0x0e, 8, 1, 0x0d, 0x0c, 0, 4, 0, 2, 0]
+        );
+
+        let reset = bluetooth_control(&mut machine.ram, fd, &[3, 0x0c, 0]);
+        assert_eq!(submit_ipc(&mut machine, control_request, &reset), 3);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 6);
+        let read_slot_two = [0x0d, 0x0c, 7, 1, 0, 0x1f, 0x19, 0, 2, 0];
+        let control = bluetooth_control(&mut machine.ram, fd, &read_slot_two);
+        assert_eq!(submit_ipc(&mut machine, control_request, &control), 10);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 25);
+        let event = machine.ram.read_bytes(buffer, 25).unwrap();
+        assert_eq!(&event[..9], &[0x15, 23, 1, 1, 0, 0x1f, 0x19, 0, 2]);
+        assert_eq!(&event[9..], &slot_two_key);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 10);
+        assert_eq!(
+            machine.ram.read_bytes(buffer, 10).unwrap(),
+            &[0x0e, 8, 1, 0x0d, 0x0c, 0, 4, 0, 1, 0]
+        );
+
+        assert!(machine.set_wii_remote_enabled(2, false));
+        assert_eq!(submit_ipc(&mut machine, control_request, &control), 10);
+        assert_eq!(submit_ipc(&mut machine, interrupt_request, &interrupt), 10);
+        assert_eq!(
+            machine.ram.read_bytes(buffer, 10).unwrap(),
+            &[0x0e, 8, 1, 0x0d, 0x0c, 0, 4, 0, 0, 0]
+        );
+    }
+
+    #[test]
     fn bluetooth_startup_page_timeout_and_empty_key_store_use_command_complete() {
         let mut machine = BootMachine::default();
-        assert!(machine.set_wii_remote_enabled(0, true));
+        machine.enable_ios();
         let fd = open_bluetooth(&mut machine);
         let control_request = 0x1400;
         let interrupt_request = 0x1800;
@@ -2156,8 +2210,12 @@ mod tests {
 
         let exchanges: &[(&[u8], u8, &[u8])] = &[
             (&[0x18, 0x0c, 2, 0, 0x80], 0, &[]),
-            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[0; 4]),
-            (&[0x0d, 0x0c, 7, 1, 0, 0x1f, 0x19, 0, 0, 0], 0, &[0; 4]),
+            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[4, 0, 0, 0]),
+            (
+                &[0x0d, 0x0c, 7, 1, 0, 0x1f, 0x19, 0, 0, 0],
+                0,
+                &[4, 0, 0, 0],
+            ),
             (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 2], 0x12, &[]),
             (&[0x0d, 0x0c, 6, 0, 0, 0, 0, 0, 0], 0x12, &[]),
             (&[0x18, 0x0c, 2, 0, 0], 0x12, &[]),
@@ -2165,7 +2223,7 @@ mod tests {
             (&[0x17, 0x0c, 0], 0, &[0, 0x80]),
             (&[0x03, 0x0c, 0], 0, &[]),
             (&[0x17, 0x0c, 0], 0, &[0, 0x20]),
-            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[0; 4]),
+            (&[0x0d, 0x0c, 7, 0, 0, 0, 0, 0, 0, 1], 0, &[4, 0, 0, 0]),
         ];
         for &(command, status, data) in exchanges {
             let control = bluetooth_control(&mut machine.ram, fd, command);
