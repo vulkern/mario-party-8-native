@@ -122,6 +122,80 @@ impl<'a> GxRgba8Texture<'a> {
     }
 }
 
+/// The regular TEX0 generator, with a nonprojective ST result and optional Q-preserving post matrix.
+pub(crate) struct GxTexCoord0 {
+    post: Option<[[f64; 4]; 2]>,
+    scale: [f64; 2],
+}
+
+impl GxTexCoord0 {
+    pub(crate) fn from_state(bp: &[u32; 256], xf: &[u32]) -> Result<Self, &'static str> {
+        if xf.len() <= 0x1050 {
+            return Err("incomplete GX texture transform state");
+        }
+        if bp[0] & 15 != 1 || xf[0x103f] & 15 != 1 {
+            return Err("GX software requires one TEX0 coordinate generator");
+        }
+        if xf[0x1040] & 0xff6 != (5 << 7) {
+            return Err("GX software requires a regular TEX0 ST/AB11 generator");
+        }
+        if (bp[0x30] | bp[0x31]) & (3 << 16) != 0 {
+            return Err("GX software TEX0 range bias or cylindrical wrap");
+        }
+        let post = if xf[0x1012] & 1 != 0 {
+            let info = xf[0x1050];
+            let row = (info & 63) as usize;
+            if info & (1 << 8) != 0 || row > 61 {
+                return Err("GX software TEX0 post matrix normalization or range");
+            }
+            let first = 0x500 + row * 4;
+            let [a, b, q] = matrix_rows(xf, first);
+            if q[0] != 0.0 || q[1] != 0.0 || q[2] + q[3] != 1.0 {
+                return Err("GX software TEX0 post matrix must preserve Q=1");
+            }
+            Some([a, b])
+        } else {
+            None
+        };
+        Ok(Self {
+            post,
+            scale: [bp[0x30], bp[0x31]].map(|value| f64::from((value & 0xffff) + 1)),
+        })
+    }
+
+    pub(crate) fn transform(
+        &self,
+        coordinates: [f32; 2],
+        matrix: u8,
+        xf: &[u32],
+    ) -> Result<[f64; 2], &'static str> {
+        if matrix > 62 {
+            return Err("GX software TEX0 matrix crosses XF position memory");
+        }
+        let first = usize::from(matrix) * 4;
+        let coordinates = coordinates.map(f64::from);
+        let apply = |[a, b]: [[f64; 4]; 2], [s, t]: [f64; 2]| {
+            [a, b].map(|row| row[0] * s + row[1] * t + row[2] + row[3])
+        };
+        let uv = apply(matrix_rows(xf, first), coordinates);
+        let uv = self.post.map_or(uv, |post| apply(post, uv));
+        let uv = [uv[0] * self.scale[0], uv[1] * self.scale[1]];
+        if !uv
+            .iter()
+            .all(|coordinate| (-65536.0..65536.0).contains(coordinate))
+        {
+            return Err("GX software TEX0 coordinate outside the signed 17.7 range");
+        }
+        Ok(uv)
+    }
+}
+
+fn matrix_rows<const N: usize>(xf: &[u32], first: usize) -> [[f64; 4]; N] {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| f64::from(f32::from_bits(xf[first + row * 4 + column])))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

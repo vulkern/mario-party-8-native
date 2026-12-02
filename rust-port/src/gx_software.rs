@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Diagnostic GX renderer for unlit, untextured triangles.
+//! Diagnostic GX renderer for unlit triangles.
 
 use crate::{
     gx_framebuffer::quantize_rgba6,
     gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
+    gx_texture::{GxRgba8Texture, GxTexCoord0, GxTextureError},
     gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
 };
 
@@ -15,7 +16,7 @@ const CULL_BACK: u32 = 1;
 const CULL_FRONT: u32 = 2;
 const EARLY_DEPTH: u32 = 1 << 6;
 
-/// Opt-in renderer for the RGB8 or RGBA6 Z24 EFB and one untextured TEV stage.
+/// Opt-in renderer for the RGB8 or RGBA6 Z24 EFB and one TEV stage.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
 #[derive(Default)]
 pub struct GxSoftwareRenderer {
@@ -26,6 +27,7 @@ pub struct GxSoftwareRenderer {
 struct ClipVertex {
     position: [f64; 4],
     color: [f64; 4],
+    uv: [f64; 2],
 }
 
 // The GX clip volume is -w <= x,y <= w and -w <= z <= 0.
@@ -67,6 +69,7 @@ impl ClipVertex {
         Self {
             position: std::array::from_fn(|i| lerp(self.position[i], other.position[i])),
             color: std::array::from_fn(|i| lerp(self.color[i], other.color[i])),
+            uv: std::array::from_fn(|i| lerp(self.uv[i], other.uv[i])),
         }
     }
 }
@@ -78,6 +81,7 @@ struct ScreenVertex {
     depth: f64,
     reciprocal_w: f64,
     color: [f64; 4],
+    uv: [f64; 2],
 }
 
 struct RasterSource {
@@ -85,6 +89,11 @@ struct RasterSource {
     material: [u8; 4],
     vertex_rgb: bool,
     vertex_alpha: bool,
+}
+
+struct RasterTexture<'a> {
+    layout: GxTexCoord0,
+    image: GxRgba8Texture<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -210,6 +219,7 @@ struct DrawState<'a> {
     tev: GxTevStage,
     tev_registers: &'a GxTevRegisters,
     raster: Option<RasterSource>,
+    texture: Option<RasterTexture<'a>>,
     constant_color: Option<[u8; 4]>,
     alpha_test: AlphaTest,
     blend: ColorBlend,
@@ -240,6 +250,17 @@ impl<'a> DrawState<'a> {
             return Err("incomplete GX transform state");
         }
         let tev = GxTevStage::from_bp(bp).map_err(GxTevError::message)?;
+        let texture = if tev.samples_texture() {
+            let ram = draw
+                .guest_ram
+                .ok_or("GX software texture requires guest RAM")?;
+            Some(RasterTexture {
+                layout: GxTexCoord0::from_state(bp, xf)?,
+                image: GxRgba8Texture::from_bp(bp, 0, ram).map_err(GxTextureError::message)?,
+            })
+        } else {
+            None
+        };
         if bp[0] & ((3 << 8) | (1 << 19)) != 0 {
             return Err("GX software flat shading, antialiasing or depth-freeze state");
         }
@@ -317,10 +338,10 @@ impl<'a> DrawState<'a> {
             cull_mode: (bp[0] & CULL_MASK) >> CULL_SHIFT,
             tev,
             tev_registers: draw.tev_registers,
-            constant_color: raster
-                .is_none()
-                .then(|| tev.shade(draw.tev_registers, [0; 4])),
+            constant_color: (raster.is_none() && texture.is_none())
+                .then(|| tev.shade(draw.tev_registers, [0; 4], [0; 4])),
             raster,
+            texture,
             alpha_test: AlphaTest::from_bp(bp[0xf3]),
             blend,
             rgba6,
@@ -381,6 +402,16 @@ impl<'a> DrawState<'a> {
         Ok(ClipVertex {
             position,
             color: color.map(f64::from),
+            uv: match &self.texture {
+                Some(texture) => texture.layout.transform(
+                    vertex
+                        .texture_coordinate
+                        .ok_or("GX software missing TEX0 vertex coordinate")?,
+                    vertex.texture_matrix,
+                    xf,
+                )?,
+                None => [0.0; 2],
+            },
         })
     }
 
@@ -401,6 +432,7 @@ impl<'a> DrawState<'a> {
             depth: z * reciprocal_w * depth_range + far_depth,
             reciprocal_w,
             color: vertex.color,
+            uv: vertex.uv,
         }
     }
 
@@ -551,7 +583,21 @@ impl<'a> DrawState<'a> {
                     let color = std::array::from_fn(|channel| {
                         interpolate_color(vertices, perspective_weights, divisor, channel)
                     });
-                    self.tev.shade(self.tev_registers, color)
+                    let texel = if let Some(texture) = &self.texture {
+                        let [s, t] = std::array::from_fn(|axis| {
+                            let coord = vertices
+                                .iter()
+                                .zip(perspective_weights)
+                                .map(|(vertex, weight)| vertex.uv[axis] * weight)
+                                .sum::<f64>()
+                                / divisor;
+                            (coord * 128.0) as i32
+                        });
+                        texture.image.sample_nearest(s, t)
+                    } else {
+                        [0; 4]
+                    };
+                    self.tev.shade(self.tev_registers, color, texel)
                 });
                 if !self.alpha_test.passes(source[3])
                     || (!self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]))
@@ -700,6 +746,7 @@ mod tests {
                 bp: &bp,
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
+                guest_ram: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -771,6 +818,7 @@ mod tests {
                     bp: &bp,
                     tev_registers: &registers,
                     xf: &xf,
+                    guest_ram: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -848,6 +896,7 @@ mod tests {
                     bp: &bp,
                     tev_registers: &registers,
                     xf: &xf,
+                    guest_ram: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -892,6 +941,7 @@ mod tests {
                     bp: &bp,
                     tev_registers: &registers,
                     xf: &xf,
+                    guest_ram: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -921,6 +971,7 @@ mod tests {
                 bp: &bp,
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
+                guest_ram: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -964,6 +1015,7 @@ mod tests {
                     bp: &bp,
                     tev_registers: &registers,
                     xf: &xf,
+                    guest_ram: None,
                     target: GxRenderTarget {
                         width: 8,
                         height: 8,
@@ -1006,6 +1058,7 @@ mod tests {
                 bp: &bp,
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
+                guest_ram: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -1043,6 +1096,7 @@ mod tests {
                             bp: &bp,
                             tev_registers: &GxTevRegisters::default(),
                             xf: &xf,
+                            guest_ram: None,
                             target: GxRenderTarget {
                                 width: 8,
                                 height: 8,
@@ -1073,10 +1127,12 @@ mod tests {
         let inside = ClipVertex {
             position: [0.0, 0.0, -0.5, 1.0],
             color: [0.0; 4],
+            uv: [0.0; 2],
         };
         let other_inside = ClipVertex {
             position: [0.25, 0.25, -0.5, 1.0],
             color: [0.0; 4],
+            uv: [0.0; 2],
         };
         for (index, (plane, position)) in CLIP_PLANES
             .into_iter()
@@ -1093,6 +1149,7 @@ mod tests {
             let outside = ClipVertex {
                 position,
                 color: [1.0; 4],
+                uv: [0.0; 2],
             };
             assert_eq!(outside.outcode(), 1 << index);
             let mut clipped = [inside; MAX_CLIPPED_VERTICES];
@@ -1125,6 +1182,7 @@ mod tests {
                 bp,
                 tev_registers: &GxTevRegisters::default(),
                 xf: &xf,
+                guest_ram: None,
                 target: GxRenderTarget {
                     width: 8,
                     height: 8,
@@ -1135,7 +1193,10 @@ mod tests {
         };
         assert_eq!(draw(&bp), Err("GX software nonfinite vertex coordinates"));
         bp[0xc0] = (bp[0xc0] & !15) | 8;
-        assert_eq!(draw(&bp), Err("GX software TEV texture sampling"));
+        assert_eq!(
+            draw(&bp),
+            Err("GX software TEV requires enabled map 0 and coordinate 0")
+        );
         assert_eq!(color, [[0; 4]; 64]);
         assert_eq!(depth, [MAX_DEPTH; 64]);
     }

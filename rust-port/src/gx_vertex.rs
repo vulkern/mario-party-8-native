@@ -48,6 +48,8 @@ pub struct GxDraw<'a> {
     pub bp: &'a [u32; 256],
     pub tev_registers: &'a GxTevRegisters,
     pub xf: &'a [u32],
+    /// Read-only guest RAM when available for texture sampling.
+    pub guest_ram: Option<&'a WiiRam>,
     pub target: GxRenderTarget<'a>,
 }
 

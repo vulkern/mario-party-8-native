@@ -266,6 +266,7 @@ impl GxCommands {
             bp: &self.bp,
             tev_registers: &self.tev_registers,
             xf: &self.xf,
+            guest_ram: Some(ram),
             target: self.framebuffer.render_target(),
         })
         .map_err(GxDecodeError::DrawRejected)?;
@@ -294,6 +295,110 @@ mod tests {
     use super::*;
     use crate::{gx_software::GxSoftwareRenderer, gx_tev::GxTevStage};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn renders_a_fifo_tex0_modulate_triangle_with_xf_texgen_and_alpha() {
+        let mut gx = GxCommands::default();
+        gx.set_draw_sink(Box::new(GxSoftwareRenderer::default()));
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let address = 0x2000;
+        let texture = ram.dma_bytes(address, 64).unwrap();
+        texture[..6].copy_from_slice(&[128, 128, 255, 255, 127, 240]);
+        texture[32..38].copy_from_slice(&[64, 255, 128, 64, 10, 250]);
+        let mut fifo = Vec::new();
+        for (register, value) in [
+            (0x30, 3_u32 << 6), // TEX0 position matrix row 3, position matrix row 0.
+            (0x50, 1 << 9),
+            (0x60, 1),
+            (0x70, 1 | (4 << 1) | (1 << 21) | (4 << 22)),
+        ] {
+            fifo.extend_from_slice(&[0x08, register]);
+            fifo.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut xf = |address: u16, words: &[u32]| {
+            fifo.push(0x10);
+            fifo.extend_from_slice(&((words.len() - 1) as u16).to_be_bytes());
+            fifo.extend_from_slice(&address.to_be_bytes());
+            for word in words {
+                fifo.extend_from_slice(&word.to_be_bytes());
+            }
+        };
+        for (address, values) in [
+            (
+                0_u16,
+                &[
+                    1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ][..],
+            ),
+            (12, &[0.5, 0.0, 0.0, 0.125, 0.0, 0.5, 0.0, 0.25][..]),
+            (
+                0x500,
+                &[2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0][..],
+            ),
+            (0x101a, &[4.0, -4.0, 8.0, 4.0, 4.0, 8.0][..]),
+            (
+                0x1020,
+                &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, f32::from_bits(1)][..],
+            ),
+        ] {
+            xf(
+                address,
+                &values
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        xf(0x1009, &[1]);
+        xf(0x100c, &[0xc080_40ff]); // Material RGB and alpha, without vertex lighting.
+        xf(0x1012, &[1]); // Enable the TEX0 post-transform.
+        xf(0x1018, &[3 << 6]); // XF copy of the CP matrix indices.
+        xf(0x103f, &[1, 5 << 7]); // One regular TEX0 ST/AB11 generator.
+        for (register, value) in [
+            (0_u32, 1 | (1 << 4)),
+            (0x21, (7 << 12) | 7),
+            (0x28, 1 << 6),
+            (0x30, 3),
+            (0x31, 3),
+            (0x41, 8),
+            (0x44, 3),
+            (0x88, (6 << 20) | (3 << 10) | 3),
+            (0x94, address >> 5),
+            // PAL recipe: RGB=(0,TEXC,RASC,0), alpha=(0,TEXA,RASA,0).
+            (0xc0, (1 << 19) | 0xf8af),
+            (0xc1, (1 << 19) | 0xf2f0),
+            (0xf3, 128 | (128 << 8) | (6 << 16) | (6 << 19)),
+            (0xf6, 4),
+            (0xf7, 14),
+        ] {
+            fifo.push(0x61);
+            fifo.extend_from_slice(&((register << 24) | value).to_be_bytes());
+        }
+        fifo.extend_from_slice(&[0x90, 0, 3]);
+        for vertex in [
+            [-0.5_f32, 0.5, -0.5, -0.25, -0.5],
+            [0.5, 0.5, -0.5, 0.75, -0.5],
+            [-0.5, -0.5, -0.5, -0.25, 0.5],
+        ] {
+            for value in vertex {
+                fifo.extend_from_slice(&value.to_bits().to_be_bytes());
+            }
+        }
+        fifo.resize(fifo.len().div_ceil(32) * 32, 0);
+        for burst in fifo.chunks_exact(32) {
+            gx.push_burst(burst.try_into().unwrap(), &mut pixel, &mut ram);
+            assert_eq!(gx.error, None);
+        }
+        let target = gx.framebuffer.render_target();
+        assert_eq!(target.color[2 * target.width + 2], [97, 32, 64, 255]);
+        assert_eq!(target.color[2 * target.width + 3], [192, 65, 16, 255]);
+        assert_eq!(
+            target.color[2 * target.width + 4],
+            [0; 4],
+            "alpha 127 is below the threshold"
+        );
+    }
 
     #[test]
     fn renders_a_tev_register_through_the_fifo_with_masked_and_banked_writes() {
@@ -358,7 +463,10 @@ mod tests {
             assert_eq!(gx.error, None);
         }
         let tev = GxTevStage::from_bp(&gx.bp).unwrap();
-        assert_eq!(tev.shade(&gx.tev_registers, [0; 4]), [12, 34, 56, 87]);
+        assert_eq!(
+            tev.shade(&gx.tev_registers, [0; 4], [0; 4]),
+            [12, 34, 56, 87]
+        );
         let target = gx.framebuffer.render_target();
         assert_eq!(target.color[2 * target.width + 2], [12, 34, 56, 255]);
         assert_eq!(target.color[4 * target.width + 4], [0; 4]);
