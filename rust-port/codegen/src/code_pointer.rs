@@ -2,6 +2,72 @@
 
 use mp8_disc::loader::Dol;
 
+/// Recover the two EABI small-data anchors from straight-line startup code.
+pub(crate) fn small_data_anchors(dol: &Dol<'_>) -> Option<[u32; 2]> {
+    let entry = dol.entry();
+    let first = text_word(dol, entry)?;
+    let setup = (first >> 26 == 18 && first & 1 != 0)
+        .then(|| crate::branch_target(entry, first, 0x03ff_fffc, 26));
+    std::iter::once(entry)
+        .chain(setup)
+        .find_map(|start| scan_startup_anchors(dol, start))
+}
+
+fn scan_startup_anchors(dol: &Dol<'_>, start: u32) -> Option<[u32; 2]> {
+    let mut anchors = [None; 2];
+    for offset in (0..256).step_by(4) {
+        let pc = start.checked_add(offset)?;
+        let word = text_word(dol, pc)?;
+        if matches!(word >> 26, 16 | 18 | 19) {
+            break;
+        }
+        let register = (word >> 21) & 31;
+        let slot = match register {
+            2 => 0,
+            13 => 1,
+            _ => continue,
+        };
+        if word >> 26 == 15 && word & 0x001f_0000 == 0 {
+            let low = text_word(dol, pc.checked_add(4)?)?;
+            if (low >> 21) & 31 == register && (low >> 16) & 31 == register {
+                let upper = word << 16;
+                anchors[slot] = match low >> 26 {
+                    14 => Some(upper.wrapping_add(low as i16 as i32 as u32)),
+                    24 => Some(upper | u32::from(low as u16)),
+                    _ => None,
+                };
+            }
+        }
+        if let [Some(constant), Some(writable)] = anchors {
+            return Some([constant, writable]);
+        }
+    }
+    None
+}
+
+pub(crate) fn small_data_targets(
+    dol: &Dol<'_>,
+    address: u32,
+    word: u32,
+    anchors: [u32; 2],
+) -> Option<Vec<u32>> {
+    let destination = (word >> 21) & 31;
+    let base = (word >> 16) & 31;
+    let slot = match base {
+        2 => 0,
+        13 => 1,
+        _ => return None,
+    };
+    let table = anchors[slot].wrapping_add(word as i16 as i32 as u32);
+    if table & 3 != 0
+        || dol.data_range(table, 8).is_err()
+        || !stored_as_object_table(dol, address, destination)
+    {
+        return None;
+    }
+    virtual_methods(dol, table).or_else(|| method_run(dol, table, 0, false))
+}
+
 pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
     let register = (high >> 21) & 31;
     if high & 0x001f_0000 != 0 || register == 0 {
@@ -89,12 +155,16 @@ fn virtual_methods(dol: &Dol<'_>, address: u32) -> Option<Vec<u32>> {
     if address & 3 != 0 || dol.data_range(address, 8).ok()? != [0; 8] {
         return None;
     }
+    method_run(dol, address, 8, true)
+}
+
+fn method_run(dol: &Dol<'_>, address: u32, prefix: usize, require_null: bool) -> Option<Vec<u32>> {
     let mut methods = Vec::new();
     for index in 0..=128 {
-        let offset = 8 + 4 * index;
-        let prefix = dol.data_range(address, offset + 4).ok()?;
-        let pointer = u32::from_be_bytes(prefix[offset..].try_into().ok()?);
-        if pointer == 0 {
+        let offset = prefix + 4 * index;
+        let entry = dol.data_range(address, offset + 4).ok()?;
+        let pointer = u32::from_be_bytes(entry[offset..].try_into().ok()?);
+        if pointer == 0 || !require_null && dol.text_range(pointer, 4).is_err() {
             return (methods.len() >= 2).then_some(methods);
         }
         dol.text_range(pointer, 4).ok()?;
@@ -138,6 +208,47 @@ mod tests {
                 .flat_map(u32::to_be_bytes),
         );
         dol
+    }
+
+    #[test]
+    fn discovers_headerless_methods_relative_to_startup_small_data() {
+        let words: [u32; 11] = [
+            0x4800_0011, // bl register setup
+            0x38c2_f000, // addi r6,r2,-4096
+            0x90c3_0000, // stw r6,0(r3)
+            0x4800_0000, // b self (method code is otherwise unreachable)
+            0x3c40_8023, // lis r2,0x8023
+            0x6042_2000, // ori r2,r2,0x2000
+            0x3da0_8030, // lis r13,0x8030
+            0x61ad_4000, // ori r13,r13,0x4000
+            RETURN,
+            RETURN,
+            RETURN,
+        ];
+        let methods = [TEXT + 36, TEXT + 40, 0x4330_0000];
+        let mut image = vec![0; 0x100];
+        for (offset, value) in [
+            (0, 0x100),
+            (0x1c, 0x12c),
+            (0x48, TEXT),
+            (0x64, TABLE),
+            (0x90, 44),
+            (0xac, 12),
+            (0xe0, TEXT),
+        ] {
+            image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        image.extend(words.into_iter().chain(methods).flat_map(u32::to_be_bytes));
+        let dol = Dol::parse(&image).unwrap();
+        let anchors = small_data_anchors(&dol).unwrap();
+        assert_eq!(anchors, [TABLE + 0x1000, 0x8030_4000]);
+        assert_eq!(
+            small_data_targets(&dol, TEXT + 4, words[1], anchors).unwrap(),
+            [TEXT + 36, TEXT + 40]
+        );
+        let generated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(generated.contains("0x80004024 =>"));
+        assert!(generated.contains("0x80004028 =>"));
     }
 
     #[test]

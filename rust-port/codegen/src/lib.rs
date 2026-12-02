@@ -91,6 +91,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
     }
     let mut seen = BTreeSet::new();
     let mut code = BTreeMap::new();
+    let small_data_anchors = code_pointer::small_data_anchors(dol);
     while let Some(address) = pending.pop_first() {
         if !seen.insert(address) {
             continue;
@@ -122,6 +123,13 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                         }
                         if word & 1 != 0
                             && let Some(targets) = jump_table::constructor_targets(dol, address)
+                        {
+                            pending.extend(targets);
+                        }
+                    }
+                    14 => {
+                        if let Some(anchors) = small_data_anchors
+                            && let Some(targets) = code_pointer::small_data_targets(dol, address, word, anchors)
                         {
                             pending.extend(targets);
                         }
