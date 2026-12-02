@@ -8,9 +8,9 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 ## Rust port progress
 
-`██████░░░░░░░░░░░░░░` **30% estimated** · Updated 2 December 2026
+`████████░░░░░░░░░░░░` **40% estimated** · Updated 2 December 2026
 
-With a fixed diagnostic guest clock, the pure-Rust PAL boot reaches the foreground scheduler and loads and relocates `bootdll.rel`. The run stopped at the module's first entry after 46.7 million PowerPC steps and captured the relocated code locally for the next Rust build. The software GX path accepted two draw packets, and the last 640 × 528 scanout was black. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
+With a fixed diagnostic guest clock, the pure-Rust PAL boot reaches the foreground scheduler and loads and relocates `bootdll.rel`. A first run captured the relocated module at its entry point. A follow-up build executed its translated Rust prologue and returned to the main executable after 46.75 million PowerPC steps. The confirmed display copies are still black, and the title screen and gameplay remain unverified. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
 
 The same Rust boot probe also ran the PAL combo disc's Wii Sports Resort executable (`SP2P01`, `WiiSports2P.dol`) with the disc launcher's boot arguments. The latest test passed `fmadds`, `frsqrte` and `ps_sum0`, then stopped at `fres` after 7,439,960 PowerPC steps. The game had not yet submitted a GX draw.
 
