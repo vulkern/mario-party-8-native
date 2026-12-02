@@ -601,6 +601,30 @@ impl DspCore {
                 self.store_arithmetic_result(index, self.accumulators[index] >> 16);
                 self.apply_extension(writes);
             }
+            _ if op & 0xf700 == 0x9000 || matches!(op & 0xf600, 0x9200 | 0x9400 | 0x9600) => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let index = usize::from((op >> 11) & 1);
+                let low = i64::from(self.registers[0x18 + index] as i16);
+                let high = i64::from(self.registers[0x1a + index] as i16);
+                let scale = if self.registers[SR] & SR_MUL_MODIFY == 0 {
+                    2
+                } else {
+                    1
+                };
+                match op & 0x0600 {
+                    0x0000 => {} // MUL affects only the product.
+                    0x0200 => {
+                        self.store_arithmetic_result(acc, sign_40(round_product(self.product())))
+                    }
+                    0x0400 => self.store_arithmetic_result(
+                        acc,
+                        sign_40(self.accumulators[acc] + self.product()),
+                    ),
+                    _ => self.store_arithmetic_result(acc, sign_40(self.product())),
+                }
+                self.write_product(low * high * scale);
+                self.apply_extension(writes);
+            }
             0xa100..=0xa1ff | 0xa900..=0xa9ff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let index = usize::from((op >> 11) & 1);
@@ -636,10 +660,7 @@ impl DspCore {
             0xf800..=0xfbff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let product = self.product();
-                // Round to the nearest middle word, with ties to even. Dolphin
-                // reports occasional one-unit hardware differences in that word.
-                let rounding = 0x7fff + ((product >> 16) & 1);
-                let rounded = (product + rounding) & !0xffff;
+                let rounded = round_product(product);
                 let ax = self.secondary_accumulator(usize::from((op >> 9) & 1));
                 let result = sign_40(rounded + (ax & !0xffff));
                 self.accumulators[acc] = result;
@@ -1186,6 +1207,13 @@ impl DspCore {
 
 fn sign_40(value: i64) -> i64 {
     (value << 24) >> 24
+}
+
+fn round_product(product: i64) -> i64 {
+    // Round to the nearest middle word, with ties to even. Dolphin
+    // reports occasional one-unit hardware differences in that word.
+    let rounding = 0x7fff + ((product >> 16) & 1);
+    (product + rounding) & !0xffff
 }
 
 // A skipped instruction still consumes its immediate or address word.
@@ -2571,6 +2599,87 @@ mod tests {
         );
         assert_eq!(core.accumulators[0], 0x1234_5678);
         assert_eq!(&core.registers[PRODL..=PRODM2], &raw_product);
+    }
+
+    #[test]
+    fn ax_voice_same_register_multiply_reads_operands_before_parallel_loads() {
+        let mut ram = WiiRam::default();
+        let program = [0x80c3, 0x90c3, 0x97c3, 0x95c3, 0x9500];
+        for (index, opcode) in program.into_iter().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, opcode));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 10,
+                destination: 0x0832,
+                entry: 0x0832,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0] = 0x200;
+        core.registers[3] = 0x600;
+        core.registers[SR] = SR_INT_ENABLE | SR_MUL_UNSIGNED | SR_STICKY | SR_CARRY;
+        core.data[0x200..0x204].copy_from_slice(&[3, (-4_i16) as u16, 6, (-8_i16) as u16]);
+        core.data[0x600..0x604].copy_from_slice(&[(-2_i16) as u16, 5, 7, 9]);
+        core.accumulators[1] = 79;
+
+        core.step(&mut mail, &mut ram).unwrap(); // NX + LDAX
+        core.step(&mut mail, &mut ram).unwrap(); // MUL + LDAX
+        assert_eq!((core.product(), core.accumulators[1]), (-12, 79));
+        assert_eq!(
+            core.registers[SR],
+            SR_INT_ENABLE | SR_MUL_UNSIGNED | SR_STICKY | SR_CARRY
+        );
+        core.step(&mut mail, &mut ram).unwrap(); // MULMV + LDAX
+        assert_eq!((core.product(), core.accumulators[1]), (-40, -12));
+        assert_eq!(
+            core.registers[SR],
+            SR_INT_ENABLE | SR_MUL_UNSIGNED | SR_STICKY | SR_SIGN | SR_TOP_EQUAL
+        );
+        core.step(&mut mail, &mut ram).unwrap(); // MULAC + LDAX
+        assert_eq!((core.product(), core.accumulators[1]), (84, -52));
+        core.step(&mut mail, &mut ram).unwrap(); // MULAC
+        assert_eq!((core.product(), core.accumulators[1]), (-144, 32));
+        assert_eq!(
+            core.registers[SR],
+            SR_INT_ENABLE | SR_MUL_UNSIGNED | SR_STICKY | SR_TOP_EQUAL
+        );
+        assert_eq!((core.registers[0], core.registers[3]), (0x204, 0x604));
+    }
+
+    #[test]
+    fn same_register_mulmvz_rounds_the_old_product_and_multiplies_ax1_without_doubling() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 2, 0x9b00));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0x19] = 0xfffd;
+        core.registers[0x1b] = 4;
+        core.registers[SR] = SR_MUL_MODIFY | SR_MUL_UNSIGNED;
+        core.accumulators[0] = 9;
+        for (product, rounded) in [
+            (0x2_8000, 0x2_0000),
+            (0x3_8000, 0x4_0000),
+            (-0x1_8000, -0x2_0000),
+        ] {
+            core.pc = 0;
+            core.write_product(product);
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.accumulators, [9, rounded]);
+            assert_eq!(core.product(), -12);
+        }
     }
 
     #[test]
