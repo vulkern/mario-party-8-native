@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 
-use crate::wii_bluetooth_acl::{AclError, AclPacket, Boundary};
+use crate::wii_bluetooth_acl::{AclError, AclPacket, Boundary, MAX_FRAME_LEN, MAX_PAYLOAD_LEN};
 use crate::wii_remote_identity::{BT_DINF_LEN, REMOTE_SLOTS, WiiRemoteIdentities};
 use crate::wii_remote_reports::RemoteSample;
 
@@ -26,8 +26,21 @@ const DISCONNECT: u16 = 0x0406;
 const ACCEPT_CONNECTION: u16 = 0x0409;
 const READ_LINK_POLICY: u16 = 0x080c;
 const WRITE_LINK_POLICY: u16 = 0x080d;
+const READ_PIN_TYPE: u16 = 0x0c09;
+const WRITE_PIN_TYPE: u16 = 0x0c0a;
+const WRITE_LOCAL_NAME: u16 = 0x0c13;
+const READ_LOCAL_NAME: u16 = 0x0c14;
 const READ_SCAN_ENABLE: u16 = 0x0c19;
 const WRITE_SCAN_ENABLE: u16 = 0x0c1a;
+const READ_CLASS_OF_DEVICE: u16 = 0x0c23;
+const WRITE_CLASS_OF_DEVICE: u16 = 0x0c24;
+const HOST_BUFFER_SIZE: u16 = 0x0c33;
+const READ_INQUIRY_SCAN_TYPE: u16 = 0x0c42;
+const WRITE_INQUIRY_SCAN_TYPE: u16 = 0x0c43;
+const READ_INQUIRY_MODE: u16 = 0x0c44;
+const WRITE_INQUIRY_MODE: u16 = 0x0c45;
+const READ_PAGE_SCAN_TYPE: u16 = 0x0c46;
+const WRITE_PAGE_SCAN_TYPE: u16 = 0x0c47;
 const READ_LOCAL_VERSION: u16 = 0x1001;
 const READ_LOCAL_FEATURES: u16 = 0x1003;
 const READ_BUFFER_SIZE: u16 = 0x1005;
@@ -43,6 +56,7 @@ const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
 const MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
+const UNSUPPORTED_PARAMETER: u8 = 0x11;
 const INVALID_COMMAND_PARAMETERS: u8 = 0x12;
 const REMOTE_USER_TERMINATED: u8 = 0x13;
 const LOCAL_HOST_TERMINATED: u8 = 0x16;
@@ -50,7 +64,8 @@ const COMMAND_CREDITS: u8 = 1;
 const COMMAND_HEADER_LEN: usize = 3;
 pub(crate) const MAX_COMMAND_LEN: usize = COMMAND_HEADER_LEN + u8::MAX as usize;
 const COMPLETE_HEADER_LEN: usize = 6;
-const MAX_COMPLETE_LEN: usize = COMPLETE_HEADER_LEN + 8;
+const LOCAL_NAME_LEN: usize = 248;
+const MAX_COMPLETE_LEN: usize = COMPLETE_HEADER_LEN + LOCAL_NAME_LEN;
 const MAX_EVENTS: usize = 16;
 const PAGE_SCAN: u8 = 2;
 const ACL_LINK: u8 = 1;
@@ -207,11 +222,37 @@ struct LinkData {
     hid_channels: HidChannels,
 }
 
+struct ControllerConfig {
+    scan_enable: u8,
+    pin_type: u8,
+    local_name: [u8; LOCAL_NAME_LEN],
+    class_of_device: [u8; 3],
+    host_buffers: Option<[u8; 7]>,
+    inquiry_scan_type: u8,
+    inquiry_mode: u8,
+    page_scan_type: u8,
+}
+
+impl Default for ControllerConfig {
+    fn default() -> Self {
+        Self {
+            scan_enable: 0,
+            pin_type: 0,
+            local_name: [0; LOCAL_NAME_LEN],
+            class_of_device: [0; 3],
+            host_buffers: None,
+            inquiry_scan_type: 0,
+            inquiry_mode: 0,
+            page_scan_type: 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WiiBluetooth {
     events: VecDeque<HciEvent>,
     command_pending: bool,
-    scan_enable: u8,
+    config: ControllerConfig,
     remotes: WiiRemoteIdentities,
     links: [RemoteLink; REMOTE_SLOTS],
     link_data: [LinkData; REMOTE_SLOTS],
@@ -316,7 +357,7 @@ impl WiiBluetooth {
         self.next_stream_slot = 0;
         self.next_hid_poll = 0;
         self.command_pending = false;
-        self.scan_enable = 0;
+        self.config = ControllerConfig::default();
     }
 
     /// Submit one complete HCI command without a USB setup header or H4 packet type.
@@ -356,15 +397,92 @@ impl WiiBluetooth {
     }
 
     fn submit_controller_command(&mut self, opcode: u16, parameters: &[u8]) {
-        let scan_enable = [self.scan_enable];
         let (status, data): (u8, &[u8]) = match (opcode, parameters) {
             (RESET, []) => {
                 self.close_transport();
                 (SUCCESS, &[])
             }
-            (READ_SCAN_ENABLE, []) => (SUCCESS, &scan_enable),
+            (READ_SCAN_ENABLE, []) => (SUCCESS, std::slice::from_ref(&self.config.scan_enable)),
             (WRITE_SCAN_ENABLE, [mode @ 0..=3]) => {
-                self.scan_enable = *mode;
+                self.config.scan_enable = *mode;
+                (SUCCESS, &[])
+            }
+            (READ_PIN_TYPE, []) => (SUCCESS, std::slice::from_ref(&self.config.pin_type)),
+            (WRITE_PIN_TYPE, [kind @ 0..=1]) => {
+                self.config.pin_type = *kind;
+                (SUCCESS, &[])
+            }
+            (READ_LOCAL_NAME, []) => (SUCCESS, &self.config.local_name),
+            (WRITE_LOCAL_NAME, name) if name.len() == LOCAL_NAME_LEN => {
+                let end = name
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(name.len());
+                if std::str::from_utf8(&name[..end]).is_err() {
+                    (INVALID_COMMAND_PARAMETERS, &[])
+                } else {
+                    self.config.local_name[..end].copy_from_slice(&name[..end]);
+                    self.config.local_name[end..].fill(0);
+                    (SUCCESS, &[])
+                }
+            }
+            (READ_CLASS_OF_DEVICE, []) => (SUCCESS, &self.config.class_of_device),
+            (WRITE_CLASS_OF_DEVICE, &[low, middle, high]) => {
+                self.config.class_of_device = [low, middle, high];
+                (SUCCESS, &[])
+            }
+            (
+                HOST_BUFFER_SIZE,
+                &[
+                    acl_low,
+                    acl_high,
+                    synchronous,
+                    count_low,
+                    count_high,
+                    sco_low,
+                    sco_high,
+                ],
+            ) => {
+                let acl_len = usize::from(u16::from_le_bytes([acl_low, acl_high]));
+                let acl_count = u16::from_le_bytes([count_low, count_high]);
+                let has_sco = sco_low != 0 || sco_high != 0;
+                let status = if acl_len == 0 || acl_count == 0 || (has_sco && synchronous == 0) {
+                    INVALID_COMMAND_PARAMETERS
+                } else if acl_len < MAX_PAYLOAD_LEN {
+                    // The virtual controller sends complete L2CAP packets.
+                    UNSUPPORTED_PARAMETER
+                } else {
+                    self.config.host_buffers = Some([
+                        acl_low,
+                        acl_high,
+                        synchronous,
+                        count_low,
+                        count_high,
+                        sco_low,
+                        sco_high,
+                    ]);
+                    SUCCESS
+                };
+                (status, &[])
+            }
+            (READ_INQUIRY_SCAN_TYPE, []) => (
+                SUCCESS,
+                std::slice::from_ref(&self.config.inquiry_scan_type),
+            ),
+            (WRITE_INQUIRY_SCAN_TYPE, [kind @ 0..=1]) => {
+                self.config.inquiry_scan_type = *kind;
+                (SUCCESS, &[])
+            }
+            (READ_INQUIRY_MODE, []) => (SUCCESS, std::slice::from_ref(&self.config.inquiry_mode)),
+            (WRITE_INQUIRY_MODE, [mode @ 0..=2]) => {
+                self.config.inquiry_mode = *mode;
+                (SUCCESS, &[])
+            }
+            (READ_PAGE_SCAN_TYPE, []) => {
+                (SUCCESS, std::slice::from_ref(&self.config.page_scan_type))
+            }
+            (WRITE_PAGE_SCAN_TYPE, [kind @ 0..=1]) => {
+                self.config.page_scan_type = *kind;
                 (SUCCESS, &[])
             }
             (READ_LOCAL_VERSION, []) => (SUCCESS, &LOCAL_VERSION),
@@ -372,8 +490,26 @@ impl WiiBluetooth {
             (READ_BUFFER_SIZE, []) => (SUCCESS, &BUFFER_SIZE),
             (READ_BD_ADDR, []) => (SUCCESS, &BD_ADDR),
             (
-                RESET | READ_SCAN_ENABLE | WRITE_SCAN_ENABLE | READ_LOCAL_VERSION
-                | READ_LOCAL_FEATURES | READ_BUFFER_SIZE | READ_BD_ADDR,
+                RESET
+                | READ_SCAN_ENABLE
+                | WRITE_SCAN_ENABLE
+                | READ_LOCAL_VERSION
+                | READ_LOCAL_FEATURES
+                | READ_BUFFER_SIZE
+                | READ_BD_ADDR
+                | READ_PIN_TYPE
+                | WRITE_PIN_TYPE
+                | READ_LOCAL_NAME
+                | WRITE_LOCAL_NAME
+                | READ_CLASS_OF_DEVICE
+                | WRITE_CLASS_OF_DEVICE
+                | HOST_BUFFER_SIZE
+                | READ_INQUIRY_SCAN_TYPE
+                | WRITE_INQUIRY_SCAN_TYPE
+                | READ_INQUIRY_MODE
+                | WRITE_INQUIRY_MODE
+                | READ_PAGE_SCAN_TYPE
+                | WRITE_PAGE_SCAN_TYPE,
                 _,
             ) => (INVALID_COMMAND_PARAMETERS, &[]),
             _ => (UNKNOWN_COMMAND, &[]),
@@ -468,6 +604,14 @@ impl WiiBluetooth {
 
     /// Deliver one queued ACL packet. A short destination retains it.
     pub(crate) fn read_acl(&mut self, output: &mut [u8]) -> Result<Option<usize>, AclError> {
+        let output = if let Some([low, high, ..]) = self.config.host_buffers {
+            let host_frame =
+                usize::from(u16::from_le_bytes([low, high])) + (MAX_FRAME_LEN - MAX_PAYLOAD_LEN);
+            let accepted = output.len().min(host_frame);
+            &mut output[..accepted]
+        } else {
+            output
+        };
         if let Some((slot, signal)) = self.acl_outgoing.front() {
             let slot = *slot;
             let size = encode_acl(slot, signal.payload(), output)?;
@@ -619,7 +763,7 @@ impl WiiBluetooth {
     }
 
     fn offer_remote(&mut self) {
-        if self.scan_enable & PAGE_SCAN == 0
+        if self.config.scan_enable & PAGE_SCAN == 0
             || self.events.len() == MAX_EVENTS
             || self
                 .links
@@ -772,6 +916,85 @@ mod tests {
     }
 
     #[test]
+    fn controller_config_validates_values_and_restores_defaults_on_reset() {
+        let mut adapter = WiiBluetooth::default();
+        let exchanges: &[(&[u8], u8, &[u8])] = &[
+            (&[0x0a, 0x0c, 1, 1], SUCCESS, &[]),
+            (&[0x0a, 0x0c, 1, 2], INVALID_COMMAND_PARAMETERS, &[]),
+            (&[0x09, 0x0c, 0], SUCCESS, &[1]),
+            (&[0x24, 0x0c, 3, 4, 0x25, 0], SUCCESS, &[]),
+            (&[0x24, 0x0c, 2, 4, 0x25], INVALID_COMMAND_PARAMETERS, &[]),
+            (&[0x23, 0x0c, 0], SUCCESS, &[4, 0x25, 0]),
+            (&[0x43, 0x0c, 1, 1], SUCCESS, &[]),
+            (&[0x45, 0x0c, 1, 2], SUCCESS, &[]),
+            (&[0x45, 0x0c, 1, 3], INVALID_COMMAND_PARAMETERS, &[]),
+            (&[0x47, 0x0c, 1, 0], SUCCESS, &[]),
+            (&[0x47, 0x0c, 1, 2], INVALID_COMMAND_PARAMETERS, &[]),
+            (&[0x42, 0x0c, 0], SUCCESS, &[1]),
+            (&[0x44, 0x0c, 0], SUCCESS, &[2]),
+            (&[0x46, 0x0c, 0], SUCCESS, &[0]),
+            (&[0x19, 0x0c, 0], SUCCESS, &[0]),
+            (
+                &[0x33, 0x0c, 7, 0, 0, 0, 1, 0, 0, 0],
+                INVALID_COMMAND_PARAMETERS,
+                &[],
+            ),
+            (
+                &[0x33, 0x0c, 7, 0x52, 1, 0, 1, 0, 0, 0],
+                UNSUPPORTED_PARAMETER,
+                &[],
+            ),
+            (
+                &[0x33, 0x0c, 7, 0x53, 1, 0, 0, 0, 0, 0],
+                INVALID_COMMAND_PARAMETERS,
+                &[],
+            ),
+            (
+                &[0x33, 0x0c, 7, 0x53, 1, 0, 1, 0, 1, 0],
+                INVALID_COMMAND_PARAMETERS,
+                &[],
+            ),
+            (&[0x33, 0x0c, 7, 0x53, 1, 0, 1, 0, 0, 0], SUCCESS, &[]),
+        ];
+        for &(command, status, data) in exchanges {
+            assert_eq!(adapter.submit_command(command), Ok(()));
+            let mut event = vec![
+                0x0e,
+                4 + data.len() as u8,
+                1,
+                command[0],
+                command[1],
+                status,
+            ];
+            event.extend_from_slice(data);
+            expect_event(&mut adapter, &event);
+        }
+        assert_eq!(adapter.config.host_buffers, Some([0x53, 1, 0, 1, 0, 0, 0]));
+
+        let mut name = [0; 251];
+        name[..8].copy_from_slice(&[0x13, 0x0c, 248, b'W', 0xc3, 0xa9, 0, 0xff]);
+        assert_eq!(adapter.submit_command(&name), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 4, 1, 0x13, 0x0c, SUCCESS]);
+        name[5] = 1;
+        assert_eq!(adapter.submit_command(&name), Ok(()));
+        expect_event(
+            &mut adapter,
+            &[0x0e, 4, 1, 0x13, 0x0c, INVALID_COMMAND_PARAMETERS],
+        );
+        assert_eq!(&adapter.config.local_name[..5], &[b'W', 0xc3, 0xa9, 0, 0]);
+
+        assert_eq!(adapter.submit_command(&[3, 0x0c, 0]), Ok(()));
+        expect_event(&mut adapter, &[0x0e, 4, 1, 3, 0x0c, SUCCESS]);
+        assert_eq!(adapter.config.pin_type, 0);
+        assert_eq!(adapter.config.class_of_device, [0; 3]);
+        assert_eq!(adapter.config.local_name, [0; LOCAL_NAME_LEN]);
+        assert_eq!(adapter.config.host_buffers, None);
+        assert_eq!(adapter.config.inquiry_scan_type, 0);
+        assert_eq!(adapter.config.inquiry_mode, 0);
+        assert_eq!(adapter.config.page_scan_type, 0);
+    }
+
+    #[test]
     fn guest_disconnect_discards_only_its_own_traffic_and_requires_reconnect() {
         let mut adapter = WiiBluetooth::default();
         let connect_request = [0, 0x21, 12, 0, 8, 0, 1, 0, 2, 1, 4, 0, 1, 0, 0x72, 0];
@@ -792,7 +1015,7 @@ mod tests {
             assert!(adapter.set_remote_sample(slot, RemoteSample::default()));
         }
         adapter.active_hid = 0b11;
-        adapter.scan_enable = PAGE_SCAN;
+        adapter.config.scan_enable = PAGE_SCAN;
         let disconnect = [6, 4, 3, 0, 1, 0x13];
         for rejected in [&[6, 4, 2, 0, 1][..], &[6, 4, 3, 0, 1, 0x16]] {
             assert_eq!(adapter.submit_command(rejected), Ok(()));
