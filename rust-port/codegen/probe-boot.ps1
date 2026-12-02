@@ -9,6 +9,7 @@ param(
     [string] $FontDirectory,
     [string] $DiscPath,
     [string] $SaveDirectory,
+    [string] $FrameDumpDirectory,
     [ValidateRange(1, 4)]
     [int[]] $VirtualRemoteSlot = @(),
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
@@ -35,6 +36,11 @@ if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
+$frameDump = if ($FrameDumpDirectory) {
+    $directory = Get-Item -LiteralPath $FrameDumpDirectory
+    if (!$directory.PSIsContainer) { throw 'The frame dump destination must be a directory.' }
+    $directory.FullName
+}
 foreach ($slot in $VirtualRemoteSlot) { $probeArgs += '--virtual-remote', $slot.ToString() }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
@@ -143,6 +149,9 @@ mp8-disc = { path = "../../../rust-port" }
         $observed = Join-Path $work "indirect-$runId-$pass.txt"
         $argsForPass = @($probeArgs)
         if ($pass -lt $DiscoveryPasses) { $argsForPass += '--discovery-file', $observed }
+        if ($frameDump) {
+            $argsForPass += '--frame-bmp', (Join-Path $frameDump "wii-frame-$runId-$pass.bmp")
+        }
         cargo @cargoToolchain run --offline --manifest-path $manifest @cargoFeatures -- $dol $InstructionLimit @argsForPass
         if ($LASTEXITCODE -ne 0) { throw "Boot probe failed ($LASTEXITCODE)." }
         if (!(Test-Path -LiteralPath $observed -PathType Leaf)) { break }

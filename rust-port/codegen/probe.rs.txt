@@ -6,7 +6,8 @@ mod probe_audio;
 
 use std::collections::VecDeque;
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, Write};
 use std::time::Instant;
 
 use generated::{Bus, Exit, State};
@@ -77,6 +78,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
+    let mut frame_bmp = None;
     #[cfg(feature = "present")]
     let mut window_fps = None;
     #[cfg(feature = "present")]
@@ -113,6 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             [flag, mode] if flag == "--timing" && mode == "gx-capture" => {
                 measure_frames = true;
             }
+            [flag, path] if flag == "--frame-bmp" => frame_bmp = Some(path.as_os_str()),
             [flag, mode] if flag == "--dsp-dma-trace" && mode == "writes" => {
                 bus.0.enable_dsp_dma_writeback_report();
             }
@@ -206,7 +209,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if stop == Some(start_pc) {
             println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");
             report_trace(&state, &recent);
-            report_devices(&mut bus, started, timing.as_ref());
+            report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
             return Ok(());
         }
         if trace_limit != 0 {
@@ -253,7 +256,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         {
             if !window.update(&capture)? {
                 println!("Windows output closed after {} step calls", count + 1);
-                report_devices(&mut bus, started, timing.as_ref());
+                report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
                 return Ok(());
             }
             if let (Some(slot), Some(sample)) = (desktop_slot, window.take_remote_sample()) {
@@ -269,7 +272,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             if trace_limit != 0 {
                 report_trace(&state, &recent);
             }
-            report_devices(&mut bus, started, timing.as_ref());
+            report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
             return Ok(());
         }
         let reason = match exit {
@@ -319,7 +322,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if trace_limit != 0 {
             report_trace(&state, &recent);
         }
-        report_devices(&mut bus, started, timing.as_ref());
+        report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
         return Ok(());
     }
     println!(
@@ -329,7 +332,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if trace_limit != 0 {
         report_trace(&state, &recent);
     }
-    report_devices(&mut bus, started, timing.as_ref());
+    report_devices(&mut bus, started, timing.as_ref(), frame_bmp)?;
     Ok(())
 }
 
@@ -338,7 +341,12 @@ fn report_trace(state: &State, recent: &VecDeque<u32>) {
     println!("PowerPC LR {:#010x}, CTR {:#010x}, r3-r7 {:08x?}", state.lr, state.ctr, &state.r[3..8]);
 }
 
-fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingRecorder>) {
+fn report_devices(
+    bus: &mut System,
+    started: Instant,
+    timing: Option<&TimingRecorder>,
+    frame_bmp: Option<&OsStr>,
+) -> io::Result<()> {
     let elapsed = started.elapsed();
     if let Some(timing) = timing {
         println!("{}", timing.report(elapsed));
@@ -365,10 +373,19 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
         );
     }
     let mut rgba = Vec::new();
-    if let Some((width, height)) = bus.0.capture_vi_rgba(&mut rgba) {
-        report_image("VI-selected scanout", width, height, &rgba);
-    } else if let Some((width, height)) = bus.0.capture_gx_copy_rgba(&mut rgba) {
-        report_image("Latest GX copy", width, height, &rgba);
+    let image = bus.0.capture_vi_rgba(&mut rgba).map(|size| ("VI-selected scanout", size))
+        .or_else(|| bus.0.capture_gx_copy_rgba(&mut rgba).map(|size| ("Latest GX copy", size)));
+    if let Some((source, (width, height))) = image {
+        report_image(source, width, height, &rgba);
+        if let Some(path) = frame_bmp {
+            let file = std::fs::File::create_new(path)?;
+            let mut output = io::BufWriter::new(file);
+            write_bmp(&mut output, width, height, &rgba)?;
+            output.flush()?;
+            println!("Saved {source} to {}", std::path::Path::new(path).display());
+        }
+    } else if frame_bmp.is_some() {
+        println!("No frame available to save");
     }
     if let Some(buffer) = bus.0.latest_gx_display() {
         println!(
@@ -396,6 +413,62 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     let output = bus.0.take_debug_uart_output();
     if !output.is_empty() {
         println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
+    }
+    Ok(())
+}
+
+fn write_bmp(mut output: impl Write, width: usize, height: usize, rgba: &[u8]) -> io::Result<()> {
+    const HEADER_SIZE: u32 = 54;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid BMP image dimensions");
+    let pixels = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&bytes| bytes != 0 && bytes == rgba.len())
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(invalid)?;
+    let width = i32::try_from(width).map_err(|_| invalid())?;
+    let height = i32::try_from(height).map_err(|_| invalid())?;
+    let total = HEADER_SIZE.checked_add(pixels).ok_or_else(invalid)?;
+
+    let mut header = [0u8; HEADER_SIZE as usize];
+    header[..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&total.to_le_bytes());
+    header[10..14].copy_from_slice(&HEADER_SIZE.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&width.to_le_bytes());
+    header[22..26].copy_from_slice(&(-height).to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&32u16.to_le_bytes());
+    header[34..38].copy_from_slice(&pixels.to_le_bytes());
+    output.write_all(&header)?;
+    for pixel in rgba.chunks_exact(4) {
+        output.write_all(&[pixel[2], pixel[1], pixel[0], 255])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn bmp_preserves_top_down_order_and_swaps_rgb_for_windows() {
+        let rgba = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0];
+        let mut output = Vec::new();
+        write_bmp(&mut output, 2, 2, &rgba).unwrap();
+        assert_eq!(&output[..6], b"BM\x46\x00\x00\x00");
+        assert_eq!(&output[22..26], &(-2i32).to_le_bytes());
+        assert_eq!(&output[28..30], &32u16.to_le_bytes());
+        assert_eq!(
+            &output[54..],
+            &[3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255],
+        );
+    }
+
+    #[test]
+    fn bmp_rejects_inconsistent_dimensions_before_writing() {
+        let mut output = Vec::new();
+        let error = write_bmp(&mut output, 3, 2, &[0; 8]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(output.is_empty());
     }
 }
 

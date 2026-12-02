@@ -35,6 +35,9 @@ copies. Headless captures measure the probe and its readback work. On-screen
 presentation needs its own timing source.
 Use `-TraceDspDma` to record a bounded set of DSP writes to Wii RAM and
 compare their addresses with the latest latched audio buffer.
+Use `-FrameDumpDirectory` with an existing local directory to save the last
+available scanout or display copy as a BMP. Each probe run picks a unique
+name, and writes no file if execution never produced a frame.
 On Windows pass `-Present` to open a resizable output window once the probe
 captures a GX display copy. `-PresentationFps` accepts 30–240 or 0 for
 uncapped new-image submissions. The cap does not change guest timing.
