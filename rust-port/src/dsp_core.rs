@@ -455,9 +455,10 @@ impl DspCore {
                 );
                 self.apply_extension(writes);
             }
-            0x7800..=0x79ff => {
+            0x7800..=0x7bff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
-                self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], 0x1_0000);
+                let amount = if op & 0x0200 == 0 { 0x1_0000 } else { 1 };
+                self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], amount);
                 self.apply_extension(writes);
             }
             0x7c00..=0x7dff => {
@@ -1198,6 +1199,53 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pal_dec_wraps_the_full_accumulator_and_stores_the_pre_instruction_middle_word() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x7a00_7b39));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_40_BIT | SR_MUL_MODIFY | SR_LOGIC_ZERO;
+        for (value, result, flags) in [
+            (0x1_0000, 0xffff, SR_CARRY | SR_TOP_EQUAL),
+            (1, 0, SR_CARRY | SR_ZERO | SR_TOP_EQUAL),
+            (0, -1, SR_SIGN | SR_TOP_EQUAL),
+            (
+                -0x80_0000_0000,
+                0x7f_ffff_ffff,
+                SR_CARRY | SR_OVERFLOW | SR_STICKY | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.pc = 0;
+            core.accumulators = [value, 0x1_0000];
+            core.registers[SR] = modes | SR_CARRY | SR_OVERFLOW;
+            core.step(&mut mail, &mut ram).unwrap(); // Exact PAL DEC AC0 (0x7a00).
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators, [result, 0x1_0000]);
+            assert_eq!(core.registers[SR], modes | flags);
+        }
+
+        core.registers[1] = 0x200;
+        core.step(&mut mail, &mut ram).unwrap(); // DEC AC1 with parallel AC1.M store.
+        assert_eq!(core.pc, 2);
+        assert_eq!(core.accumulators, [0x7f_ffff_ffff, 0xffff]);
+        assert_eq!(core.data[0x200], 1);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_TOP_EQUAL | SR_STICKY
+        );
+    }
 
     #[test]
     fn ax_mulc_and_mulcac_use_signed_raw_operands_and_the_old_product() {
