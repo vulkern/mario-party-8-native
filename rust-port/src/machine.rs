@@ -17,6 +17,7 @@ use crate::exi::Exi;
 use crate::gx_commands::GxCommands;
 pub use crate::gx_commands::GxDecodeError;
 pub use crate::gx_framebuffer::DisplayBuffer;
+use crate::gx_framebuffer::read_display_rgba;
 use crate::ios::Ios;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
@@ -447,6 +448,22 @@ impl BootMachine {
     /// Most recent completed GX copy to a packed display buffer in guest RAM.
     pub fn latest_gx_display(&self) -> Option<DisplayBuffer> {
         self.gx_commands.as_ref()?.framebuffer.latest_display
+    }
+
+    /// Capture the current VI-selected display as tightly packed RGBA8.
+    ///
+    /// Returns the output dimensions and reuses the caller's allocation. This
+    /// snapshots the VI registers for the whole image, including both fields
+    /// of an ordinary interlaced mode. VI horizontal scaling, XFB horizontal
+    /// offsets, and changes to the registers during scanout are pending.
+    pub fn capture_vi_rgba(&self, rgba: &mut Vec<u8>) -> Option<(usize, usize)> {
+        let (first, second) = self.video.display_fields()?;
+        read_display_rgba(&self.ram, first, second, rgba)
+    }
+
+    /// Capture the most recent GX copy before the VI selects it for display.
+    pub fn capture_gx_copy_rgba(&self, rgba: &mut Vec<u8>) -> Option<(usize, usize)> {
+        read_display_rgba(&self.ram, self.latest_gx_display()?, None, rgba)
     }
 
     fn write_graphics_pipe(&mut self, bytes: u8, value: u64) -> bool {
@@ -959,6 +976,35 @@ mod tests {
         assert_eq!(machine.read(0xcc00_2006, 2), Some(429));
         assert!(!machine.write(0xcc00_2005, 2, 0));
         assert_eq!(machine.read(0xcc00_2004, 4), Some(0x1234_01ad));
+    }
+
+    #[test]
+    fn vi_scanout_reads_selected_ram_and_interleaves_fields_in_display_order() {
+        let mut machine = BootMachine::default();
+        let vi = 0xcc00_2000;
+        for pair in 0..8 {
+            assert!(machine.ram.write(0x1000_2000 + pair * 4, 4, 0x1080_1080));
+            assert!(machine.ram.write(0x1000_2040 + pair * 4, 4, 0xeb80_eb80));
+        }
+        assert!(machine.write(vi, 2, 0x11)); // One active line, one equalization pulse.
+        assert!(machine.write(vi + 0x48, 2, 0x0101)); // 16 pixels per row, 32-byte stride.
+        assert!(machine.write(vi + 0x1c, 4, 0x1080_0100));
+        assert!(machine.write(vi + 0x24, 4, 0x0080_0102));
+        assert!(machine.write(vi + 2, 2, 5)); // Enabled, top only.
+        let mut rgba = Vec::new();
+        assert_eq!(machine.capture_vi_rgba(&mut rgba), Some((16, 1)));
+        assert_eq!(rgba, [0, 0, 0, 255].repeat(16));
+        assert_eq!(machine.capture_gx_copy_rgba(&mut rgba), None);
+
+        assert!(machine.write(vi + 0x0c, 4, 1)); // Odd field begins a half-line later.
+        assert!(machine.write(vi + 2, 2, 1));
+        assert_eq!(machine.capture_vi_rgba(&mut rgba), Some((16, 2)));
+        assert_eq!(rgba[..64], [255; 64]);
+        assert_eq!(rgba[64..], [0, 0, 0, 255].repeat(16));
+
+        assert!(machine.write(vi + 2, 2, 0));
+        assert_eq!(machine.capture_vi_rgba(&mut rgba), None);
+        assert_eq!(rgba.len(), 128);
     }
 
     #[test]

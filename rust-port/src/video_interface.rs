@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::video::{Beam, Timing};
+use crate::{
+    gx_framebuffer::DisplayBuffer,
+    video::{Beam, Timing},
+};
 
 const BASE: u32 = 0x0c00_2000;
 const LAST: u32 = 0x70;
 const CONTROL: usize = 1;
+const ODD_BLANKING: usize = 0x0c / 2;
+const EVEN_BLANKING: usize = 0x10 / 2;
+const FB_TOP: usize = 0x1c / 2;
+const FB_BOTTOM: usize = 0x24 / 2;
 const BEAM_VERTICAL: usize = 0x2c / 2;
 const BEAM_HORIZONTAL: usize = 0x2e / 2;
 const INTERRUPTS: usize = 0x30 / 2;
 const LAST_INTERRUPT: usize = 0x3e / 2;
+const PICTURE_CONFIG: usize = 0x48 / 2;
 const CLOCK: usize = 0x6c / 2;
 const DTV_STATUS: usize = 0x6e / 2;
 const FLAG: u32 = 0x8000_0000;
@@ -40,6 +48,53 @@ impl VideoInterface {
 
     fn word(&self, index: usize) -> u32 {
         (u32::from(self.words[index]) << 16) | u32::from(self.words[index + 1])
+    }
+
+    /// Snapshot XFB selection from the current VI registers. Field order is
+    /// derived from pre-blanking for ordinary interlaced modes.
+    pub(crate) fn display_fields(&self) -> Option<(DisplayBuffer, Option<DisplayBuffer>)> {
+        let control = self.words[CONTROL];
+        if control & 1 == 0 || control & 8 != 0 {
+            return None; // Disabled video or stereoscopic scanout.
+        }
+        let vertical = self.words[0];
+        let height = usize::from((vertical >> 4) & 0x3ff);
+        let picture = self.words[PICTURE_CONFIG];
+        let width = usize::from((picture >> 8) & 0x7f) * 16;
+        let stride = usize::from(picture & 0xff) * 32;
+        if width == 0 || height == 0 || stride < width * 2 {
+            return None;
+        }
+        let page_offset = self.word(FB_TOP) & 0x1000_0000 != 0;
+        let buffer = |register| {
+            let info = self.word(register);
+            let base = info & 0x00ff_ffff;
+            if info & 0x0f00_0000 != 0 || base == 0 {
+                return None; // Horizontal XFB offset is not modeled.
+            }
+            let address = if page_offset { base << 5 } else { base };
+            Some(DisplayBuffer {
+                address,
+                width,
+                height,
+                stride,
+            })
+        };
+        let top = buffer(FB_TOP)?;
+        let even = self.word(EVEN_BLANKING);
+        let even_half_lines = 3 * u32::from(vertical & 0xf)
+            + (even & 0x3ff)
+            + ((even >> 16) & 0x3ff)
+            + (2 * height as u32);
+        if control & 4 != 0 || even_half_lines & 1 == 0 {
+            return Some((top, None));
+        }
+        let bottom = buffer(FB_BOTTOM)?;
+        if (even & 0x3ff) < (self.word(ODD_BLANKING) & 0x3ff) {
+            Some((bottom, Some(top)))
+        } else {
+            Some((top, Some(bottom)))
+        }
     }
 
     fn project(&self, now: u64) -> (Beam, [u32; 4]) {
@@ -119,6 +174,7 @@ impl VideoInterface {
                 }
             }
             CLOCK => self.words[index] = value & 1,
+            FB_TOP | FB_BOTTOM if value & 0xe000 != 0 => self.words[index] = value & !0x1000,
             _ => self.words[index] = value,
         }
         if previous != self.words[index] && matches!(index, 0 | 2 | 3 | 6..=9 | CLOCK) {

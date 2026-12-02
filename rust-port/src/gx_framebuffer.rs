@@ -17,6 +17,72 @@ pub struct DisplayBuffer {
     pub stride: usize,
 }
 
+/// Decode one display buffer or two fields into a tightly packed RGBA8 image.
+/// The second field contributes the odd-numbered rows of the output.
+pub(crate) fn read_display_rgba(
+    ram: &WiiRam,
+    first: DisplayBuffer,
+    second: Option<DisplayBuffer>,
+    rgba: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    if first.width == 0 || first.height == 0 {
+        return None;
+    }
+    let width = first.width;
+    let height = first
+        .height
+        .checked_mul(1 + usize::from(second.is_some()))?;
+    let row_bytes = width.div_ceil(2).checked_mul(4)?;
+    let rgba_row_bytes = width.checked_mul(4)?;
+    let source = |buffer: DisplayBuffer| {
+        if buffer.width != width || buffer.height != first.height || buffer.stride < row_bytes {
+            return None;
+        }
+        let span = (buffer.height - 1)
+            .checked_mul(buffer.stride)?
+            .checked_add(row_bytes)?;
+        ram.read_bytes(buffer.address, span)
+    };
+    let first_rows = source(first)?;
+    let second_rows = match second {
+        Some(buffer) => Some((source(buffer)?, buffer.stride)),
+        None => None,
+    };
+    let rgba_size = rgba_row_bytes.checked_mul(height)?;
+    rgba.try_reserve(rgba_size.saturating_sub(rgba.len()))
+        .ok()?;
+    rgba.resize(rgba_size, 0);
+    for (row, output) in rgba.chunks_exact_mut(rgba_row_bytes).enumerate() {
+        let (bytes, stride, line) = match second_rows {
+            Some((bytes, stride)) if row & 1 != 0 => (bytes, stride, row / 2),
+            Some(_) => (first_rows, first.stride, row / 2),
+            None => (first_rows, first.stride, row),
+        };
+        let input = &bytes[line * stride..line * stride + row_bytes];
+        for (pair, output) in input.chunks_exact(4).zip(output.chunks_mut(8)) {
+            let [y0, cb, y1, cr] = [pair[0], pair[1], pair[2], pair[3]];
+            output[..4].copy_from_slice(&yuv_to_rgba(y0, cb, cr));
+            if output.len() == 8 {
+                output[4..].copy_from_slice(&yuv_to_rgba(y1, cb, cr));
+            }
+        }
+    }
+    Some((width, height))
+}
+
+fn yuv_to_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
+    let luma = 298 * (i32::from(y) - 16);
+    let cb = i32::from(cb) - 128;
+    let cr = i32::from(cr) - 128;
+    let channel = |value: i32| ((luma + value + 128) >> 8).clamp(0, 255) as u8;
+    [
+        channel(409 * cr),
+        channel(-100 * cb - 208 * cr),
+        channel(516 * cb),
+        255,
+    ]
+}
+
 pub(crate) struct Framebuffer {
     color: Box<[[u8; 4]]>,
     depth: Box<[u32]>,
@@ -203,6 +269,46 @@ fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_packed_rows_with_padding_and_an_odd_pixel_count() {
+        let mut ram = WiiRam::default();
+        let display = DisplayBuffer {
+            address: 0x9000_1000,
+            width: 3,
+            height: 2,
+            stride: 12,
+        };
+        ram.dma_bytes(display.address, 20)
+            .unwrap()
+            .copy_from_slice(&[
+                16, 128, 235, 128, 82, 90, 0, 240, 1, 2, 3, 4, 235, 128, 16, 128, 16, 128, 235, 128,
+            ]);
+        let mut rgba = Vec::with_capacity(32);
+        let original = rgba.as_ptr();
+        assert_eq!(
+            read_display_rgba(&ram, display, None, &mut rgba),
+            Some((3, 2))
+        );
+        assert_eq!(rgba.as_ptr(), original);
+        assert_eq!(
+            rgba,
+            [
+                0, 0, 0, 255, 255, 255, 255, 255, 255, 1, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255,
+                0, 0, 0, 255,
+            ]
+        );
+        let previous_frame = rgba.clone();
+        let invalid = DisplayBuffer {
+            address: 0x13ff_fff0,
+            ..display
+        };
+        assert_eq!(
+            read_display_rgba(&ram, display, Some(invalid), &mut rgba),
+            None
+        );
+        assert_eq!(rgba, previous_frame);
+    }
 
     #[test]
     fn copies_scaled_display_rows_before_clearing_without_touching_stride_padding() {
