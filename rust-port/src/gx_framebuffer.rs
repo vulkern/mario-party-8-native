@@ -191,6 +191,8 @@ fn yuv_to_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 pub(crate) struct Framebuffer {
     color: Box<[[u8; 4]]>,
     rgba6: bool,
+    stored_rgba6: bool,
+    color_view_pending: bool,
     depth: Box<[u32]>,
     pub(crate) latest_display: Option<DisplayBuffer>,
     pub(crate) display_copies: u64,
@@ -201,6 +203,8 @@ impl Default for Framebuffer {
         Self {
             color: vec![[0; 4]; WIDTH * HEIGHT].into_boxed_slice(),
             rgba6: false,
+            stored_rgba6: false,
+            color_view_pending: false,
             depth: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
             latest_display: None,
             display_copies: 0,
@@ -210,6 +214,7 @@ impl Default for Framebuffer {
 
 impl Framebuffer {
     pub(crate) fn render_target(&mut self) -> GxRenderTarget<'_> {
+        self.materialize_color_view();
         GxRenderTarget {
             width: WIDTH,
             height: HEIGHT,
@@ -220,26 +225,49 @@ impl Framebuffer {
 
     pub(crate) fn set_color_format(&mut self, format: u32) {
         let rgba6 = format == 1;
-        if self.rgba6 == rgba6 {
+        if self.rgba6 != rgba6 {
+            self.rgba6 = rgba6;
+            self.color_view_pending = true;
+        }
+    }
+
+    fn materialize_color_view(&mut self) {
+        if !self.color_view_pending {
             return;
         }
         // GX reinterprets the same 24 bits when switching between the
         // three-byte RGB view and the four-channel RGBA6 view.
-        if rgba6 {
-            for pixel in &mut self.color {
-                let [r, g, b, _] = *pixel;
-                let bits = u32::from_be_bytes([0, r, g, b]);
-                *pixel = [18, 12, 6, 0].map(|shift| expand_six(((bits >> shift) & 63) as u8));
+        match (self.stored_rgba6, self.rgba6) {
+            (false, true) => {
+                for pixel in &mut self.color {
+                    let [r, g, b, _] = *pixel;
+                    let bits = u32::from_be_bytes([0, r, g, b]);
+                    *pixel = [18, 12, 6, 0].map(|shift| expand_six(((bits >> shift) & 63) as u8));
+                }
             }
-        } else {
-            for pixel in &mut self.color {
-                let [r, g, b, a] = pixel.map(|channel| u32::from(channel >> 2));
-                let bits = (r << 18) | (g << 12) | (b << 6) | a;
-                let [_, r, g, b] = bits.to_be_bytes();
-                *pixel = [r, g, b, 255];
+            (true, false) => {
+                for pixel in &mut self.color {
+                    let [r, g, b, a] = pixel.map(|channel| u32::from(channel >> 2));
+                    let bits = (r << 18) | (g << 12) | (b << 6) | a;
+                    let [_, r, g, b] = bits.to_be_bytes();
+                    *pixel = [r, g, b, 255];
+                }
+            }
+            (false, false) => {
+                // A round trip restores the RGB bits and makes the expanded alpha opaque.
+                for pixel in &mut self.color {
+                    pixel[3] = 255;
+                }
+            }
+            (true, true) => {
+                // Custom sinks can write arbitrary expanded bytes. A round trip canonicalizes them.
+                for pixel in &mut self.color {
+                    *pixel = pixel.map(quantize_rgba6);
+                }
             }
         }
-        self.rgba6 = rgba6;
+        self.stored_rgba6 = self.rgba6;
+        self.color_view_pending = false;
     }
 
     pub(crate) fn copy(&mut self, bp: &[u32; 256], ram: &mut WiiRam) -> Result<(), &'static str> {
@@ -281,6 +309,7 @@ impl Framebuffer {
             let target = ram
                 .dma_bytes(address, bytes)
                 .ok_or("unmapped display buffer")?;
+            self.materialize_color_view();
             let filter = filter_weights(bp[0x53], bp[0x54]);
             let gamma = [1.0, 1.7, 2.2, 2.2][((control >> 7) & 3) as usize];
             let gamma_lut: [u8; 256] = std::array::from_fn(|index| {
@@ -324,6 +353,11 @@ impl Framebuffer {
         }
 
         if control & COPY_CLEAR != 0 {
+            let color_write = bp[0x41] & 8 != 0;
+            let alpha_write = format == 1 && bp[0x41] & 16 != 0;
+            if color_write || alpha_write {
+                self.materialize_color_view();
+            }
             let [alpha, red] = (bp[0x4f] as u16).to_be_bytes();
             let [green, blue] = (bp[0x50] as u16).to_be_bytes();
             let mut clear = [red, green, blue, alpha];
@@ -348,8 +382,6 @@ impl Framebuffer {
                 if bp[0x40] & 0x10 != 0 {
                     self.depth[range.clone()].fill(depth);
                 }
-                let color_write = bp[0x41] & 8 != 0;
-                let alpha_write = format == 1 && bp[0x41] & 16 != 0;
                 for pixel in &mut self.color[range] {
                     if color_write {
                         pixel[..3].copy_from_slice(&clear[..3]);
@@ -364,7 +396,7 @@ impl Framebuffer {
     }
 
     fn copy_rgb565_texture(
-        &self,
+        &mut self,
         bp: &[u32; 256],
         [left, top]: [usize; 2],
         [width, height]: [usize; 2],
@@ -395,6 +427,7 @@ impl Framebuffer {
         let target = ram
             .dma_bytes(address, span)
             .ok_or("unmapped EFB texture copy destination")?;
+        self.materialize_color_view();
         let weights = filter_weights(bp[0x53], bp[0x54]);
         let first_row = if control & 1 != 0 { top } else { 0 };
         let last_row = if control & 2 != 0 {
@@ -493,6 +526,111 @@ fn yuv([red, green, blue]: [u8; 3]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesces_format_switches_without_changing_the_public_expanded_pixels() {
+        let mut framebuffer = Framebuffer::default();
+        let authored_rgb = [18, 52, 86, 7];
+        let authored_rgba6 = [17, 143, 70, 90];
+        let target = framebuffer.render_target();
+        target.color[0] = authored_rgb;
+        target.depth24[0] = 0x123456;
+        framebuffer.set_color_format(0);
+        assert_eq!(framebuffer.render_target().color[0], authored_rgb);
+
+        for format in [1, 0, 1, 0] {
+            framebuffer.set_color_format(format);
+        }
+        let target = framebuffer.render_target();
+        assert_eq!(target.color[0], [18, 52, 86, 255]);
+        assert_eq!(target.color[1], [0, 0, 0, 255]);
+        assert_eq!(target.depth24[0], 0x123456);
+
+        for format in [1, 0, 1] {
+            framebuffer.set_color_format(format);
+        }
+        let target = framebuffer.render_target();
+        assert_eq!(target.color[0], [16, 142, 69, 89]);
+        target.color[0] = authored_rgba6;
+        framebuffer.set_color_format(1);
+        assert_eq!(framebuffer.render_target().color[0], authored_rgba6);
+
+        framebuffer.set_color_format(0);
+        framebuffer.set_color_format(1);
+        assert_eq!(framebuffer.render_target().color[0], [16, 142, 69, 89]);
+        framebuffer.render_target().color[0] = authored_rgba6;
+        for format in [0, 1, 0] {
+            framebuffer.set_color_format(format);
+        }
+        assert_eq!(framebuffer.render_target().color[0], [18, 52, 86, 255]);
+    }
+
+    #[test]
+    fn observes_pending_format_before_efb_reads_and_independent_clear_masks() {
+        let mut ram = WiiRam::default();
+        for (copy_control, stride, expected_word) in [
+            (0, 0, None),
+            (4 << 4, 1, Some(0x1468_1468)),
+            (COPY_TO_DISPLAY, 1, Some(0x6273_624e)),
+        ] {
+            for (mask, expected_pixel) in [(8, [16, 52, 85, 89]), (16, [16, 142, 69, 243])] {
+                let mut framebuffer = Framebuffer::default();
+                let target = framebuffer.render_target();
+                target.color[..2].fill([18, 52, 86, 7]);
+                target.depth24[..2].fill(0x654321);
+                for format in [1, 0, 1] {
+                    framebuffer.set_color_format(format);
+                }
+
+                let address = 0x2000;
+                assert!(ram.write(address, 4, 0));
+                let mut bp = [0; 256];
+                bp[0x40] = 16;
+                bp[0x41] = mask;
+                bp[0x43] = 1;
+                bp[0x4a] = 1;
+                bp[0x4b] = address >> 5;
+                bp[0x4d] = stride;
+                bp[0x4e] = 256;
+                bp[0x4f] = 0xf012;
+                bp[0x50] = 0x3456;
+                bp[0x51] = 0x123456;
+                bp[0x52] = copy_control | COPY_CLEAR;
+                bp[0x53] = (32 << 12) | (32 << 18);
+                framebuffer.copy(&bp, &mut ram).unwrap();
+
+                assert_eq!(ram.read(address, 4), Some(expected_word.unwrap_or(0)));
+                let target = framebuffer.render_target();
+                assert_eq!(target.color[..2], [expected_pixel; 2]);
+                assert_eq!(target.depth24[..2], [0x123456; 2]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "device-free benchmark; run with cargo test --release bench_efb_format_switches -- --ignored --nocapture"]
+    fn bench_efb_format_switches() {
+        use std::{hint::black_box, time::Instant};
+
+        let mut framebuffer = Framebuffer::default();
+        const SWITCHES: usize = 128;
+        for observe_every_switch in [true, false] {
+            framebuffer.render_target().color.fill([18, 52, 86, 7]);
+            let start = Instant::now();
+            for switch in 0..SWITCHES {
+                framebuffer.set_color_format(black_box(1 - (switch & 1) as u32));
+                if observe_every_switch {
+                    black_box(framebuffer.render_target().color);
+                }
+            }
+            let pixels = black_box(framebuffer.render_target().color);
+            let elapsed = start.elapsed();
+            assert!(pixels.iter().all(|pixel| *pixel == [18, 52, 86, 255]));
+            println!(
+                "{SWITCHES} RGB8/RGBA6 switches, materialize every switch={observe_every_switch}: {elapsed:?}"
+            );
+        }
+    }
 
     #[test]
     fn describes_xfb_scale_even_with_a_zero_divisor() {
