@@ -201,6 +201,17 @@ impl DspCore {
             }
             0x1000..=0x11ff => self.start_loop(op & 0xff, op & 0x0100 != 0)?,
             0x1200..=0x13ff => self.set_flag(1 << ((op & 7) + 6), op & 0x100 != 0),
+            0x1400..=0x15ff => {
+                let value = self.accumulators[acc];
+                let amount = op & 0x3f;
+                let right_amount = (0x40 - amount) & 0x3f;
+                let result = match op & 0x00c0 {
+                    0x0040 => (value & ((1_i64 << 40) - 1)) >> right_amount,
+                    0x00c0 => value >> right_amount,
+                    _ => value << amount,
+                };
+                self.store_arithmetic_result(acc, sign_40(result));
+            }
             0x0270..=0x027f => {
                 if !self.condition(op & 15) {
                     self.skip_instruction()?;
@@ -881,6 +892,56 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_shifts_use_signed_40_bit_accumulators_and_encoded_counts() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let preserved = SR_STICKY | SR_LOGIC_ZERO | SR_40_BIT;
+        for (opcode, original, expected, flags) in [
+            (0x14fb, -33, -2, SR_SIGN | SR_TOP_EQUAL), // PAL ASR AC0, 5
+            (0x14fb, 65, 2, SR_TOP_EQUAL),
+            (
+                0x15fb,
+                -0x80_0000_0000,
+                -0x04_0000_0000,
+                SR_WIDE | SR_SIGN | SR_TOP_EQUAL,
+            ),
+            (0x14c0, -33, -33, SR_SIGN | SR_TOP_EQUAL), // ASR count zero
+            (0x14c1, -33, -1, SR_SIGN | SR_TOP_EQUAL),  // ASR count 63
+            (0x1441, -33, 0, SR_ZERO | SR_TOP_EQUAL),   // LSR count 63
+            (0x147b, -33, 0x07_ffff_fffe, SR_WIDE | SR_TOP_EQUAL), // LSR count 5
+            (
+                0x1481,
+                0x40_0000_0000,
+                -0x80_0000_0000,
+                SR_WIDE | SR_SIGN | SR_TOP_EQUAL,
+            ),
+            (0x143f, -1, 0, SR_ZERO | SR_TOP_EQUAL), // LSL count 63
+        ] {
+            let index = usize::from((opcode >> 8) & 1);
+            core.accumulators = [0x1234; 2];
+            core.accumulators[index] = original;
+            core.registers[SR] = preserved | SR_OVERFLOW | SR_CARRY;
+            core.pc = 0;
+            core.instructions[0] = opcode;
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators[index], expected, "{opcode:#06x}");
+            assert_eq!(core.accumulators[1 - index], 0x1234);
+            assert_eq!(core.registers[SR], preserved | flags, "{opcode:#06x}");
+        }
+    }
 
     #[test]
     fn middle_accumulator_logic_preserves_other_words_and_runs_parallel_loads() {
