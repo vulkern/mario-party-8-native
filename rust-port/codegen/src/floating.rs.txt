@@ -20,6 +20,7 @@ impl State {
     const FP_ENABLE_INVALID: u32 = 0x80;
     const FP_CONDITION_SHIFT: u32 = 12;
     const FP_INVALID_CONVERSION: u32 = 0x100;
+    const FP_INVALID_SQRT: u32 = 0x200;
     const FP_INEXACT: u32 = 1 << 25;
     const FP_FRACTION_INEXACT: u32 = 1 << 17;
     const FP_FRACTION_ROUNDED: u32 = 1 << 18;
@@ -144,6 +145,54 @@ impl State {
 
         self.fpr[destination] = [result; 2];
         let class = arithmetic_class(result, true);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
+    fn reciprocal_sqrt_estimate(&mut self, destination: usize, source: usize, paired: bool) {
+        let operands = self.fpr[source];
+        let mut results = self.fpr[destination];
+        let mut flags = 0;
+        let mut clear_fraction = false;
+        for lane in 0..if paired { 2 } else { 1 } {
+            let bits = operands[lane];
+            let magnitude = bits & !FP64_SIGN;
+            let (estimate, exception) = reciprocal_sqrt_bits(bits);
+            flags |= exception;
+            clear_fraction |= exception != 0 || magnitude >= FP64_INFINITY;
+            results[lane] = if paired {
+                let magnitude = estimate & !FP64_SIGN;
+                if magnitude != 0 && magnitude < FP64_INFINITY {
+                    let (significand, exponent) = binary_parts(magnitude);
+                    round_binary(
+                        u128::from(significand),
+                        exponent,
+                        false,
+                        true,
+                        self.fpscr & 3,
+                        self.fpscr & 4 != 0,
+                    )
+                } else {
+                    widen_single(narrow_single(estimate, false))
+                }
+            } else {
+                estimate
+            };
+        }
+        if flags != 0 {
+            self.set_fpscr_flags(flags);
+        }
+        if clear_fraction {
+            self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+        }
+        if !paired
+            && (flags & Self::FP_INVALID_CAUSES != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0
+                || flags & Self::FP_ZERO_DIVIDE != 0
+                    && self.fpscr & Self::FP_ENABLE_ZERO_DIVIDE != 0)
+        {
+            return;
+        }
+        self.fpr[destination] = results;
+        let class = arithmetic_class(results[0], paired);
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
     }
 
@@ -369,6 +418,76 @@ fn normalize_fused_term(significand: u128, exponent: i32) -> (i32, u128) {
         let shift = significand.leading_zeros();
         (exponent + 127 - shift as i32, significand << shift)
     }
+}
+
+#[allow(dead_code)]
+fn reciprocal_sqrt_bits(bits: u64) -> (u64, u32) {
+    // Gekko reciprocal-square-root estimate bases and positive decrements,
+    // from Dolphin's hardware-derived table in Common/FloatUtils.cpp.
+    const SEGMENTS: [(u64, u64); 32] = [
+        (0x1a7e800, 0x568),
+        (0x17cb800, 0x4f3),
+        (0x1552800, 0x48d),
+        (0x130c000, 0x435),
+        (0x10f2000, 0x3e7),
+        (0x0eff000, 0x3a2),
+        (0x0d2e000, 0x365),
+        (0x0b7c000, 0x32e),
+        (0x09e5000, 0x2fc),
+        (0x0867000, 0x2d0),
+        (0x06ff000, 0x2a8),
+        (0x05ab800, 0x283),
+        (0x046a000, 0x261),
+        (0x0339800, 0x243),
+        (0x0218800, 0x226),
+        (0x0105800, 0x20b),
+        (0x3ffa000, 0x7a4),
+        (0x3c29000, 0x700),
+        (0x38aa000, 0x670),
+        (0x3572000, 0x5f2),
+        (0x3279000, 0x584),
+        (0x2fb7000, 0x524),
+        (0x2d26000, 0x4cc),
+        (0x2ac0000, 0x47e),
+        (0x2881000, 0x43a),
+        (0x2665000, 0x3fa),
+        (0x2468000, 0x3c2),
+        (0x2287000, 0x38e),
+        (0x20c1000, 0x35e),
+        (0x1f12000, 0x332),
+        (0x1d79000, 0x30a),
+        (0x1bf4000, 0x2e6),
+    ];
+
+    let magnitude = bits & !FP64_SIGN;
+    if magnitude > FP64_INFINITY {
+        let flags = if is_signaling_nan(bits) {
+            State::FP_SIGNALING_NAN
+        } else {
+            0
+        };
+        return (bits | FP64_QUIET, flags);
+    }
+    if magnitude == 0 {
+        return ((bits & FP64_SIGN) | FP64_INFINITY, State::FP_ZERO_DIVIDE);
+    }
+    if bits & FP64_SIGN != 0 {
+        return (FP64_INFINITY | FP64_QUIET, State::FP_INVALID_SQRT);
+    }
+    if magnitude == FP64_INFINITY {
+        return (0, 0);
+    }
+
+    let (significand, exponent) = binary_parts(magnitude);
+    let shift = significand.leading_zeros() - 11;
+    let normalized_fraction = (significand << shift) & FP64_FRACTION;
+    let biased_exponent = exponent + 1075 - shift as i32;
+    let output_exponent = (2 * 1023 + 1022 - biased_exponent) / 2;
+    let parity = (biased_exponent & 1) as u64;
+    let sample = (normalized_fraction >> 37) | (parity << 15);
+    let (base, decrement) = SEGMENTS[(sample >> 11) as usize];
+    let fraction = base - decrement * (sample & 0x7ff);
+    ((output_exponent as u64) << 52 | fraction << 26, 0)
 }
 
 #[allow(dead_code)]

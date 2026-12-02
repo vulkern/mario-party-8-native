@@ -982,6 +982,12 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 "state.compare_floats({cr_shift}, state.fpr[{ra}][{lane}], state.fpr[{rb}][{lane}], {ordered});"
             );
         }
+        4 | 63 if ra == 0 && extended == 26 => {
+            line!("state.reciprocal_sqrt_estimate({rs}, {rb}, {});", opcode == 4);
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
+        }
         63 if ra == 0 && matches!(extended, 14 | 15) => {
             line!("state.float_to_word({rs}, {rb}, {});", extended == 15);
             if word & 1 != 0 {

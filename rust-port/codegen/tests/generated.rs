@@ -469,6 +469,20 @@ fn generated_rust_executes_a_synthetic_region() {
         opcode << 26 | field << 23 | 1 << 16 | (operation << 1)
     };
     fs::write(
+        fixture.0.join("estimates.rs"),
+        translate(
+            &encode(&[
+                0xfc00_0834, // Wii Sports Resort frsqrte f0,f1.
+                0xfc40_0835, // frsqrte. f2,f1.
+                0x1040_0835, // ps_rsqrte. f2,f1.
+                0x4e80_0020,
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
         fixture.0.join("comparisons.rs"),
         translate(
             &encode(&[
@@ -821,6 +835,7 @@ mod floats;
 mod comparisons;
 mod products;
 mod fused;
+mod estimates;
 mod rounding;
 use generated::{Exit, State, run};
 
@@ -1080,6 +1095,7 @@ fn main() {
     float_sum_checks();
     float_rounding_checks();
     fused_float_checks();
+    reciprocal_sqrt_estimate_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -1678,6 +1694,75 @@ fn fused_float_checks() {
         assert_eq!(state.cr >> 24 & 15, 14);
     }
 }
+
+fn reciprocal_sqrt_estimate_checks() {
+    const START: u32 = 0x80004000;
+    const FI_FR: u32 = 0x0006_0000;
+    let mut state = estimates::State { pc: START, ..estimates::State::default() };
+    // Exact measured estimate values include both exponent parities, a table
+    // interpolation, and normalization of the smallest subnormal input.
+    for (input, expected) in [
+        (1.0_f64.to_bits(), 0x3fef_fe80_0000_0000),
+        (2.0_f64.to_bits(), 0x3fe6_9fa0_0000_0000),
+        (3.9_f64.to_bits(), 0x3fe0_3451_b400_0000),
+        (1, 0x617f_fe80_0000_0000),
+        (0x000f_ffff_ffff_ffff, 0x5fe0_0008_2c00_0000),
+        (f64::MAX.to_bits(), 0x1ff0_0008_2c00_0000),
+    ] {
+        state.pc = START;
+        state.fpr[0] = [0, 0xcafe];
+        state.fpr[1][0] = input;
+        state.fpscr = FI_FR;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[0], [expected, 0xcafe]);
+        assert_eq!(state.fpscr, FI_FR | 0x4000);
+    }
+
+    for (input, expected, fpscr) in [
+        (0_u64, f64::INFINITY.to_bits(), 0x8400_5000),
+        ((-0.0_f64).to_bits(), f64::NEG_INFINITY.to_bits(), 0x8400_9000),
+        (f64::INFINITY.to_bits(), 0, 0x0000_2000),
+        (f64::NEG_INFINITY.to_bits(), 0x7ff8_0000_0000_0000, 0xa001_1200),
+        ((-4.0_f64).to_bits(), 0x7ff8_0000_0000_0000, 0xa001_1200),
+        (0xfff0_1234_5678_9abc, 0xfff8_1234_5678_9abc, 0xa101_1000),
+        (0xfff8_1234_5678_9abc, 0xfff8_1234_5678_9abc, 0x0001_1000),
+    ] {
+        state.pc = START + 4;
+        state.fpr[1][0] = input;
+        state.fpscr = FI_FR;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[2][0], expected);
+        assert_eq!(state.fpscr, fpscr);
+        assert_eq!(state.cr >> 24 & 15, fpscr >> 28);
+    }
+
+    for (input, enable, cause) in [((-4.0_f64).to_bits(), 0x80, 0xe000_0200), (0, 0x10, 0xc400_0000)] {
+        state.pc = START + 4;
+        state.fpr[1][0] = input;
+        state.fpr[2] = [123, 456];
+        state.fpscr = FI_FR | enable | 0x4000;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[2], [123, 456]);
+        assert_eq!(state.fpscr, cause | enable | 0x4000);
+    }
+
+    let widened = |value| f64::from(f32::from_bits(value)).to_bits();
+    for (mode, lane1) in [(0, 0x3f01_a28e), (1, 0x3f01_a28d)] {
+        state.pc = START + 8;
+        state.fpr[1] = [1.3_f64.to_bits(), 3.9_f64.to_bits()];
+        state.fpscr = FI_FR | mode;
+        assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+        assert_eq!(state.fpr[2], [widened(0x3f60_88ad), widened(lane1)]);
+        assert_eq!(state.fpscr, FI_FR | 0x4000 | mode);
+    }
+
+    state.pc = START + 8;
+    state.fpr[1] = [(-0.0_f64).to_bits(), (-4.0_f64).to_bits()];
+    state.fpscr = FI_FR | 0x90; // Paired form records both causes and writes both lanes.
+    assert_eq!(estimates::run(&mut state, &mut [], 0, 1), estimates::Exit::Budget);
+    assert_eq!(state.fpr[2], [f64::NEG_INFINITY.to_bits(), 0x7ff8_0000_0000_0000]);
+    assert_eq!(state.fpscr, 0xe400_9290);
+}
 "#,
     )
     .unwrap();
@@ -1719,6 +1804,7 @@ impl Drop for Fixture {
             "comparisons.rs",
             "products.rs",
             "fused.rs",
+            "estimates.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }
