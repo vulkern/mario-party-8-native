@@ -9,24 +9,19 @@ pub(crate) const MEM1_SIZE: u32 = 24 << 20;
 pub(crate) const MEM2_SIZE: u32 = 64 << 20;
 pub(crate) const LOCKED_CACHE: u32 = 0x20000000;
 pub(crate) const LOCKED_CACHE_SIZE: u32 = 0x4000;
-const BANKS: [(u32, u32); 3] = [
-    (0, MEM1_SIZE),
-    (0x10000000, MEM2_SIZE),
-    (LOCKED_CACHE, LOCKED_CACHE_SIZE),
-];
+const BANK_SHIFT: u32 = 28;
+const BANK_SIZES: [u32; 3] = [MEM1_SIZE, MEM2_SIZE, LOCKED_CACHE_SIZE];
 
 /// Map the Wii runtime's physical, cached and uncached aliases into their
 /// backing banks. An access must fit entirely inside one bank.
 fn locate(address: u32, size: usize) -> Option<(usize, Range<usize>)> {
     let physical = address & 0x3fff_ffff;
-    BANKS
-        .iter()
-        .enumerate()
-        .find_map(|(index, &(base, length))| {
-            let start = physical.checked_sub(base)? as usize;
-            let end = start.checked_add(size)?;
-            (start < length as usize && end <= length as usize).then_some((index, start..end))
-        })
+    // MEM1, MEM2 and locked cache start at distinct 256 MiB boundaries.
+    let bank = (physical >> BANK_SHIFT) as usize;
+    let length = *BANK_SIZES.get(bank)? as usize;
+    let start = (physical & ((1 << BANK_SHIFT) - 1)) as usize;
+    let end = start.checked_add(size)?;
+    (start < length && end <= length).then_some((bank, start..end))
 }
 
 pub(crate) fn contains(address: u32, bytes: usize) -> bool {
@@ -40,7 +35,7 @@ pub struct WiiRam {
 impl Default for WiiRam {
     fn default() -> Self {
         Self {
-            banks: BANKS.map(|(_, size)| vec![0; size as usize].into_boxed_slice()),
+            banks: BANK_SIZES.map(|size| vec![0; size as usize].into_boxed_slice()),
         }
     }
 }
@@ -127,5 +122,50 @@ fn width(bytes: u8) -> Option<usize> {
     match bytes {
         1 | 2 | 4 | 8 => Some(usize::from(bytes)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_bank_selection_matches_range_search_at_ram_and_alias_boundaries() {
+        const LEGACY_BANKS: [(u32, u32); 3] = [
+            (0, MEM1_SIZE),
+            (0x1000_0000, MEM2_SIZE),
+            (LOCKED_CACHE, LOCKED_CACHE_SIZE),
+        ];
+        let reference = |address: u32, size: usize| {
+            let physical = address & 0x3fff_ffff;
+            LEGACY_BANKS
+                .iter()
+                .enumerate()
+                .find_map(|(bank, &(base, length))| {
+                    let start = physical.checked_sub(base)? as usize;
+                    let end = start.checked_add(size)?;
+                    (start < length as usize && end <= length as usize)
+                        .then_some((bank, start..end))
+                })
+        };
+        for alias in [0, 0x4000_0000, 0x8000_0000, 0xc000_0000] {
+            let boundaries = LEGACY_BANKS
+                .into_iter()
+                .flat_map(|(base, length)| [base, base + length])
+                .chain([0x0c00_3000, 0x0d00_0000, 0x3000_0000, 0x3fff_ffff]);
+            for boundary in boundaries {
+                for offset in [-32, -8, -1, 0, 1, 8, 32] {
+                    let physical = boundary.wrapping_add_signed(offset) & 0x3fff_ffff;
+                    let address = alias | physical;
+                    for size in [0, 1, 2, 4, 8, 32, 33, usize::MAX] {
+                        assert_eq!(
+                            locate(address, size),
+                            reference(address, size),
+                            "{address:#010x}, {size} bytes"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
