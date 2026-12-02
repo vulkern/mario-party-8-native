@@ -483,6 +483,19 @@ fn generated_rust_executes_a_synthetic_region() {
     )
     .unwrap();
     fs::write(
+        fixture.0.join("paired_sums.rs"),
+        translate(
+            &encode(&[
+                0x1084_28d4, // Resort ps_sum0 f4,f4,f3,f5.
+                0x1041_10d7, // ps_sum1. f2,f1,f3,f2.
+                0x4e80_0020,
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
         fixture.0.join("comparisons.rs"),
         translate(
             &encode(&[
@@ -836,6 +849,7 @@ mod comparisons;
 mod products;
 mod fused;
 mod estimates;
+mod paired_sums;
 mod rounding;
 use generated::{Exit, State, run};
 
@@ -1096,6 +1110,7 @@ fn main() {
     float_rounding_checks();
     fused_float_checks();
     reciprocal_sqrt_estimate_checks();
+    paired_sum_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -1763,6 +1778,65 @@ fn reciprocal_sqrt_estimate_checks() {
     assert_eq!(state.fpr[2], [f64::NEG_INFINITY.to_bits(), 0x7ff8_0000_0000_0000]);
     assert_eq!(state.fpscr, 0xe400_9290);
 }
+
+fn paired_sum_checks() {
+    const START: u32 = 0x80004000;
+    const FI_FR: u32 = 0x0006_0000;
+    let bits = f64::to_bits;
+    let mut state = paired_sums::State { pc: START, ..paired_sums::State::default() };
+    state.fpscr = FI_FR;
+    state.cr = 0x0123_4567;
+    state.fpr[4] = [2.0, 30.0].map(bits);
+    state.fpr[5] = [40.0, 3.0].map(bits);
+    state.fpr[3] = [50.0, -7.0].map(bits);
+    assert_eq!(paired_sums::run(&mut state, &mut [], 0, 1), paired_sums::Exit::Budget);
+    assert_eq!(state.fpr[4], [5.0, -7.0].map(bits));
+    assert_eq!(state.fpscr, FI_FR | 0x4000);
+    assert_eq!(state.cr, 0x0123_4567);
+
+    // Both lanes obey RN, while the FPSCR class comes from the positive sum.
+    let next = f64::from(f32::from_bits(0x3f80_0001));
+    for (mode, output) in [(2, [-1.0, next]), (3, [-next, 1.0])] {
+        state.pc = START + 4;
+        state.fpscr = FI_FR | mode;
+        state.fpr[1] = [1.0, -10.0].map(bits);
+        state.fpr[2] = [-20.0, 2.0_f64.powi(-150)].map(bits);
+        state.fpr[3] = [-1.0 - 2.0_f64.powi(-24), -30.0].map(bits);
+        assert_eq!(paired_sums::run(&mut state, &mut [], 0, 1), paired_sums::Exit::Budget);
+        assert_eq!(state.fpr[2], output.map(bits));
+        assert_eq!(state.fpscr, FI_FR | 0x4000 | mode);
+        assert_eq!(state.cr, 0x0023_4567);
+    }
+
+    state.pc = START + 4;
+    state.fpscr = FI_FR | 4;
+    state.fpr[1][0] = bits(3.0);
+    state.fpr[2][1] = bits(4.0);
+    state.fpr[3][0] = bits(-f64::from(f32::from_bits(1)));
+    assert_eq!(paired_sums::run(&mut state, &mut [], 0, 1), paired_sums::Exit::Budget);
+    assert_eq!(state.fpr[2], [-0.0, 7.0].map(bits));
+
+    // Converting C can quiet a signaling NaN without raising guest VXSNAN.
+    state.pc = START + 4;
+    state.fpscr = FI_FR;
+    state.fpr[1][0] = bits(-0.0);
+    state.fpr[2][1] = bits(-0.0);
+    state.fpr[3][0] = 0x7ff0_1234_0000_0000;
+    assert_eq!(paired_sums::run(&mut state, &mut [], 0, 1), paired_sums::Exit::Budget);
+    assert_eq!(state.fpr[2], [0x7ff8_1234_0000_0000, bits(-0.0)]);
+    assert_eq!(state.fpscr, FI_FR | 0x12000);
+
+    // An invalid sum still writes both paired lanes with VE enabled.
+    state.pc = START + 4;
+    state.fpscr = FI_FR | 0x80;
+    state.fpr[1][0] = bits(f64::INFINITY);
+    state.fpr[2][1] = bits(f64::NEG_INFINITY);
+    state.fpr[3][0] = bits(9.0);
+    assert_eq!(paired_sums::run(&mut state, &mut [], 0, 1), paired_sums::Exit::Budget);
+    assert_eq!(state.fpr[2], [bits(9.0), 0x7ff8_0000_0000_0000]);
+    assert_eq!(state.fpscr, 0xe081_1080);
+    assert_eq!(state.cr >> 24 & 15, 14);
+}
 "#,
     )
     .unwrap();
@@ -1805,6 +1879,7 @@ impl Drop for Fixture {
             "products.rs",
             "fused.rs",
             "estimates.rs",
+            "paired_sums.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }

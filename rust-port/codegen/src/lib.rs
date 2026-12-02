@@ -909,6 +909,14 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("}}");
             }
         }
+        4 if matches!(extended & 31, 10 | 11) => {
+            let copy = (word >> 6) & 31;
+            let sum_lane = extended & 1;
+            line!("state.paired_sum({rs}, [{ra}, {rb}, {copy}], {sum_lane});");
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
+        }
         4 | 59 | 63 if matches!(extended, 18 | 20 | 21) => {
             let mode = match opcode {
                 4 => "Paired",

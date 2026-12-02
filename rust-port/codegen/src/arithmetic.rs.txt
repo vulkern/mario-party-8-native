@@ -32,6 +32,29 @@ impl State {
     const FP_ZERO_DIVIDE: u32 = 1 << 26;
     const FP_ENABLE_ZERO_DIVIDE: u32 = 1 << 4;
 
+    fn paired_sum(&mut self, dest: usize, sources: [usize; 3], sum_lane: usize) {
+        let [a, b, c] = sources;
+        let left = self.fpr[a][0];
+        let right = self.fpr[b][1];
+        let copy_lane = 1 - sum_lane;
+        let (sum, flags) = self.float_binary(left, right, true, FloatOperation::Add);
+        if flags != 0 {
+            self.set_fpscr_flags(flags);
+        }
+        if [left, right]
+            .into_iter()
+            .any(|bits| bits & !FP64_SIGN >= FP64_INFINITY)
+        {
+            self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+        }
+
+        let mut result = [sum; 2];
+        result[copy_lane] = self.force_single_bits(self.fpr[c][copy_lane]);
+        self.fpr[dest] = result;
+        let class = arithmetic_class(sum, true);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
     fn binary_floats(
         &mut self,
         dest: usize,

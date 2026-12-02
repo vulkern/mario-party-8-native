@@ -160,20 +160,7 @@ impl State {
             flags |= exception;
             clear_fraction |= exception != 0 || magnitude >= FP64_INFINITY;
             results[lane] = if paired {
-                let magnitude = estimate & !FP64_SIGN;
-                if magnitude != 0 && magnitude < FP64_INFINITY {
-                    let (significand, exponent) = binary_parts(magnitude);
-                    round_binary(
-                        u128::from(significand),
-                        exponent,
-                        false,
-                        true,
-                        self.fpscr & 3,
-                        self.fpscr & 4 != 0,
-                    )
-                } else {
-                    widen_single(narrow_single(estimate, false))
-                }
+                self.force_single_bits(estimate)
             } else {
                 estimate
             };
@@ -194,6 +181,26 @@ impl State {
         self.fpr[destination] = results;
         let class = arithmetic_class(results[0], paired);
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
+    // Convert a register lane to single precision without updating FPSCR.
+    fn force_single_bits(&self, bits: u64) -> u64 {
+        let magnitude = bits & !FP64_SIGN;
+        if magnitude == 0 || magnitude == FP64_INFINITY {
+            bits
+        } else if magnitude > FP64_INFINITY {
+            widen_single(narrow_single(bits | FP64_QUIET, false))
+        } else {
+            let (significand, exponent) = binary_parts(magnitude);
+            round_binary(
+                u128::from(significand),
+                exponent,
+                bits & FP64_SIGN != 0,
+                true,
+                self.fpscr & 3,
+                self.fpscr & 4 != 0,
+            )
+        }
     }
 
     fn fused_floats(
