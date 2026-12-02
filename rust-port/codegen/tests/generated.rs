@@ -435,6 +435,29 @@ fn generated_rust_executes_a_synthetic_region() {
         .unwrap(),
     )
     .unwrap();
+    let fused = |opcode: u32, operation: u32| {
+        opcode << 26 | 3 << 21 | 1 << 16 | 4 << 11 | 2 << 6 | operation << 1 | 1
+    };
+    fs::write(
+        fixture.0.join("fused.rs"),
+        translate(
+            &encode(&[
+                0xec20_083a, // Resort fmadds f1,f0,f0,f1.
+                fused(59, 29),
+                fused(63, 29),
+                fused(59, 28),
+                fused(63, 28),
+                fused(59, 30),
+                fused(63, 30),
+                fused(59, 31),
+                fused(63, 31),
+                0x4e80_0020,
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let compare = |opcode: u32, field: u32, operation: u32| {
         opcode << 26 | field << 23 | 1 << 16 | (operation << 1)
     };
@@ -790,6 +813,7 @@ mod devices;
 mod floats;
 mod comparisons;
 mod products;
+mod fused;
 mod rounding;
 use generated::{Exit, State, run};
 
@@ -1048,6 +1072,7 @@ fn main() {
     float_division_checks();
     float_sum_checks();
     float_rounding_checks();
+    fused_float_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -1514,6 +1539,113 @@ fn float_sum_checks() {
     assert_eq!(state.fpr[3], [bits(3.5), bits(-10.0)]);
     assert_eq!(state.fpscr, 0xe0800080);
 }
+
+fn fused_float_checks() {
+    const START: u32 = 0x80004000;
+    let bits = f64::to_bits;
+    let mut state = fused::State { pc: START, ..fused::State::default() };
+    state.fpr[0][0] = bits(1.0 + 2.0_f64.powi(-24));
+    state.fpr[1][0] = bits(-(1.0 + 2.0_f64.powi(-23)));
+    assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+    assert_eq!(state.fpr[1], [bits(2.0_f64.powi(-48)); 2]);
+    assert_eq!(state.fpscr, 0x4000);
+
+    for (index, expected) in [10.0, 10.0, 2.0, 2.0, -2.0, -2.0, -10.0, -10.0].into_iter().enumerate() {
+        state.pc = START + (index as u32 + 1) * 4;
+        state.fpscr = 0;
+        state.fpr[1][0] = bits(2.0);
+        state.fpr[2][0] = bits(3.0);
+        state.fpr[4][0] = bits(4.0);
+        state.fpr[3] = [0, bits(99.0)];
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected), bits(if index % 2 == 0 { expected } else { 99.0 })]);
+        assert_eq!(state.fpscr, if expected < 0.0 { 0x8000 } else { 0x4000 });
+    }
+
+    // The exact result lies just above a binary32 midpoint, while a binary64
+    // temporary would discard the tiny addend and round to the wrong single.
+    let next_single = f64::from(f32::from_bits(0x3f80_0001));
+    for (mode, expected) in [(0, next_single), (1, 1.0), (2, next_single), (3, 1.0)] {
+        state.pc = START + 4;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(1.0 + 2.0_f64.powi(-24));
+        state.fpr[2][0] = bits(1.0);
+        state.fpr[4][0] = bits(2.0_f64.powi(-100));
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+        let fr = if expected == next_single { 0x4_0000 } else { 0 };
+        assert_eq!(state.fpscr, 0x8202_4000 | fr | mode);
+        assert_eq!(state.cr >> 24 & 15, 8);
+    }
+
+    // FRC alone has its significand reduced, keeping its binary64 exponent.
+    for (a, c, b, expected) in [
+        (1.0, 1.0 + 5.0 / 67_108_864.0, -1.0, 2.0_f64.powi(-24)),
+        (f64::MIN_POSITIVE, f64::MAX, 0.0, 4.0),
+    ] {
+        state.pc = START + 4;
+        state.fpscr = 0;
+        state.fpr[1][0] = bits(a);
+        state.fpr[2][0] = bits(c);
+        state.fpr[4][0] = bits(b);
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+        assert_eq!(state.fpscr, 0x4000);
+    }
+
+    // Exception flags describe the rounded sum, never the intermediate product.
+    for (a, c, mode, expected, fpscr) in [
+        (2.0_f64.powi(-149), 0.5, 0, 0.0, 0x8a02_2000),
+        (f64::from(f32::MAX), 4.0, 0, f64::INFINITY, 0x9206_5000),
+        (f64::from(f32::MAX), 4.0, 1, f64::from(f32::MAX), 0x9202_4001),
+    ] {
+        state.pc = START + 4;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(a);
+        state.fpr[2][0] = bits(c);
+        state.fpr[4][0] = 0;
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+        assert_eq!(state.fpscr, fpscr);
+    }
+
+    // Double also has only one rounding, and signed cancellation follows RN.
+    state.pc = START + 8;
+    state.fpscr = 0;
+    state.fpr[1][0] = bits(1.0) + 1;
+    state.fpr[2][0] = bits(1.0) - 2;
+    state.fpr[4][0] = bits(-1.0);
+    assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+    assert_eq!(state.fpr[3][0], bits(-2.0_f64.powi(-104)));
+    state.pc = START + 8;
+    state.fpscr = 3;
+    state.fpr[1][0] = bits(1.0);
+    state.fpr[2][0] = bits(1.0);
+    assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+    assert_eq!(state.fpr[3][0], bits(-0.0));
+
+    // B wins over C when A is finite, while C's signaling NaN still raises VXSNAN.
+    state.pc = START + 32;
+    state.fpscr = 0;
+    state.fpr[2][0] = 0x7ff0_0000_0000_0001;
+    state.fpr[4][0] = 0xfff8_0040_0000_0000;
+    assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+    assert_eq!(state.fpr[3][0], state.fpr[4][0]);
+    assert_eq!(state.fpscr, 0xa101_1000);
+
+    for (multiplier, addend, cause) in [(0.0, 1.0, 0x0010_0000), (1.0, f64::NEG_INFINITY, 0x0080_0000)] {
+        state.pc = START + 4;
+        state.fpscr = 0x80;
+        state.fpr[1][0] = bits(f64::INFINITY);
+        state.fpr[2][0] = bits(multiplier);
+        state.fpr[4][0] = bits(addend);
+        state.fpr[3] = [123, 456];
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[3], [123, 456]);
+        assert_eq!(state.fpscr, 0xe000_0080 | cause);
+        assert_eq!(state.cr >> 24 & 15, 14);
+    }
+}
 "#,
     )
     .unwrap();
@@ -1554,6 +1686,7 @@ impl Drop for Fixture {
             "floats.rs",
             "comparisons.rs",
             "products.rs",
+            "fused.rs",
         ] {
             let _ = fs::remove_file(self.0.join(file));
         }

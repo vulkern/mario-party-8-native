@@ -1,3 +1,12 @@
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum FusedFloatOperation {
+    Add,
+    Subtract,
+    NegatedAdd,
+    NegatedSubtract,
+}
+
 // Floating-point memory operations keep register payloads as raw bits.
 #[allow(dead_code)]
 impl State {
@@ -138,6 +147,133 @@ impl State {
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
     }
 
+    fn fused_floats(
+        &mut self,
+        destination: usize,
+        sources: [usize; 3],
+        single: bool,
+        operation: FusedFloatOperation,
+    ) {
+        let [a, b, c] = sources.map(|register| self.fpr[register][0]);
+        let subtract = matches!(
+            operation,
+            FusedFloatOperation::Subtract | FusedFloatOperation::NegatedSubtract
+        );
+        let negate = matches!(
+            operation,
+            FusedFloatOperation::NegatedAdd | FusedFloatOperation::NegatedSubtract
+        );
+        let effective_b = if subtract { b ^ FP64_SIGN } else { b };
+        let [a_abs, b_abs, c_abs] = [a, b, c].map(|bits| bits & !FP64_SIGN);
+        let product_sign = (a ^ c) & FP64_SIGN;
+        let product_infinite = a_abs == FP64_INFINITY || c_abs == FP64_INFINITY;
+        let canonical_nan = FP64_INFINITY | FP64_QUIET;
+
+        // PPC selects a NaN in register order A, B, C, before changing B's sign.
+        let (mut result, flags, fraction) = if let Some(nan) = [a, b, c]
+            .into_iter()
+            .find(|bits| bits & !FP64_SIGN > FP64_INFINITY)
+        {
+            let signal = [a, b, c].into_iter().any(is_signaling_nan);
+            let quiet = nan | FP64_QUIET;
+            let result = if single {
+                widen_single(narrow_single(quiet, false))
+            } else {
+                quiet
+            };
+            (result, if signal { Self::FP_SIGNALING_NAN } else { 0 }, 0)
+        } else if product_infinite && (a_abs == 0 || c_abs == 0) {
+            (canonical_nan, 1 << 20, 0) // VXIMZ: infinity multiplied by zero.
+        } else if product_infinite
+            && b_abs == FP64_INFINITY
+            && (product_sign ^ effective_b) & FP64_SIGN != 0
+        {
+            (canonical_nan, 1 << 23, 0) // VXISI: cancellation of opposite infinities.
+        } else if product_infinite {
+            (product_sign | FP64_INFINITY, 0, 0)
+        } else if b_abs == FP64_INFINITY {
+            (effective_b, 0, 0)
+        } else {
+            let (a_significand, a_exponent) = binary_parts(a_abs);
+            let (b_significand, b_exponent) = binary_parts(b_abs);
+            let c_magnitude = if single {
+                reduce_multiplier(c_abs)
+            } else {
+                c_abs
+            };
+            // When finite C rounds past binary64's largest encoding, its internal
+            // significand still has a valid exponent for this multiplication.
+            let (c_significand, c_exponent) = binary_parts(c_magnitude);
+            let (significand, exponent, negative) = add_fused_terms(
+                (
+                    u128::from(a_significand) * u128::from(c_significand),
+                    a_exponent + c_exponent,
+                    product_sign != 0,
+                ),
+                (
+                    u128::from(b_significand),
+                    b_exponent,
+                    effective_b & FP64_SIGN != 0,
+                ),
+                self.fpscr & 3 == 3,
+            );
+            if significand == 0 {
+                (u64::from(negative) << 63, 0, 0)
+            } else {
+                let rounded = round_binary(
+                    significand,
+                    exponent,
+                    negative,
+                    single,
+                    self.fpscr & 3,
+                    self.fpscr & 4 != 0,
+                );
+                let magnitude = rounded & !FP64_SIGN;
+                let (rounded_significand, rounded_exponent) = binary_parts(magnitude);
+                let exact = normalize_fused_term(significand, exponent);
+                let ordering =
+                    normalize_fused_term(u128::from(rounded_significand), rounded_exponent)
+                        .cmp(&exact);
+                let (min_exponent, max_exponent) = if single { (-126, 127) } else { (-1022, 1023) };
+                let mut flags = 0;
+                let mut fraction = 0;
+                if ordering != std::cmp::Ordering::Equal || magnitude == FP64_INFINITY {
+                    flags |= Self::FP_INEXACT;
+                    fraction |= Self::FP_FRACTION_INEXACT;
+                    if ordering == std::cmp::Ordering::Greater || magnitude == FP64_INFINITY {
+                        fraction |= Self::FP_FRACTION_ROUNDED;
+                    }
+                    if exact.0 < min_exponent {
+                        flags |= 1 << 27; // Underflow of the final result.
+                    }
+                }
+                if exact.0 > max_exponent || magnitude == FP64_INFINITY {
+                    flags |= 1 << 28; // Overflow of the final result.
+                }
+                (rounded, flags, fraction)
+            }
+        };
+
+        if flags != 0 {
+            self.set_fpscr_flags(flags);
+        }
+        self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+        if flags & Self::FP_INVALID_CAUSES != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+            return;
+        }
+        self.fpscr |= fraction;
+        if negate && result & !FP64_SIGN <= FP64_INFINITY {
+            result ^= FP64_SIGN;
+        }
+        if single {
+            self.fpr[destination] = [result; 2];
+        } else {
+            self.fpr[destination][0] = result;
+        }
+        let class = arithmetic_class(result, single);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
     fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {
         let value = (self.fpscr >> fpscr_shift) & 15;
         self.cr = (self.cr & !(15 << cr_shift)) | (value << cr_shift);
@@ -147,6 +283,64 @@ impl State {
 
     fn record_fpscr(&mut self) {
         self.cr = (self.cr & !0x0f00_0000) | ((self.fpscr >> 4) & 0x0f00_0000);
+    }
+}
+
+// Reserve two high bits for a carry, while preserving every bit of the 106-bit
+// product whenever cancellation can occur. More distant bits only break ties.
+fn add_fused_terms(
+    left: (u128, i32, bool),
+    right: (u128, i32, bool),
+    round_down: bool,
+) -> (u128, i32, bool) {
+    let (a, a_exponent, a_negative) = left;
+    let (b, b_exponent, b_negative) = right;
+    if a == 0 && b == 0 {
+        return (
+            0,
+            0,
+            if a_negative == b_negative {
+                a_negative
+            } else {
+                round_down
+            },
+        );
+    }
+    let top = normalize_fused_term(a, a_exponent)
+        .0
+        .max(normalize_fused_term(b, b_exponent).0);
+    let exponent = top - 124;
+    let align = |value: u128, shift: i32| {
+        if value == 0 {
+            return 0;
+        }
+        if shift >= 0 {
+            value << shift
+        } else {
+            let shift = (-shift) as u32;
+            let retained = value.checked_shr(shift).unwrap_or(0);
+            retained | u128::from(value != retained.checked_shl(shift).unwrap_or(0))
+        }
+    };
+    let a = align(a, a_exponent - exponent);
+    let b = align(b, b_exponent - exponent);
+    if a_negative == b_negative {
+        (a + b, exponent, a_negative)
+    } else {
+        match a.cmp(&b) {
+            std::cmp::Ordering::Greater => (a - b, exponent, a_negative),
+            std::cmp::Ordering::Less => (b - a, exponent, b_negative),
+            std::cmp::Ordering::Equal => (0, exponent, round_down),
+        }
+    }
+}
+
+fn normalize_fused_term(significand: u128, exponent: i32) -> (i32, u128) {
+    if significand == 0 {
+        (i32::MIN, 0)
+    } else {
+        let shift = significand.leading_zeros();
+        (exponent + 127 - shift as i32, significand << shift)
     }
 }
 
