@@ -5,7 +5,7 @@ const FP64_FRACTION: u64 = (1 << 52) - 1;
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
-enum ProductMode {
+enum FloatFormat {
     Double,
     Single,
     Paired,
@@ -13,21 +13,38 @@ enum ProductMode {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum FloatOperation {
+    Multiply,
+    Divide,
+}
+
+#[allow(dead_code)]
 impl State {
-    fn multiply_floats(&mut self, dest: usize, left: usize, right: usize, format: ProductMode) {
+    const FP_ZERO_DIVIDE: u32 = 1 << 26;
+    const FP_ENABLE_ZERO_DIVIDE: u32 = 1 << 4;
+
+    fn binary_floats(
+        &mut self,
+        dest: usize,
+        left: usize,
+        right: usize,
+        format: FloatFormat,
+        operation: FloatOperation,
+    ) {
         let [left0, left1] = self.fpr[left];
         let [right0, right1] = self.fpr[right];
-        let single = !matches!(format, ProductMode::Double);
-        let paired = matches!(format, ProductMode::Paired | ProductMode::PairedScalar(_));
-        let (right0, right1) = if let ProductMode::PairedScalar(lane) = format {
+        let single = !matches!(format, FloatFormat::Double);
+        let paired = matches!(format, FloatFormat::Paired | FloatFormat::PairedScalar(_));
+        let (right0, right1) = if let FloatFormat::PairedScalar(lane) = format {
             let value = self.fpr[right][lane];
             (value, value)
         } else {
             (right0, right1)
         };
-        let (first, mut flags) = self.float_product(left0, right0, single);
+        let (first, mut flags) = self.float_binary(left0, right0, single, operation);
         let second = if paired {
-            let (value, other_flags) = self.float_product(left1, right1, true);
+            let (value, other_flags) = self.float_binary(left1, right1, true, operation);
             flags |= other_flags;
             value
         } else {
@@ -37,10 +54,17 @@ impl State {
         if flags != 0 {
             self.set_fpscr_flags(flags);
         }
-        if !paired || first & !FP64_SIGN > FP64_INFINITY || second & !FP64_SIGN > FP64_INFINITY {
+        if !paired && matches!(operation, FloatOperation::Multiply)
+            || first & !FP64_SIGN > FP64_INFINITY
+            || second & !FP64_SIGN > FP64_INFINITY
+        {
             self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
         }
-        if !paired && flags != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+        if !paired
+            && (flags & Self::FP_INVALID_CAUSES != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0
+                || flags & Self::FP_ZERO_DIVIDE != 0
+                    && self.fpscr & Self::FP_ENABLE_ZERO_DIVIDE != 0)
+        {
             return;
         }
         if single {
@@ -48,11 +72,17 @@ impl State {
         } else {
             self.fpr[dest][0] = first;
         }
-        let class = product_class(first, single);
+        let class = arithmetic_class(first, single);
         self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
     }
 
-    fn float_product(&self, left: u64, right: u64, single: bool) -> (u64, u32) {
+    fn float_binary(
+        &self,
+        left: u64,
+        right: u64,
+        single: bool,
+        operation: FloatOperation,
+    ) -> (u64, u32) {
         let left_abs = left & !FP64_SIGN;
         let right_abs = right & !FP64_SIGN;
         let sign = (left ^ right) & FP64_SIGN;
@@ -75,37 +105,72 @@ impl State {
             return (result, flags);
         }
 
-        let right = if single && right_abs < FP64_INFINITY {
-            reduce_multiplier(right)
-        } else {
-            right
-        };
+        let right =
+            if matches!(operation, FloatOperation::Multiply) && single && right_abs < FP64_INFINITY
+            {
+                reduce_multiplier(right)
+            } else {
+                right
+            };
         let right_abs = right & !FP64_SIGN;
-        if left_abs == FP64_INFINITY || right_abs == FP64_INFINITY {
-            if left_abs == 0 || right_abs == 0 {
-                return (FP64_INFINITY | FP64_QUIET, 1 << 20); // VXIMZ
+        match operation {
+            FloatOperation::Multiply => {
+                if left_abs == FP64_INFINITY || right_abs == FP64_INFINITY {
+                    if left_abs == 0 || right_abs == 0 {
+                        return (FP64_INFINITY | FP64_QUIET, 1 << 20); // VXIMZ
+                    }
+                    return (sign | FP64_INFINITY, 0);
+                }
+                if left_abs == 0 || right_abs == 0 {
+                    return (sign, 0);
+                }
             }
-            return (sign | FP64_INFINITY, 0);
-        }
-        if left_abs == 0 || right_abs == 0 {
-            return (sign, 0);
+            FloatOperation::Divide => match (left_abs, right_abs) {
+                (0, 0) => return (FP64_INFINITY | FP64_QUIET, 1 << 21), // VXZDZ
+                (FP64_INFINITY, FP64_INFINITY) => return (FP64_INFINITY | FP64_QUIET, 1 << 22), // VXIDI
+                (_, 0) => return (sign | FP64_INFINITY, Self::FP_ZERO_DIVIDE),
+                (FP64_INFINITY, _) => return (sign | FP64_INFINITY, 0),
+                (0, _) | (_, FP64_INFINITY) => return (sign, 0),
+                _ => {}
+            },
         }
 
         let flush = self.fpscr & 4 != 0;
         let mode = self.fpscr & 3;
         if !single && mode == 0 {
-            let result = (f64::from_bits(left) * f64::from_bits(right)).to_bits();
+            let left = f64::from_bits(left);
+            let right = f64::from_bits(right);
+            let result = match operation {
+                FloatOperation::Multiply => left * right,
+                FloatOperation::Divide => left / right,
+            }
+            .to_bits();
             if flush && result & FP64_INFINITY == 0 {
                 return (sign, 0);
             }
             return (result, 0);
         }
 
-        let (a, a_exponent) = product_parts(left_abs);
-        let (b, b_exponent) = product_parts(right_abs);
-        let product = u128::from(a) * u128::from(b);
-        let exponent = a_exponent + b_exponent;
-        let result = round_product(product, exponent, sign != 0, single, mode, flush);
+        let (a, a_exponent) = binary_parts(left_abs);
+        let (b, b_exponent) = binary_parts(right_abs);
+        let (significand, exponent) = match operation {
+            FloatOperation::Multiply => (u128::from(a) * u128::from(b), a_exponent + b_exponent),
+            FloatOperation::Divide => {
+                // Keep 63 or more quotient bits and a sticky bit for the remainder.
+                // This covers both destination formats before rounding, even for
+                // a subnormal operand with only one nonzero bit.
+                let shift = 63 + a.leading_zeros() as i32 - b.leading_zeros() as i32;
+                let numerator = u128::from(a) << shift;
+                let divisor = u128::from(b);
+                let quotient = numerator / divisor;
+                let sticky = u128::from(numerator % divisor != 0);
+                (
+                    (quotient << 1) | sticky,
+                    a_exponent - b_exponent - shift - 1,
+                )
+            }
+        };
+        let result = round_binary(significand, exponent, sign != 0, single, mode, flush);
         (result, 0)
     }
 }
@@ -125,7 +190,7 @@ fn reduce_multiplier(bits: u64) -> u64 {
     (bits & !(round - 1)) + (bits & round)
 }
 
-fn product_parts(bits: u64) -> (u64, i32) {
+fn binary_parts(bits: u64) -> (u64, i32) {
     let exponent = (bits >> 52) as i32;
     let fraction = bits & FP64_FRACTION;
     if exponent == 0 {
@@ -135,9 +200,8 @@ fn product_parts(bits: u64) -> (u64, i32) {
     }
 }
 
-// An exact significand product avoids a second rounding through host f64
-// when rounding to guest f32, and can apply all four guest rounding modes.
-fn round_product(
+// Round once to the guest format, using the guest's rounding mode.
+fn round_binary(
     product: u128,
     exponent: i32,
     negative: bool,
@@ -189,7 +253,7 @@ fn round_product(
     }
 }
 
-fn product_class(bits: u64, single: bool) -> u32 {
+fn arithmetic_class(bits: u64, single: bool) -> u32 {
     let negative = bits & FP64_SIGN != 0;
     let magnitude = bits & !FP64_SIGN;
     let direction = if negative { 8 } else { 4 };

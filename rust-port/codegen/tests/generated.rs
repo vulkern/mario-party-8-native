@@ -234,11 +234,14 @@ fn generated_rust_executes_a_synthetic_region() {
         fixture.0.join("products.rs"),
         translate(
             &encode(&[
-                multiply(63, 25), // fmul. f3,f1,f2
-                multiply(59, 25), // fmuls. f3,f1,f2
-                multiply(4, 25),  // ps_mul. f3,f1,f2
-                multiply(4, 12),  // ps_muls0. f3,f1,f2
-                multiply(4, 13),  // ps_muls1. f3,f1,f2
+                multiply(63, 25),                                     // fmul. f3,f1,f2
+                multiply(59, 25),                                     // fmuls. f3,f1,f2
+                multiply(4, 25),                                      // ps_mul. f3,f1,f2
+                multiply(4, 12),                                      // ps_muls0. f3,f1,f2
+                multiply(4, 13),                                      // ps_muls1. f3,f1,f2
+                63 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1, // fdiv.
+                59 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1, // fdivs.
+                4 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1,  // ps_div.
             ]),
             BASE,
         )
@@ -664,6 +667,7 @@ fn main() {
     float_compare_checks();
     float_conversion_checks();
     float_product_checks();
+    float_division_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -924,8 +928,7 @@ fn float_product_checks() {
         state.fpr[1] = [bits(2.0), bits(-4.0)];
         state.fpr[2] = [bits(3.0), bits(5.0)];
         state.fpr[3][1] = bits(9.0);
-        let exit = products::run(&mut state, &mut [], 0, 1);
-        assert_eq!(exit, if offset == 16 { products::Exit::Outside(START + 20) } else { products::Exit::Budget });
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
         assert_eq!(state.fpr[3], expected.map(bits));
         assert_eq!(state.fpscr & 0x1f000, 0x4000);
     }
@@ -966,6 +969,54 @@ fn float_product_checks() {
     assert_eq!(state.fpr[3][0], bits(99.0));
     assert_eq!(state.fpscr, 0xe0100080);
     assert_eq!(state.cr >> 24 & 15, 14);
+}
+
+fn float_division_checks() {
+    const START: u32 = 0x80004014;
+    let bits = f64::to_bits;
+    let mut state = products::State::default();
+    for (mode, expected) in [(0, bits(0.1)), (1, bits(0.1) - 1), (2, bits(0.1)), (3, bits(0.1) - 1)] {
+        state.pc = START;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(1.0);
+        state.fpr[2][0] = bits(10.0);
+        state.fpr[3][1] = 9;
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+        assert_eq!(state.fpr[3], [expected, 9]);
+        assert_eq!(state.fpscr, 0x4000 | mode);
+    }
+
+    for (mode, expected) in [(0, 0x3eaa_aaab), (1, 0x3eaa_aaaa), (2, 0x3eaa_aaab)] {
+        state.pc = START + 4;
+        state.fpscr = mode;
+        state.fpr[2][0] = bits(3.0);
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(f64::from(f32::from_bits(expected))); 2]);
+    }
+
+    state.pc = START + 4;
+    state.fpscr = 0x4010; // enable divide-by-zero and keep old FPRF
+    state.fpr[3] = [19, 20];
+    state.fpr[2][0] = bits(-0.0);
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert_eq!(state.fpr[3], [19, 20]);
+    assert_eq!(state.fpscr, 0xc400_4010);
+    assert_eq!(state.cr >> 24 & 15, 12);
+
+    state.pc = START + 8;
+    state.fpscr = 0x10;
+    state.fpr[1] = [bits(1.0), bits(6.0)];
+    state.fpr[2] = [bits(-0.0), bits(2.0)];
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Outside(START + 12));
+    assert_eq!(state.fpr[3], [bits(f64::NEG_INFINITY), bits(3.0)]);
+    assert_eq!(state.fpscr, 0xc400_9010);
+
+    state.pc = START;
+    state.fpscr = 0x60000;
+    state.fpr[1][0] = bits(0.0);
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert!(f64::from_bits(state.fpr[3][0]).is_nan());
+    assert_eq!(state.fpscr, 0xa021_1000);
 }
 "#,
     )
