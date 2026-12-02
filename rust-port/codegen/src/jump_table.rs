@@ -1,5 +1,7 @@
 //! Absolute target tables emitted for switch dispatch and constructor lists.
 
+use std::collections::BTreeSet;
+
 use mp8_disc::loader::Dol;
 
 use crate::branch_target;
@@ -525,6 +527,10 @@ fn hoisted_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         return table_entries(dol, high, low, compare);
     }
 
+    if let Some(targets) = forward_switch_targets(dol, branch, default, low, compare) {
+        return Some(targets);
+    }
+
     // The preheader jumps forward to the loop test. The test's backedge enters
     // the guarded body, which must preserve the high-half register throughout.
     let entry = earlier_loop_entry(dol, compare_address, branch, base)?;
@@ -557,6 +563,116 @@ fn hoisted_table_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         }
     }
     Some(targets)
+}
+
+fn forward_switch_targets(
+    dol: &Dol<'_>,
+    branch: u32,
+    default: u32,
+    low: u32,
+    compare: u32,
+) -> Option<Vec<u32>> {
+    let base = ra(low);
+    let highest = branch.checked_add(0x1000)?;
+    if base < 14 || !(branch + 4..=highest).contains(&default) {
+        return None;
+    }
+
+    // In several SDK loops the packet bounds checks jump around the first
+    // switch, and a case can lead back to the loop header before the switch.
+    // Find the function's frame setup and track the table base through these
+    // edges and through the cases that can loop back.
+    let entry = switch_function_entry(dol, branch)?;
+    let (initialized, high) = (entry..branch).step_by(4).find_map(|pc| {
+        let value = instruction(dol, pc)?;
+        (value >> 26 == 15 && ra(value) == 0 && rs(value) == base).then_some((pc, value))
+    })?;
+    let targets = table_entries(dol, high, low, compare)?;
+    let range = entry..=highest;
+    if !targets
+        .iter()
+        .all(|&pc| range.contains(&pc) && pc > initialized)
+    {
+        return None;
+    }
+
+    let mut pending = vec![(entry, false)];
+    let mut seen = BTreeSet::new();
+    let mut reached = false;
+    while let Some((pc, known)) = pending.pop() {
+        if !range.contains(&pc) || !seen.insert((pc, known)) {
+            continue;
+        }
+        if pc == branch {
+            if !known {
+                return None;
+            }
+            reached = true;
+            pending.extend(targets.iter().map(|&target| (target, known)));
+            continue;
+        }
+        let value = instruction(dol, pc)?;
+        let next = pc + 4;
+        match value >> 26 {
+            16 if value & 1 == 0 => {
+                pending.push((branch_target(pc, value, 0xfffc, 16), known));
+                pending.push((next, known));
+            }
+            18 if value & 1 == 0 => {
+                pending.push((branch_target(pc, value, 0x03ff_fffc, 26), known));
+            }
+            // Calls preserve the nonvolatile table register.
+            16 | 18 => pending.push((next, known)),
+            19 if matches!((value >> 1) & 0x3ff, 16 | 528) => {
+                if value & 1 != 0 || rs(value) & 20 != 20 {
+                    pending.push((next, known));
+                }
+            }
+            _ if value == 0x4c00_0064 => {}
+            _ => pending.push((
+                next,
+                pc == initialized || known && preserves_base(value, base),
+            )),
+        }
+    }
+    reached.then_some(targets)
+}
+
+fn switch_function_entry(dol: &Dol<'_>, branch: u32) -> Option<u32> {
+    for distance in 1..=64 {
+        let pc = branch.checked_sub(distance * 4)?;
+        let value = instruction(dol, pc)?;
+        if value >> 16 == 0x9421 && (value as i16) < 0 {
+            return Some(pc);
+        }
+        if matches!(value, 0x4e80_0020 | 0x4c00_0064) {
+            return None;
+        }
+    }
+    None
+}
+
+fn preserves_base(value: u32, base: u32) -> bool {
+    let written = match value >> 26 {
+        7 | 8 | 12 | 13 | 14 | 15 | 32 | 34 | 40 | 42 => 1 << rs(value),
+        33 | 35 | 41 | 43 => (1 << rs(value)) | (1 << ra(value)),
+        37 | 39 | 45 | 49 | 51 | 53 | 55 => 1 << ra(value),
+        46 => u32::MAX << rs(value),
+        3 | 10 | 11 | 19 | 36 | 38 | 44 | 47 | 48 | 50 | 52 | 54 | 59 | 63 => 0,
+        20 | 21 | 23..=29 => 1 << ra(value),
+        31 => match (value >> 1) & 0x3ff {
+            0 | 32 | 144 | 150 | 151 | 215 | 407 | 467 => 0,
+            26 | 28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 536 | 792 | 824 | 922 | 954 => {
+                1 << ra(value)
+            }
+            19 | 23 | 40 | 87 | 104 | 235 | 266 | 279 | 339 | 343 | 371 | 459 | 491 => {
+                1 << rs(value)
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    written & (1 << base) == 0
 }
 
 fn earlier_loop_entry(dol: &Dol<'_>, compare: u32, branch: u32, base: u32) -> Option<u32> {
@@ -762,6 +878,40 @@ mod tests {
             let bytes = image(&words, &entries);
             assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 28).is_none());
         }
+    }
+
+    #[test]
+    fn discovers_the_cases_of_a_loop_with_a_backward_table_target() {
+        let words = [
+            0x9421_fff0, // stwu r1,-16(r1)
+            0x3f40_8002, // lis r26,0x8002
+            0x2c04_0000, // cmpwi r4,0
+            0x4182_0028, // beq exit
+            0x2807_0001, // cmplwi r7,1
+            0x4181_0020, // bgt exit
+            0x387a_8040, // addi r3,r26,-32704
+            0x54e0_103a, // slwi r0,r7,2
+            0x7c63_002e, // lwzx r3,r3,r0
+            0x7c69_03a6, // mtctr r3
+            0x4e80_0420, // bctr
+            0x6000_0000, // case preserves r26
+            0x4bff_ffd8, // case jumps to the loop head
+            0x4e80_0020, // exit
+        ];
+        let entries = [TEXT + 44, TEXT + 8];
+        let bytes = image(&words, &entries);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 40), Some(entries.to_vec()));
+        assert!(
+            crate::translate_dol(&dol, &[])
+                .unwrap()
+                .contains("0x8000402c =>")
+        );
+
+        let mut changed = words;
+        changed[11] = 0x3b40_0000; // li r26,0 before returning to the switch
+        let bytes = image(&changed, &entries);
+        assert_eq!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 40), None);
     }
 
     #[test]
