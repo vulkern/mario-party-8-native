@@ -15,6 +15,9 @@ const CONNECTION_RESPONSE: u8 = 3;
 const CONFIGURATION_REQUEST: u8 = 4;
 const CONFIGURATION_RESPONSE: u8 = 5;
 const MTU_OPTION: u8 = 1;
+const FLUSH_TIMEOUT_OPTION: u8 = 2;
+const INFINITE_FLUSH_TIMEOUT: u16 = 0xffff;
+const RELIABLE_FLUSH_OPTION: [u8; 4] = [FLUSH_TIMEOUT_OPTION, 2, 0xff, 0xff];
 const MIN_DYNAMIC_CID: u16 = 0x0040;
 const DEFAULT_MTU: u16 = 672;
 const MIN_MTU: u16 = 48;
@@ -343,13 +346,23 @@ impl HidChannels {
         }
         let options = Options::parse(options)?;
         let mtu = options.mtu.unwrap_or(DEFAULT_MTU);
-        let minimum = mtu_option(MIN_MTU);
+        let mut alternatives = [0; 8];
+        let mut length = 0;
+        if mtu < MIN_MTU {
+            alternatives[..4].copy_from_slice(&mtu_option(MIN_MTU));
+            length += 4;
+        }
+        if !options.has_reliable_flush() {
+            // The virtual link has no automatic flush timer.
+            alternatives[length..length + 4].copy_from_slice(&RELIABLE_FLUSH_OPTION);
+            length += 4;
+        }
         let unknown = options.unknown();
         let (result, response_options, accepted_mtu): (u8, &[u8], Option<u16>) =
             if !unknown.is_empty() {
                 (3, unknown, None)
-            } else if mtu < MIN_MTU {
-                (1, &minimum, None)
+            } else if length != 0 {
+                (1, &alternatives[..length], None)
             } else {
                 (0, &[], Some(mtu))
             };
@@ -389,6 +402,7 @@ impl HidChannels {
         let options = Options::parse(options)?;
         match result {
             0 if options.unknown().is_empty()
+                && options.has_reliable_flush()
                 && options
                     .mtu
                     .is_none_or(|mtu| (MIN_MTU..=RECEIVE_MTU).contains(&mtu)) =>
@@ -420,6 +434,7 @@ fn mtu_option(mtu: u16) -> [u8; 4] {
 
 struct Options {
     mtu: Option<u16>,
+    flush_timeout: Option<u16>,
     unknown_bytes: [u8; MAX_PAYLOAD_LEN],
     unknown_len: usize,
 }
@@ -428,6 +443,7 @@ impl Options {
     fn parse(mut bytes: &[u8]) -> Result<Self, InvalidSignal> {
         let mut options = Self {
             mtu: None,
+            flush_timeout: None,
             unknown_bytes: [0; MAX_PAYLOAD_LEN],
             unknown_len: 0,
         };
@@ -440,6 +456,10 @@ impl Options {
                     options.mtu = Some(u16::from_le_bytes([low, high]));
                 }
                 (MTU_OPTION, _) => return Err(InvalidSignal),
+                (FLUSH_TIMEOUT_OPTION, &[low, high]) if options.flush_timeout.is_none() => {
+                    options.flush_timeout = Some(u16::from_le_bytes([low, high]));
+                }
+                (FLUSH_TIMEOUT_OPTION, _) => return Err(InvalidSignal),
                 _ if *kind & 0x80 == 0 => {
                     let end = options.unknown_len + size + 2;
                     options
@@ -458,6 +478,10 @@ impl Options {
 
     fn unknown(&self) -> &[u8] {
         &self.unknown_bytes[..self.unknown_len]
+    }
+
+    fn has_reliable_flush(&self) -> bool {
+        self.flush_timeout.unwrap_or(INFINITE_FLUSH_TIMEOUT) == INFINITE_FLUSH_TIMEOUT
     }
 }
 
@@ -529,5 +553,50 @@ mod tests {
         let local_reply = [10, 0, 1, 0, 5, 4, 6, 0, 0x41, 0, 0, 0, 0, 0];
         assert!(hid.receive(&local_reply).unwrap().is_none());
         assert!(hid.channels[INTERRUPT].is_open());
+    }
+
+    #[test]
+    fn pal_hid_configuration_accepts_infinite_flush_and_rejects_finite_values() {
+        let mut hid = HidChannels::default();
+        let local_request = hid.begin_configuration(CONTROL, 0x50);
+        assert!(hid.mark_sent(local_request).is_none());
+        let local_reply = [10, 0, 1, 0, 5, 1, 6, 0, 0x40, 0, 0, 0, 0, 0];
+        assert!(hid.receive(&local_reply).unwrap().is_none());
+
+        // PAL advertises MTU 640 and Flush Timeout 0xffff in the same packet.
+        let pal = [
+            16, 0, 1, 0, 4, 0x31, 12, 0, 0x40, 0, 0, 0, 1, 2, 0x80, 2, 2, 2, 0xff, 0xff,
+        ];
+        for timeout in [0u16, 1, 0xfffe] {
+            let mut finite = pal;
+            finite[18..].copy_from_slice(&timeout.to_le_bytes());
+            let reject = hid.receive(&finite).unwrap().unwrap();
+            assert_eq!(
+                reject.payload(),
+                &[
+                    14, 0, 1, 0, 5, 0x31, 10, 0, 0x50, 0, 0, 0, 1, 0, 2, 2, 0xff, 0xff
+                ]
+            );
+            assert!(hid.mark_sent(reject).is_none());
+            assert!(!hid.channels[CONTROL].is_open());
+        }
+        let mut malformed = pal;
+        malformed[17] = 3;
+        assert!(matches!(hid.receive(&malformed), Err(InvalidSignal)));
+        let mut duplicate = pal;
+        duplicate[12] = 2;
+        assert!(matches!(hid.receive(&duplicate), Err(InvalidSignal)));
+
+        let response = hid.receive(&pal).unwrap().unwrap();
+        assert_eq!(
+            response.payload(),
+            &[10, 0, 1, 0, 5, 0x31, 6, 0, 0x50, 0, 0, 0, 0, 0]
+        );
+        let interrupt_request = hid.mark_sent(response).unwrap();
+        assert!(hid.channels[CONTROL].is_open());
+        assert_eq!(
+            interrupt_request.payload(),
+            &[8, 0, 1, 0, 2, 2, 4, 0, 0x13, 0, 0x41, 0]
+        );
     }
 }
