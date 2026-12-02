@@ -398,14 +398,7 @@ impl<'a> GxTexture<'a> {
         if let TextureFormat::Ci8(palette) = texture.format {
             let entries = palette.bytes.len() / 2;
             // The load may cover fewer than 256 entries. Ignore unused tile padding.
-            if entries < 256
-                && (0..height).any(|y| {
-                    (0..width).any(|x| {
-                        let (tile, index) = texture.tile_texel(x, y);
-                        usize::from(tile[index]) >= entries
-                    })
-                })
-            {
+            if entries < 256 && !texture.ci8_indices_fit(entries as u8) {
                 return Err(GxTextureError::PaletteUnloaded);
             }
         }
@@ -441,6 +434,37 @@ impl<'a> GxTexture<'a> {
     /// Explicit nearest sampling of scaled GX texture coordinates with seven fractional bits.
     pub fn sample_nearest(&self, s: i32, t: i32) -> [u8; 4] {
         self.texel(s >> 7, t >> 7)
+    }
+
+    fn ci8_indices_fit(&self, entries: u8) -> bool {
+        let check = |bytes: &[u8]| {
+            bytes
+                .iter()
+                .copied()
+                .max()
+                .is_none_or(|index| index < entries)
+        };
+        if self.width.is_multiple_of(8) && self.height.is_multiple_of(4) {
+            return check(self.bytes);
+        }
+
+        for (tile_y, row) in self.bytes.chunks_exact(self.tiles_per_row * 32).enumerate() {
+            let rows = (self.height - tile_y * 4).min(4);
+            for (tile_x, tile) in row.chunks_exact(32).enumerate() {
+                let columns = (self.width - tile_x * 8).min(8);
+                let valid = if columns == 8 {
+                    check(&tile[..rows * 8])
+                } else {
+                    tile.chunks_exact(8)
+                        .take(rows)
+                        .all(|line| check(&line[..columns]))
+                };
+                if !valid {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn texel(&self, x: i32, y: i32) -> [u8; 4] {
@@ -628,6 +652,106 @@ mod tests {
             GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
             Err(GxTextureError::PaletteUnloaded)
         ));
+    }
+
+    #[test]
+    fn ci8_validation_ignores_all_tile_padding_but_checks_the_last_visible_index() {
+        let mut ram = WiiRam::default();
+        let image = ram.dma_bytes(ADDRESS, 128).unwrap();
+        image.fill(255);
+        image[..32].fill(15);
+        for row in image[32..64].chunks_exact_mut(8) {
+            row[0] = 15;
+        }
+        image[64..72].fill(15);
+        image[96] = 15;
+        let mut tlut = GxTlut::default();
+        tlut.load((ADDRESS + 128) >> 5, 1 << 10, &ram).unwrap();
+        let mut bp = [0; 256];
+        bp[0x88] = (9 << 20) | (4 << 10) | 8;
+        bp[0x94] = ADDRESS >> 5;
+        assert!(GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)).is_ok());
+
+        ram.dma_bytes(ADDRESS + 96, 1).unwrap()[0] = 16;
+        assert!(matches!(
+            GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
+            Err(GxTextureError::PaletteUnloaded)
+        ));
+    }
+
+    #[test]
+    #[ignore = "device-free benchmark; run with cargo test --release bench_ci8_validation -- --ignored --nocapture"]
+    fn bench_ci8_validation() {
+        use std::{hint::black_box, time::Instant};
+
+        // The pre-tile-scan constructor's validation, with the same checked input.
+        fn per_pixel(texture: &GxTexture<'_>, entries: u8) -> bool {
+            (0..texture.height).all(|y| {
+                (0..texture.width).all(|x| {
+                    let (tile, index) = texture.tile_texel(x, y);
+                    tile[index] < entries
+                })
+            })
+        }
+
+        const ITERATIONS: u32 = 20_000;
+        let mut ram = WiiRam::default();
+        let mut tlut = GxTlut::default();
+        // A full loaded bank allows construction of both valid and invalid benchmark inputs.
+        tlut.load((ADDRESS + 2048) >> 5, 16 << 10, &ram).unwrap();
+        for (name, width, height, entries, corrupt_last) in [
+            ("32x16 / 96 loaded colors", 32_usize, 16_usize, 96, false),
+            ("32x64 / 208 loaded colors", 32, 64, 208, false),
+            ("9x5 / padding sentinels", 9, 5, 16, false),
+            ("32x64 / last visible index missing", 32, 64, 208, true),
+        ] {
+            let tiles_wide = width.div_ceil(8);
+            let image = ram
+                .dma_bytes(ADDRESS, tiles_wide * height.div_ceil(4) * 32)
+                .unwrap();
+            image.fill(255);
+            for y in 0..height {
+                for x in 0..width {
+                    let offset = ((y / 4) * tiles_wide + x / 8) * 32 + (y % 4) * 8 + x % 8;
+                    image[offset] = ((x + 31 * y) % usize::from(entries)) as u8;
+                }
+            }
+            if corrupt_last {
+                *image.last_mut().unwrap() = entries;
+            }
+            let mut bp = [0; 256];
+            bp[0x88] = (9 << 20) | ((height as u32 - 1) << 10) | (width as u32 - 1);
+            bp[0x94] = ADDRESS >> 5;
+            let texture = GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)).unwrap();
+            assert_eq!(per_pixel(&texture, entries), !corrupt_last);
+            assert_eq!(texture.ci8_indices_fit(entries), !corrupt_last);
+
+            let mut timings = [[0.0; 7]; 2];
+            for run in 0..timings[0].len() {
+                for method in [run % 2, 1 - run % 2] {
+                    let start = Instant::now();
+                    if method == 0 {
+                        for _ in 0..ITERATIONS {
+                            black_box(per_pixel(black_box(&texture), black_box(entries)));
+                        }
+                    } else {
+                        for _ in 0..ITERATIONS {
+                            black_box(black_box(&texture).ci8_indices_fit(black_box(entries)));
+                        }
+                    }
+                    timings[method][run] =
+                        start.elapsed().as_secs_f64() * 1e9 / f64::from(ITERATIONS);
+                }
+            }
+            for series in &mut timings {
+                series.sort_by(f64::total_cmp);
+            }
+            let [old, new] = timings.map(|series| series[series.len() / 2]);
+            println!(
+                "{name}: {old:.1} -> {new:.1} ns per validation ({:.2}x)",
+                old / new
+            );
+        }
     }
 
     #[test]
