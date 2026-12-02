@@ -76,7 +76,7 @@ impl DspControl {
         self.configuration & HALT != 0
     }
 
-    pub(crate) fn advance(&mut self, ram: &WiiRam, cycles: u8) {
+    pub(crate) fn advance(&mut self, ram: &mut WiiRam, cycles: u8) {
         if self.halted() || cycles == 0 || self.fault.is_some() {
             return;
         }
@@ -99,7 +99,7 @@ impl DspControl {
             if core.halted {
                 break;
             }
-            if let Err(error) = core.step(&mut self.mailbox) {
+            if let Err(error) = core.step(&mut self.mailbox, ram) {
                 self.fault = Some(error);
                 break;
             }

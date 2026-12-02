@@ -414,7 +414,7 @@ impl BootMachine {
     }
 
     pub fn advance_dsp(&mut self, cycles: u8) {
-        self.dsp.advance(&self.ram, cycles);
+        self.dsp.advance(&mut self.ram, cycles);
     }
 
     pub fn dsp_fault(&self) -> Option<DspFault> {
@@ -767,11 +767,11 @@ mod tests {
             0x16fc, 0x1234, // SI DMBH, 0x1234
             0x16fd, 0x5678, // SI DMBL, 0x5678
             0x16fb, 0x0001, // SI DIRQ, 1
-            0x26ff, // LRS AC0.M, CMBL (consume the CPU mail)
+            0x22ff, // LRS AX0.H, CMBL (consume the CPU mail)
+            0x1fda, // MRR AC0.M, AX0.H
             0x2efd, // SRS DMBL, AC0.M
             0x16fb, 0x0001, // SI DIRQ, 1
             0x0021, // HALT
-            0x0000,
         ];
         for (index, word) in program.into_iter().enumerate() {
             assert!(
@@ -803,7 +803,7 @@ mod tests {
         assert_eq!(machine.read(to_dsp, 4), Some(0x0123_cafe));
         assert_eq!(machine.read(from_dsp, 4), Some(0x9234_cafe));
         assert!(machine.external_interrupt_pending());
-        assert_eq!(machine.dsp_program_counter(), Some(0x10c));
+        assert_eq!(machine.dsp_program_counter(), Some(0x10d));
         assert_eq!(machine.dsp_fault(), None);
     }
 
