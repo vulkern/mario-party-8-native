@@ -31,6 +31,7 @@ const SR_STICKY: u16 = 0x80;
 const SR_MUL_MODIFY: u16 = 0x2000;
 const SR_40_BIT: u16 = 0x4000;
 const SR_MUL_UNSIGNED: u16 = 0x8000;
+const ACCUMULATOR_MASK: i64 = (1 << 40) - 1;
 const DMA_CONTROL: u16 = 0xffc9;
 const DMA_LENGTH: u16 = 0xffcb;
 const DMA_DSP_ADDRESS: u16 = 0xffcd;
@@ -290,7 +291,7 @@ impl DspCore {
                 let amount = op & 0x3f;
                 let right_amount = (0x40 - amount) & 0x3f;
                 let result = match op & 0x00c0 {
-                    0x0040 => (value & ((1_i64 << 40) - 1)) >> right_amount,
+                    0x0040 => (value & ACCUMULATOR_MASK) >> right_amount,
                     0x00c0 => value >> right_amount,
                     _ => value << amount,
                 };
@@ -495,6 +496,17 @@ impl DspCore {
                     1
                 };
                 self.write_product(self.product() + left * right * scale);
+                self.apply_extension(writes);
+            }
+            0xf000..=0xf1ff | 0xf400..=0xf5ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let value = self.accumulators[acc];
+                let result = if op & 0x0400 == 0 {
+                    sign_40(value << 16)
+                } else {
+                    (value & ACCUMULATOR_MASK) >> 16
+                };
+                self.store_arithmetic_result(acc, result);
                 self.apply_extension(writes);
             }
             0xf800..=0xfbff => {
@@ -1113,6 +1125,52 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pal_lsl16_wraps_to_40_bits_and_keeps_parallel_store_inputs() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xf000_f139));
+        assert!(ram.write(0x104, 2, 0xf500));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 6,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let preserved = SR_STICKY | SR_40_BIT | SR_LOGIC_ZERO;
+        for (value, result, flags) in [
+            (0x12_3456_789a, 0x56_789a_0000, SR_WIDE),
+            (-1, -0x1_0000, SR_SIGN | SR_TOP_EQUAL),
+            (0x01_0000_0000, 0, SR_ZERO | SR_TOP_EQUAL),
+        ] {
+            core.pc = 0;
+            core.accumulators = [value, -0x1_2345];
+            core.registers[SR] = preserved | SR_CARRY | SR_OVERFLOW;
+            core.step(&mut mail, &mut ram).unwrap(); // PAL LSL16 AC0 (0xf000).
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators, [result, -0x1_2345]);
+            assert_eq!(core.registers[SR], preserved | flags);
+        }
+
+        core.registers[1] = 0x200;
+        core.step(&mut mail, &mut ram).unwrap(); // LSL16 AC1 with a parallel store.
+        assert_eq!(core.accumulators[1], -0x01_2345_0000);
+        assert_eq!(core.data[0x200], 0xfffe);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(
+            core.registers[SR],
+            preserved | SR_SIGN | SR_WIDE | SR_TOP_EQUAL
+        );
+
+        core.step(&mut mail, &mut ram).unwrap(); // LSR16 zero-fills the 40-bit word.
+        assert_eq!(core.accumulators[1], 0x00fe_dcbb);
+        assert_eq!(core.registers[SR], preserved | SR_TOP_EQUAL);
+    }
 
     #[test]
     fn pal_abs_wraps_at_the_signed_40_bit_limit_and_preserves_parallel_inputs() {

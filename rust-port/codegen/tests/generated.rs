@@ -289,14 +289,17 @@ fn generated_rust_executes_a_synthetic_region() {
         (0x04, 0x10c),
         (0x08, 0x118),
         (0x0c, 0x124),
+        (0x10, 0x160),
         (0x48, BASE),
         (0x4c, BASE + 0x1000),
         (0x50, BASE + 0x2000),
         (0x54, BASE + 0x3000),
+        (0x58, BASE + 0x4000),
         (0x90, 12),
         (0x94, 12),
         (0x98, 12),
         (0x9c, 60),
+        (0xa0, 4),
         (0xe0, BASE),
     ] {
         image[field..field + 4].copy_from_slice(&value.to_be_bytes());
@@ -326,6 +329,7 @@ fn generated_rust_executes_a_synthetic_region() {
         d(36, 0, 1, 0x14),
         d(14, 7, 7, 0x6004), // materialize the callback pointer
         0x4e80_0020,         // blr
+        0x4400_0000,         // An additional page containing only an unsupported arm.
     ]));
     fs::write(&linked_dol, image).unwrap();
     let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
@@ -342,7 +346,7 @@ fn generated_rust_executes_a_synthetic_region() {
         .arg("--dol-entry")
         .arg(&linked_dol)
         .arg(&linked)
-        .args(["80004008", "80005008", "80006000", "80007000"])
+        .args(["80004008", "80005008", "80006000", "80007000", "80008000"])
         .output()
         .unwrap();
     assert!(
@@ -469,13 +473,17 @@ struct BudgetBus {
     writes: Vec<(u32, u32)>,
     restored: Vec<(u32, u32)>,
     serviced: Vec<usize>,
+    polled_after_writes: Vec<usize>,
     external: bool,
     decrementer: bool,
     rejected_store: Option<u32>,
 }
 
 impl budget::Bus for BudgetBus {
-    fn external_interrupt_pending(&mut self) -> bool { self.external }
+    fn external_interrupt_pending(&mut self) -> bool {
+        self.polled_after_writes.push(self.writes.len());
+        self.external
+    }
     fn take_decrementer_interrupt(&mut self) -> bool { std::mem::take(&mut self.decrementer) }
 
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
@@ -534,8 +542,15 @@ fn run_budget_fixture(quantum: usize, rejected_store: Option<u32>) -> (budget::S
 }
 
 fn budget_checks() {
-    let one = run_budget_fixture(1, None);
-    let batched = run_budget_fixture(64, None);
+    let mut one = run_budget_fixture(1, None);
+    let mut batched = run_budget_fixture(64, None);
+    let one_polls = std::mem::take(&mut one.1.polled_after_writes);
+    let batch_polls = std::mem::take(&mut batched.1.polled_after_writes);
+    // Each title store or vector acknowledgment changes the write count.
+    // At every eligible boundary the poll therefore observes a new count.
+    assert_eq!(one_polls, (0..83).collect::<Vec<_>>());
+    // The batch has a spare slot and polls once before reporting untranslated PC.
+    assert_eq!(batch_polls, (0..84).collect::<Vec<_>>());
     assert_eq!(one, batched);
     let (state, bus, exit, used) = batched;
     assert_eq!(exit, budget::Exit::Outside(0x80005040));
@@ -555,6 +570,15 @@ fn budget_checks() {
     assert_eq!(one, batched);
     assert_eq!(batched.2, budget::Exit::Memory { pc: 0x80004f50, address: 0x250, bytes: 4 });
     assert_eq!(batched.3, 24); // The failing store consumed a compiled budget slot.
+    assert_eq!(batched.1.polled_after_writes, (0..22).collect::<Vec<_>>());
+
+    let mut state = budget::State { pc: 0x80004f00, msr: 0x30, ..Default::default() };
+    let mut bus = BudgetBus::default();
+    let mut remaining = 128;
+    assert_eq!(budget::run_with_bus_remaining(&mut state, &mut bus, &mut remaining), budget::Exit::Outside(0x80005040));
+    assert_eq!(remaining, 48);
+    assert!(bus.polled_after_writes.is_empty()); // EE stays disabled across the page boundary.
+    assert!(bus.external && bus.decrementer);
 
     let mut state = linked::State { pc: 0x80004000, ..Default::default() };
     let mut bus = WiiCodeMap::default();
@@ -562,6 +586,11 @@ fn budget_checks() {
     assert_eq!(linked::run_with_bus_remaining(&mut state, &mut bus, &mut remaining),
         linked::Exit::Unsupported { pc: 0x80004004, word: 0x44000000 });
     assert_eq!(remaining, 61); // An unsupported static arm uses no slot.
+
+    state.pc = 0x80008000;
+    assert_eq!(linked::run_with_bus_remaining(&mut state, &mut bus, &mut remaining),
+        linked::Exit::Unsupported { pc: 0x80008000, word: 0x44000000 });
+    assert_eq!(remaining, 61);
 
     // A known instruction with an exhausted budget must not poll devices or
     // enter a pending asynchronous vector before the next call.

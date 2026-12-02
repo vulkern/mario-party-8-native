@@ -158,7 +158,7 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                 dispatcher_end(&mut source);
             }
             pages.push(page);
-            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {{\n    loop {{\n        state.poll_async_exceptions(bus, *budget);\n        if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n        match state.code_address(bus) {{").unwrap();
+            writeln!(source, "#[allow(unused_variables)]\nfn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{\n    let mut checked_address = Some(first_address);\n    loop {{\n        let code_address = if let Some(address) = checked_address.take() {{\n            address\n        }} else {{\n            state.poll_async_exceptions(bus, *budget);\n            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n            state.code_address(bus)\n        }};\n        match code_address {{").unwrap();
         }
         match instruction {
             Ok((body, falls_through)) => write_arm(&mut source, address, &body, falls_through),
@@ -169,20 +169,24 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
     }
     dispatcher_end(&mut source);
     write_run_start(&mut source);
-    write_exception_dispatch(&mut source);
+    // The current boundary was already polled when a page returns Outside.
+    // Only initial entry and execution of an exception instruction need a poll
+    // here. An in-page boundary is polled by the page executor.
+    source.push_str("    state.poll_async_exceptions(bus, *budget);\n    loop {\n");
+    write_exception_dispatch(&mut source, true);
     writeln!(
         source,
-        "        let page = state.code_address(bus) >> {PAGE_SHIFT};\n        let result = match page {{"
+        "        let code_address = state.code_address(bus);\n        let page = code_address >> {PAGE_SHIFT};\n        let result = match page {{"
     )
     .unwrap();
     for page in pages {
         writeln!(
             source,
-            "            {page:#x} => page_{page:x}(state, bus, budget),"
+            "            {page:#x} => page_{page:x}(state, bus, budget, code_address),"
         )
         .unwrap();
     }
-    writeln!(source, "            _ => return Exit::Outside(state.pc),\n        }};\n        match result {{\n            Exit::Outside(_) if state.code_address(bus) >> {PAGE_SHIFT} != page || state.at_exception_vector() => continue,\n            _ => return result,\n        }}\n    }}\n}}").unwrap();
+    writeln!(source, "            _ => return Exit::Outside(state.pc),\n        }};\n        match result {{\n            Exit::Outside(_) if state.at_exception_vector() || state.code_address(bus) >> {PAGE_SHIFT} != page => continue,\n            _ => return result,\n        }}\n    }}\n}}").unwrap();
     Ok(source)
 }
 
@@ -198,7 +202,8 @@ fn module_header() -> String {
 fn module_start() -> String {
     let mut source = module_header();
     write_run_start(&mut source);
-    write_exception_dispatch(&mut source);
+    source.push_str("    loop {\n");
+    write_exception_dispatch(&mut source, false);
     source.push_str("        match state.code_address(bus) {\n");
     source
 }
@@ -213,18 +218,21 @@ fn write_run_start(source: &mut String) {
         "/// Budget slots are not a count of retired instructions when an operation faults.\n",
         "#[allow(unused_variables, unused_mut)]\n",
         "pub fn run_with_bus_remaining(state: &mut State, bus: &mut impl Bus, budget: &mut usize) -> Exit {\n",
-        "    loop {\n",
     ));
 }
 
-fn write_exception_dispatch(source: &mut String) {
+fn write_exception_dispatch(source: &mut String, boundary_already_polled: bool) {
+    if !boundary_already_polled {
+        source.push_str("        state.poll_async_exceptions(bus, *budget);\n");
+    }
     source.push_str(concat!(
-        "        state.poll_async_exceptions(bus, *budget);\n",
         "        if state.at_exception_vector() {\n",
         "            if let Err(exit) = step_exception_vector(state, bus, budget) { return exit; }\n",
-        "            continue;\n",
-        "        }\n",
     ));
+    if boundary_already_polled {
+        source.push_str("            state.poll_async_exceptions(bus, *budget);\n");
+    }
+    source.push_str("            continue;\n        }\n");
 }
 
 fn write_arm(source: &mut String, address: u32, body: &str, falls_through: bool) {
