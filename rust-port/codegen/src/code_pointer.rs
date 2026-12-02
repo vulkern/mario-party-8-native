@@ -165,6 +165,8 @@ pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
                 && stores_table_pointer(dol, next, destination, TablePlacement::Object)
             {
                 targets.extend(methods);
+            } else if let Some(callbacks) = copied_callbacks(dol, next, destination, target) {
+                targets.extend(callbacks);
             } else if target & 3 == 0
                 && let Some(methods) = method_run(dol, target, 0, true)
                 && stores_table_pointer(dol, next, destination, TablePlacement::SmallDataGlobal)
@@ -181,6 +183,171 @@ pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
     targets
 }
 
+fn copied_callbacks(
+    dol: &Dol<'_>,
+    materialized: u32,
+    argument: u32,
+    table: u32,
+) -> Option<Vec<u32>> {
+    if !(3..=10).contains(&argument) || table & 3 != 0 {
+        return None;
+    }
+    // The first field must be a callback. Use the copy size to bound the
+    // descriptor, allowing optional null callbacks inside that range.
+    let first = u32::from_be_bytes(dol.data_range(table, 4).ok()?.try_into().ok()?);
+    if first == 0 || first & 3 != 0 || dol.text_range(first, 4).is_err() {
+        return None;
+    }
+    for offset in (4..=48).step_by(4) {
+        let pc = materialized.checked_add(offset)?;
+        let word = text_word(dol, pc)?;
+        if word >> 26 == 18 && word & 1 != 0 {
+            let callee = crate::branch_target(pc, word, 0x03ff_fffc, 26);
+            let bytes = copied_argument_size(dol, callee, argument)?;
+            let mut callbacks = Vec::new();
+            for word in dol.data_range(table, bytes).ok()?.chunks_exact(4) {
+                let callback = u32::from_be_bytes(word.try_into().ok()?);
+                if callback != 0 {
+                    if callback & 3 != 0 || dol.text_range(callback, 4).is_err() {
+                        return None;
+                    }
+                    callbacks.push(callback);
+                }
+            }
+            return (callbacks.len() >= 3).then_some(callbacks);
+        }
+        if !preserves_register(word, argument) {
+            break;
+        }
+    }
+    None
+}
+
+fn copied_argument_size(dol: &Dol<'_>, entry: u32, argument: u32) -> Option<usize> {
+    const MAX_WORDS: usize = 128;
+    const NONVOLATILE: u32 = u32::MAX << 14;
+    let mut seen = [0; MAX_WORDS];
+    let mut pending = vec![(entry, 1u32 << argument)];
+    while let Some((pc, mut aliases)) = pending.pop() {
+        let Some(offset) = pc.checked_sub(entry) else {
+            continue;
+        };
+        let Some(visited) = seen.get_mut((offset / 4) as usize) else {
+            continue;
+        };
+        aliases &= !*visited;
+        if aliases == 0 {
+            continue;
+        }
+        *visited |= aliases;
+        let Some(word) = text_word(dol, pc) else {
+            continue;
+        };
+        let rt = (word >> 21) & 31;
+        let ra = (word >> 16) & 31;
+        let next = pc.wrapping_add(4);
+        match word >> 26 {
+            16 if word & 1 == 0 => {
+                pending.push((crate::branch_target(pc, word, 0xfffc, 16), aliases));
+            }
+            18 if word & 1 == 0 => {
+                pending.push((crate::branch_target(pc, word, 0x03ff_fffc, 26), aliases));
+                continue;
+            }
+            16 | 18 => aliases &= NONVOLATILE,
+            19 if matches!((word >> 1) & 1023, 16 | 528) => {
+                if word & 1 == 0 {
+                    continue;
+                }
+                aliases &= NONVOLATILE;
+            }
+            31 if (word >> 1) & 1023 == 444 && (word >> 11) & 31 == rt => {
+                let copied = (aliases >> rt) & 1;
+                aliases = (aliases & !(1 << ra)) | (copied << ra);
+            }
+            _ => {
+                if word >> 26 == 32
+                    && word as u16 == 0
+                    && ra != 0
+                    && aliases & (1 << ra) != 0
+                    && let Some(bytes) = word_copy_size(dol, pc, ra)
+                {
+                    return Some(bytes);
+                }
+                for register in 0..32 {
+                    if aliases & (1 << register) != 0 && !preserves_register(word, register) {
+                        aliases &= !(1 << register);
+                    }
+                }
+            }
+        }
+        if aliases != 0 {
+            pending.push((next, aliases));
+        }
+    }
+    None
+}
+
+fn word_copy_size(dol: &Dol<'_>, start: u32, source: u32) -> Option<usize> {
+    // An inline fixed-size copy can interleave several loads before their
+    // stores. Follow those temporaries and require a single contiguous range
+    // at both ends, even when the destination field has a different offset.
+    const MAX_WORDS: u16 = 32;
+    let mut loaded = [None; 32];
+    let mut next_load = 0u16;
+    let mut next_store = 0u16;
+    let mut destination = None;
+    for offset in (0..u32::from(MAX_WORDS) * 12).step_by(4) {
+        let word = text_word(dol, start.checked_add(offset)?)?;
+        let rt = ((word >> 21) & 31) as usize;
+        let ra = (word >> 16) & 31;
+        let displacement = word as u16;
+        match word >> 26 {
+            32 if ra == source => {
+                if displacement != next_load
+                    || next_load >= 4 * MAX_WORDS
+                    || rt as u32 == source
+                    || destination.is_some_and(|(base, _)| rt as u32 == base)
+                    || loaded[rt].is_some()
+                {
+                    return None;
+                }
+                loaded[rt] = Some(next_load);
+                next_load += 4;
+            }
+            36 if loaded[rt].is_some() => {
+                if ra == 0 || ra == source || loaded[ra as usize].is_some() {
+                    return None;
+                }
+                let (base, first) = *destination.get_or_insert((ra, displacement));
+                if ra != base
+                    || usize::from(first) + usize::from(next_store) != usize::from(displacement)
+                    || loaded[rt].take() != Some(next_store)
+                {
+                    return None;
+                }
+                next_store += 4;
+            }
+            14 if ra == 0
+                && rt as u32 != source
+                && destination.is_none_or(|(base, _)| rt as u32 != base)
+                && loaded[rt].is_none() => {}
+            // Some registrars interleave reads and comparisons for logging
+            // with the copy. A pending word must survive until its store.
+            32 | 34 | 40 | 42
+                if next_load != next_store
+                    && ra != source
+                    && rt as u32 != source
+                    && destination.is_none_or(|(base, _)| rt as u32 != base)
+                    && loaded[rt].is_none() => {}
+            10 | 11 if next_load != next_store => {}
+            24 if word == 0x6000_0000 => {} // nop
+            _ => return (next_store >= 12 && next_store == next_load).then_some(next_store.into()),
+        }
+    }
+    None
+}
+
 fn preserves_register(word: u32, register: u32) -> bool {
     let rt = (word >> 21) & 31;
     let ra = (word >> 16) & 31;
@@ -192,12 +359,13 @@ fn preserves_register(word: u32, register: u32) -> bool {
         ),
         20 | 21 | 23..=29 => ra != register,
         31 => match (word >> 1) & 0x3ff {
-            0 | 32 | 467 => true,                             // cmp, cmpl, mtspr
-            11 | 40 | 75 | 266 | 552 | 778 => rt != register, // mulhwu, subf, mulhw, add, subfo, addo
-            444 => ra != register,                            // or, including mr
+            0 | 32 | 467 => true,                                   // cmp, cmpl, mtspr
+            11 | 40 | 75 | 266 | 339 | 552 | 778 => rt != register, // Integer and SPR reads
+            444 => ra != register,                                  // or, including mr
             _ => false,
         },
         10 | 11 | 36 | 38 | 44 | 47 | 48 | 50 | 52 | 54 => true,
+        37 => ra != register, // stwu, including the stack-frame prologue
         _ => false,
     }
 }
@@ -469,6 +637,80 @@ mod tests {
         image[0x118..0x11c].copy_from_slice(&0x7cc5_012eu32.to_be_bytes()); // stwx r6,r5,r0
         let dol = Dol::parse(&image).unwrap();
         assert!(small_data_targets(&dol, TEXT, code[0], anchors).is_none());
+    }
+
+    #[test]
+    fn discovers_a_sparse_callback_descriptor_copied_by_a_registrar() {
+        let code: [u32; 31] = [
+            0x3fe0_8023, // lis r31,0x8023
+            0x389f_1000, // addi r4,r31,0x1000
+            0xb0be_0348, // sth r5,840(r30)
+            0x4800_0009, // bl registrar
+            RETURN,
+            0x9421_ffe0, // registrar: stwu r1,-32(r1)
+            0x7c08_02a6, // mflr r0
+            0x7c9e_2378, // mr r30,r4
+            0x4182_0008, // beq first source check
+            0x4800_0055, // bl log
+            0x801e_0008, // first source check: lwz r0,8(r30)
+            0x4182_0034, // beq return (without copying)
+            0x809e_0000, // lwz r4,0(r30)
+            0x3860_0001, // li r3,1
+            0x801e_0004, // lwz r0,4(r30)
+            0x88c5_0020, // lbz r6,32(r5)
+            0x9085_0004, // stw r4,4(r5)
+            0x2806_0004, // cmplwi r6,4
+            0x9005_0008, // stw r0,8(r5)
+            0x809e_0008, // lwz r4,8(r30)
+            0x801e_000c, // lwz r0,12(r30)
+            0x9085_000c, // stw r4,12(r5)
+            0x9005_0010, // stw r0,16(r5)
+            0x8001_0024, // lwz r0,36(r1)
+            RETURN,
+            RETURN,
+            RETURN,
+            RETURN,
+            RETURN,
+            RETURN,
+            RETURN,
+        ];
+        let callbacks = [TEXT + 104, TEXT + 108, TEXT + 112];
+        let data = [callbacks[0], 0, callbacks[1], callbacks[2], TEXT + 116];
+        let mut image = vec![0; 0x100];
+        for (offset, value) in [
+            (0, 0x100),
+            (0x1c, 0x100 + 4 * code.len() as u32),
+            (0x48, TEXT),
+            (0x64, TABLE),
+            (0x90, 4 * code.len() as u32),
+            (0xac, 4 * data.len() as u32),
+            (0xe0, TEXT),
+        ] {
+            image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        image.extend(code.into_iter().chain(data).flat_map(u32::to_be_bytes));
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(targets(&dol, TEXT, code[0]), callbacks);
+        let generated = crate::translate_dol(&dol, &[]).unwrap();
+        for callback in callbacks {
+            assert!(generated.contains(&format!("{callback:#010x} =>")));
+        }
+        assert!(!generated.contains("0x80004074 =>"));
+
+        for (index, replacement) in [
+            (2, 0x3880_0000u32),           // Caller clobbers the table argument.
+            (7, 0x7c80_2378),              // mr r0,r4 does not establish a stable source.
+            (15, 0x8885_0020),             // Side read clobbers a word awaiting a store.
+            (21, 0x9086_000c),             // Store into a different destination object.
+            (23, 0x809e_0010),             // Partial copy with no final store.
+            (code.len() + 1, 0xfedc_ba98), // The copied descriptor has a non-code word.
+        ] {
+            let mut altered = image.clone();
+            let offset = 0x100 + index * 4;
+            altered[offset..offset + 4].copy_from_slice(&replacement.to_be_bytes());
+            let dol = Dol::parse(&altered).unwrap();
+            assert!(targets(&dol, TEXT, code[0]).is_empty(), "case {index}");
+        }
     }
 
     #[test]
