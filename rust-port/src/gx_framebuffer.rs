@@ -21,6 +21,7 @@ pub struct DisplayBuffer {
 pub struct GxRenderTarget<'a> {
     pub width: usize,
     pub height: usize,
+    /// RGBA byte view in the active format. For RGBA6, six-bit values are expanded.
     pub color: &'a mut [[u8; 4]],
     pub depth24: &'a mut [u32],
 }
@@ -93,6 +94,7 @@ fn yuv_to_rgba(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 
 pub(crate) struct Framebuffer {
     color: Box<[[u8; 4]]>,
+    rgba6: bool,
     depth: Box<[u32]>,
     pub(crate) latest_display: Option<DisplayBuffer>,
     pub(crate) display_copies: u64,
@@ -102,6 +104,7 @@ impl Default for Framebuffer {
     fn default() -> Self {
         Self {
             color: vec![[0; 4]; WIDTH * HEIGHT].into_boxed_slice(),
+            rgba6: false,
             depth: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
             latest_display: None,
             display_copies: 0,
@@ -117,6 +120,30 @@ impl Framebuffer {
             color: &mut self.color,
             depth24: &mut self.depth,
         }
+    }
+
+    pub(crate) fn set_color_format(&mut self, format: u32) {
+        let rgba6 = format == 1;
+        if self.rgba6 == rgba6 {
+            return;
+        }
+        // GX reinterprets the same 24 bits when switching between the
+        // three-byte RGB view and the four-channel RGBA6 view.
+        if rgba6 {
+            for pixel in &mut self.color {
+                let [r, g, b, _] = *pixel;
+                let bits = u32::from_be_bytes([0, r, g, b]);
+                *pixel = [18, 12, 6, 0].map(|shift| expand_six(((bits >> shift) & 63) as u8));
+            }
+        } else {
+            for pixel in &mut self.color {
+                let [r, g, b, a] = pixel.map(|channel| u32::from(channel >> 2));
+                let bits = (r << 18) | (g << 12) | (b << 6) | a;
+                let [_, r, g, b] = bits.to_be_bytes();
+                *pixel = [r, g, b, 255];
+            }
+        }
+        self.rgba6 = rgba6;
     }
 
     pub(crate) fn copy(&mut self, bp: &[u32; 256], ram: &mut WiiRam) -> Result<(), &'static str> {
@@ -219,7 +246,7 @@ impl Framebuffer {
             let [green, blue] = (bp[0x50] as u16).to_be_bytes();
             let mut clear = [red, green, blue, alpha];
             if format == 1 {
-                clear = clear.map(|value| (value & 0xfc) | (value >> 6));
+                clear = clear.map(quantize_rgba6);
             } else if format == 2 {
                 clear = [
                     (red & 0xf8) | (red >> 5),
@@ -253,6 +280,14 @@ impl Framebuffer {
         }
         Ok(())
     }
+}
+
+fn expand_six(value: u8) -> u8 {
+    (value << 2) | (value >> 4)
+}
+
+pub(crate) fn quantize_rgba6(value: u8) -> u8 {
+    expand_six(value >> 2)
 }
 
 fn coordinates(value: u32) -> [usize; 2] {

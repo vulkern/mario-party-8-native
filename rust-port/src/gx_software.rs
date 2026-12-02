@@ -2,6 +2,7 @@
 //! Diagnostic GX renderer for unlit, untextured triangles.
 
 use crate::{
+    gx_framebuffer::quantize_rgba6,
     gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
     gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
 };
@@ -14,7 +15,7 @@ const CULL_BACK: u32 = 1;
 const CULL_FRONT: u32 = 2;
 const EARLY_DEPTH: u32 = 1 << 6;
 
-/// Opt-in renderer for the RGB8/Z24 EFB and one untextured TEV stage.
+/// Opt-in renderer for the RGB8 or RGBA6 Z24 EFB and one untextured TEV stage.
 /// Uses pixel-center coverage and rejects state outside its supported subset.
 #[derive(Default)]
 pub struct GxSoftwareRenderer {
@@ -179,22 +180,21 @@ impl ColorBlend {
         Ok(Self::SourceAlpha)
     }
 
-    fn rgb(self, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
-        let [r, g, b, alpha] = source;
+    fn rgba(self, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
         match self {
-            Self::Replace => [r, g, b, 255],
+            Self::Replace => source,
             Self::SourceAlpha => {
                 // GX forms each 8-bit factor first, expands it to 0..=256 by
                 // adding its high bit, then truncates the weighted sum.
                 let expand = |value: u16| value + (value >> 7);
+                let alpha = source[3];
                 let src_factor = expand(u16::from(alpha));
                 let dst_factor = expand(u16::from(255 - alpha));
-                let channel = |index: usize| {
+                std::array::from_fn(|index| {
                     let src = u16::from(source[index]) * src_factor;
                     let dst = u16::from(destination[index]) * dst_factor;
                     ((src + dst) >> 8) as u8
-                };
-                [channel(0), channel(1), channel(2), 255]
+                })
             }
         }
     }
@@ -213,7 +213,10 @@ struct DrawState<'a> {
     constant_color: Option<[u8; 4]>,
     alpha_test: AlphaTest,
     blend: ColorBlend,
+    rgba6: bool,
+    dither: bool,
     write_rgb: bool,
+    write_alpha: bool,
     depth_compare: Option<Compare>,
     early_depth: bool,
     write_depth: bool,
@@ -263,9 +266,11 @@ impl<'a> DrawState<'a> {
             }
         }
         let blend = ColorBlend::from_bp(bp[0x41], bp[0x42])?;
-        if bp[0x43] & 7 != 0 {
-            return Err("GX software requires RGB8/Z24");
-        }
+        let rgba6 = match bp[0x43] & 7 {
+            0 => false,
+            1 => true,
+            _ => return Err("GX software requires RGB8/Z24 or RGBA6/Z24"),
+        };
         if bp[0x44] & BOTH_FIELDS != BOTH_FIELDS {
             return Err("GX software field masking");
         }
@@ -317,7 +322,10 @@ impl<'a> DrawState<'a> {
             raster,
             alpha_test: AlphaTest::from_bp(bp[0xf3]),
             blend,
+            rgba6,
+            dither: rgba6 && bp[0x41] & 4 != 0,
             write_rgb: bp[0x41] & 8 != 0,
+            write_alpha: rgba6 && bp[0x41] & 16 != 0,
             depth_compare,
             early_depth: bp[0x43] & EARLY_DEPTH != 0,
             write_depth: depth_compare.is_some() && bp[0x40] & 16 != 0,
@@ -465,6 +473,27 @@ impl<'a> DrawState<'a> {
         true
     }
 
+    fn store_color(&self, source: [u8; 4], pixel: &mut [u8; 4], x: usize, y: usize) {
+        let mut output = self.blend.rgba(source, *pixel);
+        if self.rgba6 {
+            if self.dither && self.write_rgb {
+                let threshold = [[0, 2], [3, 1]][y & 1][x & 1];
+                for channel in &mut output[..3] {
+                    *channel = *channel - (*channel >> 6) + threshold;
+                }
+            }
+            output = output.map(quantize_rgba6);
+        } else {
+            output[3] = 255;
+        }
+        if self.write_rgb {
+            pixel[..3].copy_from_slice(&output[..3]);
+        }
+        if self.write_alpha || !self.rgba6 {
+            pixel[3] = output[3];
+        }
+    }
+
     fn rasterize(&self, mut vertices: [ScreenVertex; 3], target: &mut GxRenderTarget<'_>) {
         let mut area = edge(vertices[0], vertices[1], vertices[2].x, vertices[2].y);
         if area == 0.0 {
@@ -524,8 +553,8 @@ impl<'a> DrawState<'a> {
                 {
                     continue;
                 }
-                if self.write_rgb {
-                    target.color[idx] = self.blend.rgb(source, target.color[idx]);
+                if self.write_rgb || self.write_alpha {
+                    self.store_color(source, &mut target.color[idx], x as usize, y as usize);
                 }
             }
         }
@@ -777,13 +806,13 @@ mod tests {
         let destination = [0, 255, 20, 255];
         let samples = [
             (0, [0, 255, 20, 255]),
-            (127, [126, 128, 16, 255]),
-            (128, [128, 126, 16, 255]),
+            (127, [126, 128, 16, 191]),
+            (128, [128, 126, 16, 191]),
             (255, [255, 0, 13, 255]),
         ];
         for (alpha, expected) in samples {
             assert_eq!(
-                ColorBlend::SourceAlpha.rgb([255, 0, 13, alpha], destination),
+                ColorBlend::SourceAlpha.rgba([255, 0, 13, alpha], destination),
                 expected
             );
         }
@@ -826,6 +855,79 @@ mod tests {
             assert_eq!(depth[2 * 8 + 2], 4);
             assert_eq!(color[4 * 8 + 4], destination);
         }
+    }
+
+    #[test]
+    fn blends_and_quantizes_untextured_tev_output_with_independent_rgba6_write_masks() {
+        let (mut bp, xf) = state();
+        bp[0] = 0;
+        bp[0x43] = 1;
+        bp[0xc0] = (1 << 19) | 0x5fff; // A=C1 alpha, B=C=D=0.
+        bp[0xc1] = (1 << 19) | 0xff90; // A=B=C=0, D=C0 alpha.
+        let mut registers = GxTevRegisters::default();
+        registers.write_bp(0xe2, 128 << 12);
+        registers.write_bp(0xe4, 128 << 12);
+        let mut renderer = GxSoftwareRenderer::default();
+        let vertices = triangle();
+        let destination = [20, 81, 203, 0];
+        let source_alpha = 1 | (4 << 8) | (5 << 5);
+        for (mask, expected) in [
+            (0, destination),
+            (8, [73, 105, 166, 0]),
+            (16, [20, 81, 203, 65]),
+            (24, [73, 105, 166, 65]),
+        ] {
+            bp[0x41] = source_alpha | mask;
+            let mut color = [destination; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            renderer
+                .draw(GxDraw {
+                    topology: GxTopology::Triangles,
+                    vertices: &vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+            assert_eq!(color[2 * 8 + 2], expected);
+            assert_eq!(depth[2 * 8 + 2], 4);
+        }
+    }
+
+    #[test]
+    fn dithers_only_rgba6_rgb_and_leaves_alpha_quantization_uniform() {
+        let (mut bp, mut xf) = state();
+        bp[0x43] = 1;
+        bp[0x41] = 4 | 8 | 16;
+        xf[0x100e] = 0;
+        xf[0x100c] = 0x6363_6363;
+        let mut color = [[0; 4]; 64];
+        let mut depth = [MAX_DEPTH; 64];
+        GxSoftwareRenderer::default()
+            .draw(GxDraw {
+                topology: GxTopology::Triangles,
+                vertices: &triangle(),
+                bp: &bp,
+                tev_registers: &GxTevRegisters::default(),
+                xf: &xf,
+                target: GxRenderTarget {
+                    width: 8,
+                    height: 8,
+                    color: &mut color,
+                    depth24: &mut depth,
+                },
+            })
+            .unwrap();
+        assert_eq!(color[2 * 8 + 2], [97; 4]);
+        assert_eq!(color[2 * 8 + 3], [101, 101, 101, 97]);
+        assert_eq!(color[3 * 8 + 2], [101, 101, 101, 97]);
+        assert_eq!(color[3 * 8 + 3], [97; 4]);
     }
 
     #[test]

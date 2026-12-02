@@ -201,6 +201,10 @@ impl DspCore {
                 let count = self.read_register(reg);
                 self.start_loop(count, op & 0x20 != 0)?;
             }
+            0x0400..=0x05ff => {
+                let immediate = i64::from(op as i8) << 16;
+                self.add_to_accumulator(acc, immediate);
+            }
             0x0600..=0x07ff => {
                 let immediate = i64::from(op as i8) << 16;
                 self.compare(self.accumulators[acc], immediate);
@@ -304,21 +308,12 @@ impl DspCore {
             }
             0x4800..=0x4fff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
-                let left = self.accumulators[acc];
                 let right = match op & 0x0600 {
                     0x0400 => self.accumulators[1 - acc],
                     0x0600 => self.product(),
                     _ => self.secondary_accumulator(usize::from((op >> 9) & 1)),
                 };
-                let result = sign_40(left + right);
-                self.accumulators[acc] = result;
-                self.result_flags(
-                    result,
-                    (left as u64) > (result as u64),
-                    ((left ^ result) & (right ^ result)) < 0,
-                    result != i64::from(result as i32),
-                    result >> 30,
-                );
+                self.add_to_accumulator(acc, right);
                 self.apply_extension(writes);
             }
             0x6800..=0x6bff => {
@@ -454,6 +449,10 @@ impl DspCore {
                 let address = self.fetch()?;
                 let value = self.read_register(reg);
                 self.write_data(pc, address, value, mail, ram)?;
+            }
+            _ if op & 0xfeff == 0x0200 => {
+                let immediate = i64::from(self.fetch()? as i16) << 16;
+                self.add_to_accumulator(acc, immediate);
             }
             _ if op & 0xfef0 == 0x0210 => {
                 let register = usize::from(op & 3);
@@ -682,6 +681,19 @@ impl DspCore {
         for (register, value) in writes.into_iter().flatten() {
             self.load_register(register, value);
         }
+    }
+
+    fn add_to_accumulator(&mut self, index: usize, right: i64) {
+        let left = self.accumulators[index];
+        let result = sign_40(left + right);
+        self.accumulators[index] = result;
+        self.result_flags(
+            result,
+            (left as u64) > (result as u64),
+            ((left ^ result) & (right ^ result)) < 0,
+            result != i64::from(result as i32),
+            result >> 30,
+        );
     }
 
     fn compare(&mut self, left: i64, right: i64) {
@@ -1010,6 +1022,104 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_immediate_additions_sign_extend_and_keep_the_accumulator_low_word() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_MUL_UNSIGNED | SR_40_BIT | SR_LOGIC_ZERO;
+        for (opcode, immediate, old, result, flags) in [
+            (0x0300, Some(0x0c40), 0xbeef, 0x0c40_beef, SR_TOP_EQUAL), // PAL 0319/05f2
+            (
+                0x05e0,
+                None,
+                0x0c40_beef,
+                0x0c20_beef,
+                SR_CARRY | SR_TOP_EQUAL,
+            ), // PAL 04c5
+            (
+                0x0480,
+                None,
+                0x0080_0000,
+                0,
+                SR_CARRY | SR_ZERO | SR_TOP_EQUAL,
+            ), // PAL 0651
+            (
+                0x0200,
+                Some(0x8000),
+                0x8000_002a,
+                42,
+                SR_CARRY | SR_TOP_EQUAL,
+            ),
+            (
+                0x0401,
+                None,
+                0x7f_ffff_ffff,
+                -0x7f_ffff_0001,
+                SR_OVERFLOW | SR_SIGN | SR_WIDE | SR_TOP_EQUAL,
+            ),
+            (
+                0x0300,
+                Some(0xffff),
+                -0x80_0000_0000,
+                0x7f_ffff_0000,
+                SR_CARRY | SR_OVERFLOW | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            let index = usize::from((opcode >> 8) & 1);
+            core.accumulators = [0x1234; 2];
+            core.accumulators[index] = old;
+            core.registers[SR] = modes | SR_STICKY | SR_OVERFLOW | SR_SIGN;
+            core.pc = 0;
+            core.instructions[0] = opcode;
+            core.instructions[1] = immediate.unwrap_or_default();
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, if immediate.is_some() { 2 } else { 1 });
+            assert_eq!(core.accumulators[index], result, "{opcode:#06x}");
+            assert_eq!(core.accumulators[1 - index], 0x1234);
+            assert_eq!(
+                core.registers[SR],
+                modes | SR_STICKY | flags,
+                "{opcode:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_skip_consumes_both_words_of_addi() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x0275_0300));
+        assert!(ram.write(0x104, 4, 0x0c40_05e0));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.accumulators[1] = 0x0020_0123;
+        core.registers[SR] &= !SR_ZERO;
+        core.step(&mut mail, &mut ram).unwrap(); // IFZ skips ADDI and its operand.
+        assert_eq!(core.pc, 3);
+        assert_eq!(core.accumulators[1], 0x0020_0123);
+        core.step(&mut mail, &mut ram).unwrap(); // ADDIS AC1, -32.
+        assert_eq!(core.pc, 4);
+        assert_eq!(core.accumulators[1], 0x123);
+    }
 
     #[test]
     fn ax_maddx_keeps_both_operands_signed_before_the_parallel_load() {

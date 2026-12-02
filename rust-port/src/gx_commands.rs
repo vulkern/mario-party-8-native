@@ -210,6 +210,7 @@ impl GxCommands {
                         self.bp[BP_MASK] = ALL_BP_BITS;
                     }
                     match register {
+                        0x43 => self.framebuffer.set_color_format(value & 7),
                         0x45 if value & 0xff == 2 => pixel.finish(),
                         0x47 | 0x48 => pixel.set_token(value as u16, register == 0x48),
                         0x52 => self
@@ -508,6 +509,42 @@ mod tests {
             (0x2000, 2, 1, 32)
         );
         assert_eq!(ram.read(0x2000, 4), Some(0x1080_1080));
+    }
+
+    #[test]
+    fn reinterprets_the_same_efb_bits_on_bp_format_changes_and_xfb_copy() {
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        let seeded = [18, 52, 86, 255];
+        gx.framebuffer.render_target().color[..2].fill(seeded);
+
+        let mut format = [0; 32];
+        format[..5].copy_from_slice(&[0x61, 0x43, 0, 0, 1]);
+        gx.push_burst(format, &mut pixel, &mut ram);
+        assert_eq!(gx.framebuffer.render_target().color[0], [16, 142, 69, 89]);
+
+        let mut copy = [0; 32];
+        let registers = [
+            (0x4a_u32, 1),
+            (0x4b, 0x100),
+            (0x4d, 1),
+            (0x4e, 256),
+            (0x53, (32 << 12) | (32 << 18)),
+            (0x52, 1 << 14),
+        ];
+        for (command, (register, value)) in copy.chunks_exact_mut(5).zip(registers) {
+            command[0] = 0x61;
+            command[1..].copy_from_slice(&((register << 24) | value).to_be_bytes());
+        }
+        gx.push_burst(copy, &mut pixel, &mut ram);
+        assert_eq!(gx.error, None);
+        assert_eq!(ram.read(0x2000, 4), Some(0x6273_624e));
+
+        format[4] = 0;
+        gx.push_burst(format, &mut pixel, &mut ram);
+        assert_eq!(gx.error, None);
+        assert_eq!(gx.framebuffer.render_target().color[0], seeded);
     }
 
     #[test]
