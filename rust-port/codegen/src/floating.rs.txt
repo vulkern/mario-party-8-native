@@ -98,6 +98,46 @@ impl State {
             | u64::from(result as u32);
     }
 
+    fn round_to_single(&mut self, destination: usize, source: usize) {
+        let input = self.fpr[source][0];
+        let magnitude = input & !FP64_SIGN;
+        self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+
+        let result = if magnitude > FP64_INFINITY {
+            if is_signaling_nan(input) {
+                self.set_fpscr_flags(Self::FP_SIGNALING_NAN);
+                if self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+                    return;
+                }
+            }
+            widen_single(narrow_single(input | FP64_QUIET, false))
+        } else if magnitude == 0 || magnitude == FP64_INFINITY {
+            input
+        } else {
+            let (significand, exponent) = binary_parts(magnitude);
+            let result = round_binary(
+                u128::from(significand),
+                exponent,
+                input & FP64_SIGN != 0,
+                true,
+                self.fpscr & 3,
+                self.fpscr & 4 != 0,
+            );
+            if result != input {
+                self.set_fpscr_flags(Self::FP_INEXACT);
+                self.fpscr |= Self::FP_FRACTION_INEXACT;
+                if result & !FP64_SIGN > magnitude {
+                    self.fpscr |= Self::FP_FRACTION_ROUNDED;
+                }
+            }
+            result
+        };
+
+        self.fpr[destination] = [result; 2];
+        let class = arithmetic_class(result, true);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
     fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {
         let value = (self.fpscr >> fpscr_shift) & 15;
         self.cr = (self.cr & !(15 << cr_shift)) | (value << cr_shift);

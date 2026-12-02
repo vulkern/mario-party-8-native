@@ -738,6 +738,12 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.record_fpscr();");
             }
         }
+        63 if ra == 0 && extended == 12 => {
+            line!("state.round_to_single({rs}, {rb});");
+            if word & 1 != 0 {
+                line!("state.record_fpscr();");
+            }
+        }
         63 if extended == 64 && word & 0x0063_f801 == 0 => {
             let cr_shift = 28 - (rs >> 2) * 4;
             let fpscr_shift = 28 - (ra >> 2) * 4;

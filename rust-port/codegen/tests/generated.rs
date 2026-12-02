@@ -270,6 +270,18 @@ fn generated_rust_executes_a_synthetic_region() {
         .unwrap(),
     )
     .unwrap();
+    fs::write(
+        fixture.0.join("rounding.rs"),
+        translate(
+            &encode(&[
+                63 << 26 | 2 << 21 | 1 << 11 | 12 << 1 | 1, // frsp. f2,f1
+                0xfc00_0818,                               // frsp f0,f1
+            ]),
+            BASE,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let linked_dol = fixture.0.join("linked.dol");
     let mut image = vec![0u8; 0x100];
     for (field, value) in [
@@ -432,6 +444,7 @@ mod devices;
 mod floats;
 mod comparisons;
 mod products;
+mod rounding;
 use generated::{Exit, State, run};
 
 #[derive(Default)]
@@ -687,6 +700,7 @@ fn main() {
     float_product_checks();
     float_division_checks();
     float_sum_checks();
+    float_rounding_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -948,6 +962,72 @@ fn float_conversion_checks() {
     assert_eq!(state.fpr[2][0], PACKED | 1 << 32);
     assert_eq!(state.fpscr, 0xe100_0180);
     assert_eq!(state.cr, 0x2e45_6789);
+}
+
+fn float_rounding_checks() {
+    const START: u32 = 0x80004000;
+    const FX_XX: u32 = 0x8200_0000;
+    const FI: u32 = 1 << 17;
+    const FR: u32 = 1 << 18;
+    let mut state = rounding::State::default();
+    let bits = f64::to_bits;
+
+    let halfway = 1.0 + 2.0f64.powi(-24);
+    let next = f64::from(f32::from_bits(0x3f80_0001));
+    for (input, directions) in [(halfway, [1.0, 1.0, next, 1.0]), (-halfway, [-1.0, -1.0, -1.0, -next])] {
+        for (mode, expected) in directions.into_iter().enumerate() {
+            state.pc = START;
+            state.fpscr = mode as u32 | FI | FR;
+            state.cr = 0xabcd_1234;
+            state.fpr[1] = [bits(input), bits(19.0)];
+            assert_eq!(rounding::run(&mut state, &mut [], 0, 1), rounding::Exit::Budget);
+            assert_eq!(state.fpr[2], [bits(expected); 2]);
+            let class = if input.is_sign_negative() { 0x8000 } else { 0x4000 };
+            let rounded = if expected.abs() > input.abs() { FR } else { 0 };
+            assert_eq!(state.fpscr, FX_XX | FI | rounded | class | mode as u32);
+            assert_eq!(state.cr, 0xa8cd_1234);
+        }
+    }
+
+    let just_below_normal = f64::from_bits(bits(f64::from(f32::MIN_POSITIVE)) - 1);
+    for (input, mode, expected, flags) in [
+        (-0.0, 0, -0.0, 0x12000),
+        (f64::NEG_INFINITY, 0, f64::NEG_INFINITY, 0x9000),
+        (f64::from(f32::from_bits(1)), 0, f64::from(f32::from_bits(1)), 0x14000),
+        (just_below_normal, 0, f64::from(f32::MIN_POSITIVE), FX_XX | FI | FR | 0x4000),
+        (-just_below_normal, 4, -0.0, FX_XX | FI | 0x12000),
+    ] {
+        state.pc = START + 4;
+        state.fpscr = mode | FI | FR;
+        state.cr = 0x7654_3210;
+        state.fpr[1][0] = bits(input);
+        assert_eq!(rounding::run(&mut state, &mut [], 0, 1), rounding::Exit::Outside(START + 8));
+        assert_eq!(state.fpr[0], [bits(expected); 2]);
+        assert_eq!(state.fpscr, mode | flags);
+        assert_eq!(state.cr, 0x7654_3210);
+    }
+
+    state.pc = START;
+    state.fpscr = FI | FR;
+    state.fpr[1][0] = 0xfff8_1234_6000_0001;
+    assert_eq!(rounding::run(&mut state, &mut [], 0, 1), rounding::Exit::Budget);
+    assert_eq!(state.fpr[2], [0xfff8_1234_6000_0000; 2]);
+    assert_eq!(state.fpscr, 0x11000);
+
+    state.pc = START;
+    state.fpscr = 0;
+    state.fpr[1][0] = 0x7ff0_0000_0000_0001;
+    assert_eq!(rounding::run(&mut state, &mut [], 0, 1), rounding::Exit::Budget);
+    assert_eq!(state.fpr[2], [0x7ff8_0000_0000_0000; 2]);
+    assert_eq!(state.fpscr, 0xa101_1000);
+
+    state.pc = START;
+    state.fpscr = 0x4000 | 0x80 | FI | FR;
+    state.fpr[2] = [3, 5];
+    assert_eq!(rounding::run(&mut state, &mut [], 0, 1), rounding::Exit::Budget);
+    assert_eq!(state.fpr[2], [3, 5]);
+    assert_eq!(state.fpscr, 0xe100_4080);
+    assert_eq!(state.cr >> 24 & 15, 14);
 }
 
 fn float_product_checks() {
