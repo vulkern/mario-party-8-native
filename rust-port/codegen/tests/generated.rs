@@ -284,7 +284,7 @@ fn generated_rust_executes_a_synthetic_region() {
         (0x90, 12),
         (0x94, 12),
         (0x98, 12),
-        (0x9c, 16),
+        (0x9c, 60),
         (0xe0, BASE),
     ] {
         image[field..field + 4].copy_from_slice(&value.to_be_bytes());
@@ -301,6 +301,17 @@ fn generated_rust_executes_a_synthetic_region() {
         d(14, 4, 0, 5),                    // continue after mtmsr
         d(15, 7, 0, 0x8000u16 as i16),     // lis r7,0x8000
         x(444, 3, 31, 3),                  // an independent mr can separate the halves
+        d(15, 6, 0, 0x8000u16 as i16),
+        d(15, 5, 0, 0x8000u16 as i16),
+        d(15, 4, 0, 0x8000u16 as i16),
+        d(36, 31, 1, 12),
+        d(15, 31, 0, 0x8029u16 as i16),
+        d(14, 11, 0, 0),
+        d(14, 10, 10, -0xf10),
+        d(36, 30, 1, 8),
+        d(14, 31, 31, -0xf60),
+        d(15, 30, 0, 0x8023u16 as i16),
+        d(36, 0, 1, 0x14),
         d(14, 7, 7, 0x6004),               // materialize the callback pointer
         0x4e80_0020,                       // blr
     ]));

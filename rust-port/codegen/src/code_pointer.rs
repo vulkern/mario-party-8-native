@@ -11,7 +11,7 @@ pub(crate) fn target(dol: &Dol<'_>, address: u32, high: u32) -> Option<u32> {
     // On this CPU a signed low half uses the adjusted upper half. The
     // unsigned form combines the halves with OR. Stop on register changes
     // and instructions whose control flow or writes are not classified here.
-    for distance in 1..=7 {
+    for distance in 1..=16 {
         let next = address.checked_add(distance * 4)?;
         let bytes = dol.text_range(next, 4).ok()?;
         let word = u32::from_be_bytes(bytes.try_into().unwrap());
