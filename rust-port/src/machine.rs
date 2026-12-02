@@ -13,11 +13,14 @@ pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
+use crate::gx_commands::GxCommands;
+pub use crate::gx_commands::GxDecodeError;
 use crate::ios::Ios;
 use crate::ipc::Ipc;
 use crate::loader::{FirmwareMemory, ProgramMemory, initialize_firmware};
 use crate::memory::{LOCKED_CACHE, LOCKED_CACHE_SIZE, WiiRam};
 use crate::memory_interface::MemoryInterface;
+use crate::pixel_engine::PixelEngine;
 use crate::processor_interface::ProcessorInterface;
 use crate::serial_interface::SerialInterface;
 use crate::video_interface::VideoInterface;
@@ -68,6 +71,8 @@ pub struct BootMachine {
     interrupt_mask: u32,
     processor: ProcessorInterface,
     gx: CommandProcessor,
+    gx_commands: Option<GxCommands>,
+    pixel: PixelEngine,
     ipc: Ipc,
     ios: Option<Ios>,
     memory_interface: MemoryInterface,
@@ -129,6 +134,9 @@ impl BootMachine {
         let physical = address & 0x3fff_ffff;
         if let Some(register) = CommandProcessor::register(physical) {
             return self.gx.read(register, bytes);
+        }
+        if let Some(register) = PixelEngine::offset(physical) {
+            return self.pixel.read(register, bytes);
         }
         if let Some(register) = VideoInterface::offset(physical) {
             return self.video.read(register, bytes, self.host_time_base());
@@ -194,13 +202,17 @@ impl BootMachine {
     pub fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         let physical = address & 0x3fff_ffff;
         if let Some(register) = CommandProcessor::register(physical) {
-            return self.gx.write(register, bytes, value);
+            let written = self.gx.write(register, bytes, value);
+            if written {
+                self.pump_graphics();
+            }
+            return written;
+        }
+        if let Some(register) = PixelEngine::offset(physical) {
+            return self.pixel.write(register, bytes, value);
         }
         if CommandProcessor::is_pipe(physical) {
-            return bytes <= 4
-                && self
-                    .gx
-                    .write_pipe(bytes, u64::from(value), &mut self.processor, &mut self.ram);
+            return bytes <= 4 && self.write_graphics_pipe(bytes, u64::from(value));
         }
         if (0x0c00_5030..=0x0c00_503a).contains(&physical) {
             self.advance_audio_dma();
@@ -255,6 +267,9 @@ impl BootMachine {
             (4, PI_FIFO_RESET) => {
                 if value & 1 != 0 {
                     self.gx.reset_fifo();
+                    if let Some(commands) = &mut self.gx_commands {
+                        commands.reset_stream();
+                    }
                 }
             }
             (4, physical) if self.processor.write_word(physical, value) => {}
@@ -292,8 +307,7 @@ impl BootMachine {
         if bytes <= 4 {
             self.write(address, bytes, value as u32)
         } else if CommandProcessor::is_pipe(address & 0x3fff_ffff) {
-            self.gx
-                .write_pipe(bytes, value, &mut self.processor, &mut self.ram)
+            self.write_graphics_pipe(bytes, value)
         } else {
             self.ram.write_wide(address, bytes, value)
         }
@@ -324,7 +338,7 @@ impl BootMachine {
 
     fn active_interrupt_sources(&mut self) -> u32 {
         self.advance_audio_dma();
-        let mut sources = self.interrupt_sources;
+        let mut sources = self.interrupt_sources | self.pixel.interrupt_sources();
         if self.ipc.interrupt_pending() {
             sources |= PI_IPC;
         }
@@ -359,6 +373,38 @@ impl BootMachine {
     /// Fetch the next GX FIFO burst while the command processor is enabled.
     pub fn take_gx_fifo_burst(&mut self) -> Option<[u8; 32]> {
         self.gx.take_burst(&mut self.ram)
+    }
+
+    /// Decode graphics setup in the boot probe until an operation needs a renderer.
+    pub fn enable_headless_gx(&mut self) {
+        self.gx_commands.get_or_insert_with(GxCommands::default);
+        self.pump_graphics();
+    }
+
+    pub fn gx_decode_error(&self) -> Option<GxDecodeError> {
+        self.gx_commands
+            .as_ref()
+            .and_then(|commands| commands.error)
+    }
+
+    fn write_graphics_pipe(&mut self, bytes: u8, value: u64) -> bool {
+        let written = self
+            .gx
+            .write_pipe(bytes, value, &mut self.processor, &mut self.ram);
+        if written {
+            self.pump_graphics();
+        }
+        written
+    }
+
+    fn pump_graphics(&mut self) {
+        if let Some(commands) = &mut self.gx_commands {
+            while commands.error.is_none()
+                && let Some(burst) = self.gx.take_burst(&mut self.ram)
+            {
+                commands.push_burst(burst, &mut self.pixel);
+            }
+        }
     }
 
     /// The DSP ROM accepted a program upload and is waiting for the DSP core to run it.
@@ -514,6 +560,56 @@ impl FirmwareMemory for RustFirmware<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gx_fifo_raises_pixel_interrupts_only_for_completed_commands() {
+        let mut machine = BootMachine::default();
+        let cp = 0xcc00_0000;
+        let pe = 0xcc00_1000;
+        let pi = 0xcc00_3000;
+        let pipe = 0xcc00_8000;
+        machine.enable_headless_gx();
+        for (register, value) in [(0x0c, 0x1000), (0x10, 0x1020), (0x14, 0x1000)] {
+            assert!(machine.write(pi + register, 4, value));
+        }
+        for (register, value) in [
+            (0x20, 0x1000),
+            (0x24, 0x1020),
+            (0x34, 0x1000),
+            (0x38, 0x1000),
+        ] {
+            assert!(machine.write(cp + register, 2, value));
+        }
+        assert!(machine.write(pi + 4, 4, 0x600));
+        assert!(machine.write(cp + 2, 2, 0x11));
+
+        let mut first = [0_u8; 32];
+        first[..5].copy_from_slice(&[0x61, 0x47, 0x00, 0x12, 0x34]);
+        first[29..].copy_from_slice(&[0x61, 0x48, 0x00]);
+        for byte in first {
+            assert!(machine.write(pipe, 1, u32::from(byte)));
+        }
+        assert_eq!(machine.read(pe + 0x0e, 2), Some(0x1234));
+        assert!(machine.write(pe + 0x0a, 2, 3));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(pe + 0x0a, 2, 0));
+
+        let mut second = [0_u8; 32];
+        second[..7].copy_from_slice(&[0x56, 0x78, 0x61, 0x45, 0x00, 0x00, 0x02]);
+        for byte in second {
+            assert!(machine.write(pipe, 1, u32::from(byte)));
+        }
+        assert_eq!(machine.read(pe + 0x0e, 2), Some(0x5678));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(pe + 0x0a, 2, 3));
+        assert_eq!(machine.read(pi, 4), Some(PI_RESET_BUTTON_UP | 0x600));
+        assert!(machine.external_interrupt_pending());
+        assert!(machine.write(pe + 0x0a, 2, 7));
+        assert_eq!(machine.read(pe + 0x0a, 2), Some(3));
+        assert_eq!(machine.read(pi, 4), Some(PI_RESET_BUTTON_UP | 0x400));
+        assert!(machine.write(pe + 0x0a, 2, 11));
+        assert!(!machine.external_interrupt_pending());
+    }
 
     #[test]
     fn gx_gather_pipe_transfers_two_bursts_and_wraps_the_linked_fifo() {

@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let dol = Dol::parse(&data)?;
     let mut bus = System(BootMachine::default());
+    bus.0.enable_headless_gx();
     bus.0.enable_ios();
     let mut discovery = None;
     let mut boot_from_disc = false;
@@ -102,6 +103,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             .exception_vector
             .is_some_and(|vector| start_pc.wrapping_sub(vector) < 0x100);
         let exit = generated::run_with_bus(&mut state, &mut bus, 1);
+        if let Some(error) = bus.0.gx_decode_error() {
+            println!(
+                "Completed {count} step calls before stop; instruction PC {start_pc:#010x}: {error}"
+            );
+            report_devices(&mut bus);
+            return Ok(());
+        }
         let reason = match exit {
             Exit::Budget => continue,
             Exit::Outside(address) => {

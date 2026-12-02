@@ -88,8 +88,9 @@ The boot machine routes RAM and the Processor Interface's interrupt, reset
 code, hardware revision and aligned graphics FIFO pointer registers through
 its bus methods. The GX command processor models its FIFO registers,
 watermarks and breakpoints. The CPU gather pipe writes 32-byte bursts to
-guest RAM and a renderer can dequeue those bursts. Decoding the commands
-and drawing frames are pending.
+guest RAM. In the boot probe a headless decoder applies CP, BP and direct XF
+register loads, including Pixel Engine token and finish interrupts. It reports
+the first unsupported command. Rendering and timed GPU execution are pending.
 The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
 models the PowerPC-visible Hollywood GPIO pins and disc presence, and
