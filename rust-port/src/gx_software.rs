@@ -157,6 +157,49 @@ impl AlphaTest {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ColorBlend {
+    Replace,
+    SourceAlpha,
+}
+
+impl ColorBlend {
+    fn from_bp(word: u32, destination_alpha: u32) -> Result<Self, &'static str> {
+        if word & ((1 << 1) | (1 << 11)) != 0 || destination_alpha & (1 << 8) != 0 {
+            return Err("GX software subtractive blend, logic operation or destination alpha");
+        }
+        if word & 1 == 0 {
+            return Ok(Self::Replace);
+        }
+        let source = (word >> 8) & 7;
+        let destination = (word >> 5) & 7;
+        if (source, destination) != (4, 5) {
+            return Err("GX software unsupported blend factors");
+        }
+        Ok(Self::SourceAlpha)
+    }
+
+    fn rgb(self, source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
+        let [r, g, b, alpha] = source;
+        match self {
+            Self::Replace => [r, g, b, 255],
+            Self::SourceAlpha => {
+                // GX forms each 8-bit factor first, expands it to 0..=256 by
+                // adding its high bit, then truncates the weighted sum.
+                let expand = |value: u16| value + (value >> 7);
+                let src_factor = expand(u16::from(alpha));
+                let dst_factor = expand(u16::from(255 - alpha));
+                let channel = |index: usize| {
+                    let src = u16::from(source[index]) * src_factor;
+                    let dst = u16::from(destination[index]) * dst_factor;
+                    ((src + dst) >> 8) as u8
+                };
+                [channel(0), channel(1), channel(2), 255]
+            }
+        }
+    }
+}
+
 struct DrawState<'a> {
     viewport: [f64; 6],
     projection: [f64; 6],
@@ -169,6 +212,7 @@ struct DrawState<'a> {
     raster: Option<RasterSource>,
     constant_color: Option<[u8; 4]>,
     alpha_test: AlphaTest,
+    blend: ColorBlend,
     write_rgb: bool,
     depth_compare: Option<Compare>,
     early_depth: bool,
@@ -218,9 +262,7 @@ impl<'a> DrawState<'a> {
                 });
             }
         }
-        if bp[0x41] & (3 | (1 << 11)) != 0 || bp[0x42] & (1 << 8) != 0 {
-            return Err("GX software blending, logic operation or destination alpha");
-        }
+        let blend = ColorBlend::from_bp(bp[0x41], bp[0x42])?;
         if bp[0x43] & 7 != 0 {
             return Err("GX software requires RGB8/Z24");
         }
@@ -274,6 +316,7 @@ impl<'a> DrawState<'a> {
                 .then(|| tev.shade(draw.tev_registers, [0; 4])),
             raster,
             alpha_test: AlphaTest::from_bp(bp[0xf3]),
+            blend,
             write_rgb: bp[0x41] & 8 != 0,
             depth_compare,
             early_depth: bp[0x43] & EARLY_DEPTH != 0,
@@ -467,7 +510,7 @@ impl<'a> DrawState<'a> {
                 if self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]) {
                     continue;
                 }
-                let [r, g, b, a] = self.constant_color.unwrap_or_else(|| {
+                let source = self.constant_color.unwrap_or_else(|| {
                     let perspective_weights =
                         std::array::from_fn(|i| weights[i] * vertices[i].reciprocal_w);
                     let divisor = perspective_weights.iter().sum::<f64>();
@@ -476,13 +519,13 @@ impl<'a> DrawState<'a> {
                     });
                     self.tev.shade(self.tev_registers, color)
                 });
-                if !self.alpha_test.passes(a)
+                if !self.alpha_test.passes(source[3])
                     || (!self.early_depth && !self.test_depth(depth, &mut target.depth24[idx]))
                 {
                     continue;
                 }
                 if self.write_rgb {
-                    target.color[idx] = [r, g, b, 255];
+                    target.color[idx] = self.blend.rgb(source, target.color[idx]);
                 }
             }
         }
@@ -726,6 +769,62 @@ mod tests {
                     "occluded even though its alpha passes"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn source_alpha_blending_uses_gx_coefficients_and_truncation() {
+        let destination = [0, 255, 20, 255];
+        let samples = [
+            (0, [0, 255, 20, 255]),
+            (127, [126, 128, 16, 255]),
+            (128, [128, 126, 16, 255]),
+            (255, [255, 0, 13, 255]),
+        ];
+        for (alpha, expected) in samples {
+            assert_eq!(
+                ColorBlend::SourceAlpha.rgb([255, 0, 13, alpha], destination),
+                expected
+            );
+        }
+        assert!(ColorBlend::from_bp(1 | (6 << 8) | (7 << 5), 0).is_err());
+    }
+
+    #[test]
+    fn blends_tev_rgb_and_honors_the_color_write_mask() {
+        let (mut bp, mut xf) = state();
+        xf[0x100c] = 128; // Material alpha, with vertex RGB.
+        let vertices = triangle();
+        let mut renderer = GxSoftwareRenderer::default();
+        let registers = GxTevRegisters::default();
+        let destination = [20, 80, 200, 201];
+        let source_alpha_factors = (4 << 8) | (5 << 5);
+        for (mode, expected) in [
+            (8, [191, 32, 32, 255]), // RGB overwrite, blend disabled.
+            (8 | 1, [106, 55, 115, 255]),
+            (16 | 1, destination), // On RGB8/Z24, alpha-only writes do nothing.
+        ] {
+            bp[0x41] = mode | source_alpha_factors;
+            let mut color = [destination; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            renderer
+                .draw(GxDraw {
+                    topology: GxTopology::Triangles,
+                    vertices: &vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+            assert_eq!(color[2 * 8 + 2], expected);
+            assert_eq!(depth[2 * 8 + 2], 4);
+            assert_eq!(color[4 * 8 + 4], destination);
         }
     }
 

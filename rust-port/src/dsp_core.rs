@@ -26,7 +26,9 @@ const SR_WIDE: u16 = 0x10;
 const SR_TOP_EQUAL: u16 = 0x20;
 const SR_LOGIC_ZERO: u16 = 0x40;
 const SR_STICKY: u16 = 0x80;
+const SR_MUL_MODIFY: u16 = 0x2000;
 const SR_40_BIT: u16 = 0x4000;
+const SR_MUL_UNSIGNED: u16 = 0x8000;
 const DMA_CONTROL: u16 = 0xffc9;
 const DMA_LENGTH: u16 = 0xffcb;
 const DMA_DSP_ADDRESS: u16 = 0xffcd;
@@ -381,8 +383,8 @@ impl DspCore {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 self.apply_extension(writes); // The transfer sees the previous arithmetic mode.
                 let (flag, enabled) = match op >> 8 {
-                    0x8a | 0x8b => (0x2000, op >> 8 == 0x8b),
-                    0x8c | 0x8d => (0x8000, op >> 8 == 0x8d),
+                    0x8a | 0x8b => (SR_MUL_MODIFY, op >> 8 == 0x8b),
+                    0x8c | 0x8d => (SR_MUL_UNSIGNED, op >> 8 == 0x8d),
                     _ => (SR_40_BIT, op >> 8 == 0x8f),
                 };
                 self.set_flag(flag, enabled);
@@ -432,6 +434,32 @@ impl DspCore {
                 self.load_register(ACM + acc, value);
                 self.registers[register] =
                     self.advance_address(register, AddressStep::decode(op >> 2));
+            }
+            _ if op & 0xe700 == 0xa000 || matches!(op & 0xe600, 0xa400 | 0xa600) => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let sr = self.registers[SR];
+                let operand = |index: usize, high: bool| {
+                    let value = self.registers[0x18 + index + 2 * usize::from(high)];
+                    if !high && sr & SR_MUL_UNSIGNED != 0 {
+                        i64::from(value)
+                    } else {
+                        i64::from(value as i16)
+                    }
+                };
+                let left = operand(0, op & 0x1000 != 0);
+                let right = operand(1, op & 0x0800 != 0);
+                let scale = if sr & SR_MUL_MODIFY == 0 { 2 } else { 1 };
+                if op & 0x0400 != 0 {
+                    let previous = self.product();
+                    let result = if op & 0x0200 == 0 {
+                        self.accumulators[acc] + previous // MULXAC
+                    } else {
+                        previous // MULXMV
+                    };
+                    self.store_arithmetic_result(acc, sign_40(result));
+                }
+                self.write_product(left * right * scale);
+                self.apply_extension(writes);
             }
             _ if op & 0xe700 == 0xc100 => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
@@ -650,6 +678,13 @@ impl DspCore {
         let high = i64::from(self.registers[PRODH] as i8) << 32;
         let middle = i64::from(self.registers[PRODM]) + i64::from(self.registers[PRODM2]);
         high + (middle << 16) + i64::from(self.registers[PRODL])
+    }
+
+    fn write_product(&mut self, value: i64) {
+        self.registers[PRODL] = value as u16;
+        self.registers[PRODM] = (value >> 16) as u16;
+        self.registers[PRODH] = (value >> 32) as u16 & 0xff;
+        self.registers[PRODM2] = 0;
     }
 
     fn store_arithmetic_result(&mut self, index: usize, result: i64) {
@@ -948,6 +983,99 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_mulx_accumulates_or_moves_the_previous_product_before_parallel_loads() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xa830_ac38));
+        assert!(ram.write(0x104, 2, 0xb651));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 6,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_MUL_MODIFY | SR_MUL_UNSIGNED | SR_40_BIT | SR_STICKY | SR_LOGIC_ZERO;
+        let initial_status = modes | SR_CARRY | SR_OVERFLOW;
+        core.registers[SR] = initial_status;
+        core.registers[0x18..0x1c].copy_from_slice(&[0xffff, 0x8001, 0xfffe, 0xfffd]);
+        core.registers[0] = 0x200;
+        core.registers[1] = 0x300;
+        core.data[0x300] = 0x1234;
+        core.accumulators = [0x3_1234, 0x6_789a];
+
+        core.step(&mut mail, &mut ram).unwrap(); // a830 MULX, parallel AC0.M store.
+        assert_eq!(core.product(), -196_605);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[3, 0xfffd, 0xff, 0]);
+        assert_eq!(core.registers[SR], initial_status);
+        assert_eq!(core.accumulators, [0x3_1234, 0x6_789a]);
+        assert_eq!(core.data[0x200], 3);
+
+        // A noncanonical old product of +1 with carry between its partials.
+        core.registers[PRODL..=PRODM2].copy_from_slice(&[1, 0xfff0, 0xff, 0x10]);
+        core.accumulators[0] = 0x7f_ffff_ffff;
+        core.step(&mut mail, &mut ram).unwrap(); // ac38 MULXAC, parallel AC1.M store.
+        assert_eq!(core.accumulators, [-0x80_0000_0000, 0x6_789a]);
+        assert_eq!(core.product(), -196_605);
+        assert_eq!(core.registers[SR], modes | SR_SIGN | SR_WIDE | SR_TOP_EQUAL);
+        assert_eq!(core.data[0x201], 6);
+        assert_eq!(core.registers[0], 0x202);
+
+        core.step(&mut mail, &mut ram).unwrap(); // b651 MULXMV, parallel AX0.H load.
+        assert_eq!(core.pc, 3);
+        assert_eq!(core.accumulators, [-196_605, 0x6_789a]);
+        assert_eq!(core.product(), -65_538);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[0xfffe, 0xfffe, 0xff, 0]);
+        assert_eq!(core.registers[SR], modes | SR_SIGN | SR_TOP_EQUAL);
+        assert_eq!(core.registers[0x1a], 0x1234);
+        assert_eq!(core.registers[1], 0x301);
+    }
+
+    #[test]
+    fn mulx_treats_low_halves_as_unsigned_only_in_set15_and_applies_m2_scaling() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0x18..0x1c].copy_from_slice(&[0xffff, 0x8001, 0xfffe, 0xfffd]);
+
+        for (unsigned_mode, factors) in [
+            (0, [32_767, 3, 65_534, 6]),
+            (SR_MUL_UNSIGNED, [0x8000_7fff, -196_605, -65_538, 6]),
+        ] {
+            for (scale_mode, scale) in [(SR_MUL_MODIFY, 1), (0, 2)] {
+                for (choice, factor) in factors.into_iter().enumerate() {
+                    let opcode = 0xa000 | ((choice as u16) << 11);
+                    let status = unsigned_mode | scale_mode | SR_STICKY | SR_CARRY;
+                    core.registers[SR] = status;
+                    core.registers[PRODM2] = 0x1234;
+                    core.instructions[0] = opcode;
+                    core.pc = 0;
+                    core.step(&mut mail, &mut ram).unwrap();
+                    assert_eq!(
+                        core.product(),
+                        factor * scale,
+                        "{opcode:#06x} SR {status:#06x}"
+                    );
+                    assert_eq!(core.registers[PRODM2], 0);
+                    assert_eq!(core.registers[SR], status);
+                }
+            }
+        }
+    }
 
     #[test]
     fn ax_addpaxz_runs_pal_parallel_load_and_store_variants() {
