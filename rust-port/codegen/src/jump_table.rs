@@ -67,7 +67,145 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
     local_table_targets(dol, branch)
         .or_else(|| hoisted_table_targets(dol, branch))
         .or_else(|| byte_dispatch_targets(dol, branch))
+        .or_else(|| state_action_targets(dol, branch))
         .or_else(|| masked_byte_call_targets(dol, branch))
+}
+
+fn state_action_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
+    let start = branch.checked_sub(84)?;
+    let mut words = dol.text_range(start, 88).ok()?.chunks_exact(4).map(word);
+    let [
+        state,
+        rows_high,
+        rows_low,
+        event_byte,
+        state_index,
+        row_offset,
+        event_offset,
+        row,
+        pair,
+        next_state,
+        store,
+        action,
+        compare,
+        guard,
+        actions_high,
+        scale,
+        actions_low,
+        object_arg,
+        target,
+        data_arg,
+        counter,
+        call,
+    ] = std::array::from_fn(|_| words.next().unwrap());
+    let rows = rs(rows_high);
+    let actions = rs(actions_high);
+    let entries = usize::from(compare as u16);
+    let object = ra(state);
+    let event = ra(event_byte);
+    let row_reg = rs(row);
+    let event_index = ra(event_offset);
+    let pair_reg = rs(pair);
+    let target_reg = rs(target);
+    // Each two-byte state row entry stores an action index and the next state.
+    // The guest checks the sentinel before indexing the separate callback array.
+    if state >> 26 != 34
+        || rows_high >> 26 != 15
+        || ra(rows_high) != 0
+        || rows == 0
+        || rows == rs(state)
+        || rows == event
+        || rows == rs(event_byte)
+        || rows_low >> 16 != (14 << 10) | (rows << 5) | rows
+        || event_byte >> 26 != 21
+        || event_byte & 0x7ff != 0x63e
+        || state_index != (14 << 26) | (rs(state) << 16) | 0xffff
+        || rs(state) == 0
+        || rs(state) == rs(event_byte)
+        || rs(event_byte) == 0
+        || row_offset != 0x5400_103a
+        || event_offset >> 26 != 21
+        || event_offset & 0x7ff != 0x03c
+        || rb(event_offset) != 1
+        || rs(event_offset) != event
+        || event_index == 0
+        || event_index == rows
+        || row_reg == 0
+        || row_reg == event_index
+        || row != (31 << 26) | (row_reg << 21) | (rows << 16) | (23 << 1)
+        || pair
+            != (31 << 26) | (pair_reg << 21) | (row_reg << 16) | (event_index << 11) | (266 << 1)
+        || pair_reg == 0
+        || pair_reg == object
+        || pair_reg == row_reg
+        || pair_reg == event_index
+        || next_state != 0x8800_0001 | (pair_reg << 16)
+        || store != (38 << 26) | (object << 16) | u32::from(state as u16)
+        || object == 0
+        || object == rs(state)
+        || object == rows
+        || object == event
+        || object == row_reg
+        || object == event_index
+        || action != (31 << 26) | (row_reg << 16) | (event_index << 11) | (87 << 1)
+        || compare != 0x2800_0000 | entries as u32
+        || !(1..=255).contains(&entries)
+        || guard != 0x4182_0024
+        || actions_high >> 26 != 15
+        || ra(actions_high) != 0
+        || actions == 0
+        || actions == object
+        || scale != 0x5400_15ba
+        || actions_low >> 16 != (14 << 10) | (actions << 5) | actions
+        || object_arg != (31 << 26) | (object << 21) | (3 << 16) | (object << 11) | (444 << 1)
+        || actions == 3
+        || target != (31 << 26) | (target_reg << 21) | (actions << 16) | (23 << 1)
+        || data_arg >> 26 != 31
+        || data_arg & 0x7ff != 444 << 1
+        || rs(data_arg) != rb(data_arg)
+        || ra(data_arg) == target_reg
+        || counter != 0x7c09_03a6 | (target_reg << 21)
+        || call != 0x4e80_0421
+    {
+        return None;
+    }
+
+    let row_pointers = (rows_high << 16).wrapping_add_signed(i32::from(rows_low as i16));
+    let table = (actions_high << 16).wrapping_add_signed(i32::from(actions_low as i16));
+    let rows_start = table.checked_add(entries as u32 * 4)?;
+    if row_pointers & 3 != 0 {
+        return None;
+    }
+    let first_pointers = dol.data_range(row_pointers, 8).ok()?;
+    let row_len = word(&first_pointers[4..]).checked_sub(rows_start)?;
+    let bytes = row_pointers.checked_sub(rows_start)?;
+    if word(&first_pointers[..4]) != rows_start
+        || row_len == 0
+        || row_len > 512
+        || row_len % 2 != 0
+        || bytes % row_len != 0
+    {
+        return None;
+    }
+    let state_count = bytes / row_len;
+    if !(2..=255).contains(&state_count) {
+        return None;
+    }
+    let pointers = dol
+        .data_range(row_pointers, state_count as usize * 4)
+        .ok()?;
+    let state_rows = dol.data_range(rows_start, bytes as usize).ok()?;
+    if pointers
+        .chunks_exact(4)
+        .enumerate()
+        .any(|(index, pointer)| word(pointer) != rows_start + index as u32 * row_len)
+        || state_rows.chunks_exact(2).any(|pair| {
+            usize::from(pair[0]) > entries || !(1..=state_count).contains(&u32::from(pair[1]))
+        })
+    {
+        return None;
+    }
+    absolute_entries(dol, table, entries)
 }
 
 fn masked_byte_call_targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
@@ -661,6 +799,59 @@ mod tests {
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
         let bytes = image(&words, &[entries[0], entries[1], 0x0301_0202]);
         assert_eq!(targets(&Dol::parse(&bytes).unwrap(), branch), None);
+    }
+
+    #[test]
+    fn discovers_callbacks_from_validated_state_action_rows() {
+        let words = [
+            0x889b_001c,
+            0x3c60_8002,
+            0x3863_8050,
+            0x579c_063e,
+            0x3804_ffff,
+            0x5400_103a,
+            0x5784_083c,
+            0x7ca3_002e,
+            0x7c65_2214,
+            0x8803_0001,
+            0x981b_001c,
+            0x7c05_20ae,
+            0x2800_0002,
+            0x4182_0024,
+            0x3c80_8002,
+            0x5400_15ba,
+            0x3884_8040,
+            0x7f63_db78,
+            0x7d84_002e,
+            0x7fa4_eb78,
+            0x7d89_03a6,
+            0x4e80_0421,
+            0x4e80_0020,
+            0x4e80_0020,
+            0x4e80_0020,
+        ];
+        let action_entries = [TEXT + 92, TEXT + 96];
+        let mut table = [
+            action_entries[0],
+            action_entries[1],
+            0x0002_0201,
+            0x0101_0002,
+            TABLE + 8,
+            TABLE + 12,
+        ];
+        let bytes = image(&words, &table);
+        let dol = Dol::parse(&bytes).unwrap();
+        assert_eq!(targets(&dol, TEXT + 84), Some(action_entries.to_vec()));
+        let translated = crate::translate_dol(&dol, &[]).unwrap();
+        assert!(translated.contains("0x8000405c =>"));
+        assert!(translated.contains("0x80004060 =>"));
+
+        for (slot, bad_word) in [(2, 0x0302_0201), (3, 0x0100_0002), (4, TABLE + 12)] {
+            let original = std::mem::replace(&mut table[slot], bad_word);
+            let bytes = image(&words, &table);
+            assert_eq!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 84), None);
+            table[slot] = original;
+        }
     }
 
     #[test]

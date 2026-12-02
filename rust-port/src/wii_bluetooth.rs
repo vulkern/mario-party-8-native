@@ -24,7 +24,10 @@ use l2cap::{CONTROL_CID, HidChannels, INTERRUPT_CID, OutgoingSignal, SIGNALING_C
 const RESET: u16 = 0x0c03;
 const DISCONNECT: u16 = 0x0406;
 const ACCEPT_CONNECTION: u16 = 0x0409;
+const LINK_KEY_REQUEST_REPLY: u16 = 0x040b;
+const LINK_KEY_REQUEST_NEGATIVE_REPLY: u16 = 0x040c;
 const CHANGE_CONNECTION_PACKET_TYPE: u16 = 0x040f;
+const AUTHENTICATION_REQUESTED: u16 = 0x0411;
 const REMOTE_NAME_REQUEST: u16 = 0x0419;
 const READ_REMOTE_FEATURES: u16 = 0x041b;
 const READ_REMOTE_VERSION: u16 = 0x041d;
@@ -61,16 +64,20 @@ const COMMAND_STATUS: u8 = 0x0f;
 const CONNECTION_COMPLETE: u8 = 0x03;
 const CONNECTION_REQUEST: u8 = 0x04;
 const DISCONNECTION_COMPLETE: u8 = 0x05;
+const AUTHENTICATION_COMPLETE: u8 = 0x06;
 const REMOTE_NAME_COMPLETE: u8 = 0x07;
 const REMOTE_FEATURES_COMPLETE: u8 = 0x0b;
 const REMOTE_VERSION_COMPLETE: u8 = 0x0c;
 const NUMBER_OF_COMPLETED_PACKETS: u8 = 0x13;
 const RETURN_LINK_KEYS: u8 = 0x15;
+const LINK_KEY_REQUEST: u8 = 0x17;
 const CLOCK_OFFSET_COMPLETE: u8 = 0x1c;
 const CONNECTION_PACKET_TYPE_CHANGED: u8 = 0x1d;
 const SUCCESS: u8 = 0;
 const UNKNOWN_COMMAND: u8 = 0x01;
 const UNKNOWN_CONNECTION: u8 = 0x02;
+const AUTHENTICATION_FAILURE: u8 = 0x05;
+const PIN_OR_KEY_MISSING: u8 = 0x06;
 const MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 const COMMAND_DISALLOWED: u8 = 0x0c;
 const UNSUPPORTED_PARAMETER: u8 = 0x11;
@@ -209,6 +216,7 @@ pub(crate) struct EventBufferTooSmall {
 enum EventKind {
     CommandResponse,
     RemoteOffer(usize),
+    KeyRequest(usize),
     ConnectionOpened,
     Other,
 }
@@ -265,12 +273,21 @@ enum RemoteLink {
     GuestDisconnected,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LinkAuthentication {
+    #[default]
+    Idle,
+    RequestQueued,
+    AwaitingReply,
+}
+
 #[derive(Clone, Copy)]
 struct LinkData {
     policy: u16,
     packet_types: u16,
     supervision_timeout: u16,
     local_peripheral: bool,
+    authentication: LinkAuthentication,
     hid_channels: HidChannels,
 }
 
@@ -281,6 +298,7 @@ impl Default for LinkData {
             packet_types: 0,
             supervision_timeout: DEFAULT_LINK_SUPERVISION_TIMEOUT,
             local_peripheral: false,
+            authentication: LinkAuthentication::Idle,
             hid_channels: HidChannels::default(),
         }
     }
@@ -453,6 +471,18 @@ impl WiiBluetooth {
             DISCONNECT => self.disconnect(parameters),
             ACCEPT_CONNECTION => self.accept_connection(parameters),
             CHANGE_CONNECTION_PACKET_TYPE => self.change_packet_type(parameters),
+            AUTHENTICATION_REQUESTED => {
+                let result = self.request_authentication(parameters);
+                let status = result.as_ref().err().copied().unwrap_or(SUCCESS);
+                self.events
+                    .push_back(HciEvent::command_status(opcode, status));
+                if let Ok(event) = result {
+                    self.events.push_back(event);
+                }
+            }
+            LINK_KEY_REQUEST_REPLY | LINK_KEY_REQUEST_NEGATIVE_REPLY => {
+                self.link_key_reply(opcode, parameters);
+            }
             READ_LINK_SUPERVISION_TIMEOUT | WRITE_LINK_SUPERVISION_TIMEOUT => {
                 let event = self.link_supervision_timeout(opcode, parameters);
                 self.events.push_back(event);
@@ -632,15 +662,7 @@ impl WiiBluetooth {
             }
             let start = 1 + count * LINK_KEY_RECORD_LEN;
             returned[start..start + 6].copy_from_slice(&identity.address);
-            // Keep each virtual peer's seed stable across HCI resets so the
-            // guest can restore its paired slots.
-            let mut key = [
-                0x98, 0xf6, 0x54, 0x1b, 0x59, 0xc7, 0x5d, 0x72, 0x40, 0xe3, 0x3c, 0xa6, 0x31, 0xf5,
-                0x84, 0x0a,
-            ];
-            for (byte, address_byte) in key.iter_mut().zip(identity.address) {
-                *byte ^= address_byte;
-            }
+            let key = virtual_link_key(identity.address);
             returned[start + 6..start + LINK_KEY_RECORD_LEN].copy_from_slice(&key);
             count += 1;
         }
@@ -664,6 +686,86 @@ impl WiiBluetooth {
     fn lookup_link(&self, handle: u16) -> Option<usize> {
         let slot = usize::from(handle.checked_sub(FIRST_REMOTE_HANDLE)?);
         (self.links.get(slot) == Some(&RemoteLink::Connected)).then_some(slot)
+    }
+
+    fn request_authentication(&mut self, parameters: &[u8]) -> Result<HciEvent, u8> {
+        let [low, high] = *parameters else {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        };
+        let handle = u16::from_le_bytes([low, high]);
+        if handle > 0x0eff {
+            return Err(INVALID_COMMAND_PARAMETERS);
+        }
+        let slot = self.lookup_link(handle).ok_or(UNKNOWN_CONNECTION)?;
+        let identity = self.remotes.identity(slot).ok_or(UNKNOWN_CONNECTION)?;
+        let auth = &mut self.link_data[slot].authentication;
+        if *auth != LinkAuthentication::Idle {
+            return Err(COMMAND_DISALLOWED);
+        }
+        *auth = LinkAuthentication::RequestQueued;
+        Ok(HciEvent::from_payload(
+            LINK_KEY_REQUEST,
+            &identity.address,
+            EventKind::KeyRequest(slot),
+        ))
+    }
+
+    fn link_key_reply(&mut self, opcode: u16, parameters: &[u8]) {
+        let (address, status, result) = match parameters.split_first_chunk::<6>() {
+            Some((address, key)) => {
+                let result = self.finish_authentication(opcode, *address, key);
+                (
+                    *address,
+                    result.as_ref().err().copied().unwrap_or(SUCCESS),
+                    result.ok(),
+                )
+            }
+            None => ([0; 6], INVALID_COMMAND_PARAMETERS, None),
+        };
+        self.events
+            .push_back(HciEvent::complete(opcode, status, &address));
+        if let Some(event) = result {
+            self.events.push_back(event);
+        }
+    }
+
+    fn finish_authentication(
+        &mut self,
+        opcode: u16,
+        address: [u8; 6],
+        key: &[u8],
+    ) -> Result<HciEvent, u8> {
+        let status = match (opcode, key.len()) {
+            (LINK_KEY_REQUEST_REPLY, LINK_KEY_LEN) if key == virtual_link_key(address) => SUCCESS,
+            (LINK_KEY_REQUEST_REPLY, LINK_KEY_LEN) => AUTHENTICATION_FAILURE,
+            // Opted-in virtual peers are pre-paired. Without a stored key the
+            // exchange fails; the adapter cannot pair a new peer over the air.
+            (LINK_KEY_REQUEST_NEGATIVE_REPLY, 0) => PIN_OR_KEY_MISSING,
+            _ => return Err(INVALID_COMMAND_PARAMETERS),
+        };
+        let slot = self
+            .links
+            .iter()
+            .enumerate()
+            .position(|(slot, link)| {
+                *link == RemoteLink::Connected
+                    && self
+                        .remotes
+                        .identity(slot)
+                        .is_some_and(|remote| remote.address == address)
+            })
+            .ok_or(UNKNOWN_CONNECTION)?;
+        let auth = &mut self.link_data[slot].authentication;
+        if *auth != LinkAuthentication::AwaitingReply {
+            return Err(COMMAND_DISALLOWED);
+        }
+        *auth = LinkAuthentication::Idle;
+        let [low, high] = remote_handle(slot).to_le_bytes();
+        Ok(HciEvent::from_payload(
+            AUTHENTICATION_COMPLETE,
+            &[status, low, high],
+            EventKind::Other,
+        ))
     }
 
     fn change_packet_type(&mut self, parameters: &[u8]) {
@@ -782,6 +884,8 @@ impl WiiBluetooth {
 
     fn clear_link_transport(&mut self, slot: usize) {
         self.link_data[slot] = LinkData::default();
+        self.events
+            .retain(|event| !matches!(event.kind, EventKind::KeyRequest(owner) if owner == slot));
         self.acl_outgoing.retain(|(owner, _)| *owner != slot);
         self.active_hid &= !(1 << slot);
         self.hid[slot] = HidRemote::default();
@@ -1116,6 +1220,9 @@ impl WiiBluetooth {
         match event.kind {
             EventKind::CommandResponse => self.command_pending = false,
             EventKind::RemoteOffer(slot) => self.links[slot] = RemoteLink::AwaitingAccept,
+            EventKind::KeyRequest(slot) => {
+                self.link_data[slot].authentication = LinkAuthentication::AwaitingReply;
+            }
             EventKind::ConnectionOpened => {
                 self.diagnostics.opened_links = self.diagnostics.opened_links.saturating_add(1);
             }
@@ -1129,6 +1236,19 @@ impl WiiBluetooth {
 
 fn remote_handle(slot: usize) -> u16 {
     FIRST_REMOTE_HANDLE + slot as u16
+}
+
+fn virtual_link_key(address: [u8; 6]) -> [u8; LINK_KEY_LEN] {
+    // Keep each virtual peer's seed stable across HCI resets so the guest
+    // and peer use the same key when restoring a paired slot.
+    let mut key = [
+        0x98, 0xf6, 0x54, 0x1b, 0x59, 0xc7, 0x5d, 0x72, 0x40, 0xe3, 0x3c, 0xa6, 0x31, 0xf5, 0x84,
+        0x0a,
+    ];
+    for (byte, address_byte) in key.iter_mut().zip(address) {
+        *byte ^= address_byte;
+    }
+    key
 }
 
 fn hid_transaction(frame: &HidFrame) -> Option<u8> {
@@ -1178,6 +1298,112 @@ mod tests {
         expect_next_event(adapter, bytes);
         let mut output = [0; MAX_EVENT_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn authentication_uses_the_stored_key_for_the_connected_peer() {
+        let mut adapter = WiiBluetooth::default();
+        assert!(adapter.set_remote_enabled(0, true));
+        assert!(adapter.set_remote_enabled(1, true));
+        for (command, event) in [
+            (&[0x11, 4, 1, 0][..], [0x0f, 4, 0x12, 1, 0x11, 4]),
+            (&[0x11, 4, 2, 0, 0x0f], [0x0f, 4, 0x12, 1, 0x11, 4]),
+            (&[0x11, 4, 2, 0, 1], [0x0f, 4, 2, 1, 0x11, 4]),
+        ] {
+            assert_eq!(adapter.submit_command(command), Ok(()));
+            expect_event(&mut adapter, &event);
+        }
+
+        let address = [1, 0, 0x1f, 0x19, 0, 0];
+        assert_eq!(
+            adapter.submit_command(&[0x0d, 0x0c, 7, 1, 0, 0x1f, 0x19, 0, 0, 0]),
+            Ok(())
+        );
+        let mut key_event = [0; 25];
+        assert_eq!(
+            adapter.read_event(&mut key_event),
+            Ok(Some(key_event.len()))
+        );
+        assert_eq!(&key_event[..3], &[0x15, 23, 1]);
+        assert_eq!(&key_event[3..9], &address);
+        expect_event(&mut adapter, &[0x0e, 8, 1, 0x0d, 0x0c, 0, 4, 0, 1, 0]);
+
+        adapter.links[0] = RemoteLink::Connected;
+        adapter.links[1] = RemoteLink::Connected;
+        let request = [0x11, 4, 2, 0, 1];
+        let reply_header = [0x0b, 4, 22, 1, 0, 0x1f, 0x19, 0, 0];
+        let mut reply = [0; 25];
+        reply[..9].copy_from_slice(&reply_header);
+        reply[9..].copy_from_slice(&key_event[9..]);
+        let complete = [0x0e, 10, 1, 0x0b, 4, 0, 1, 0, 0x1f, 0x19, 0, 0];
+        let mut disallowed = complete;
+        disallowed[5] = COMMAND_DISALLOWED;
+
+        assert_eq!(adapter.submit_command(&request), Ok(()));
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 0x11, 4]);
+        assert_eq!(
+            adapter.read_event(&mut [0; 7]),
+            Err(EventBufferTooSmall { required: 8 })
+        );
+        assert_eq!(adapter.submit_command(&reply), Ok(()));
+        expect_next_event(&mut adapter, &[0x17, 6, 1, 0, 0x1f, 0x19, 0, 0]);
+        expect_event(&mut adapter, &disallowed);
+        assert_eq!(adapter.submit_command(&request), Ok(()));
+        expect_event(&mut adapter, &[0x0f, 4, 0x0c, 1, 0x11, 4]);
+        assert_eq!(
+            adapter.submit_command(&[0x0b, 4, 6, 1, 0, 0x1f, 0x19, 0, 0]),
+            Ok(())
+        );
+        expect_event(
+            &mut adapter,
+            &[0x0e, 10, 1, 0x0b, 4, 0x12, 1, 0, 0x1f, 0x19, 0, 0],
+        );
+        assert_eq!(
+            adapter.submit_command(&[0x0c, 4, 6, 1, 0, 0x1f, 0x19, 0, 1]),
+            Ok(())
+        );
+        expect_event(
+            &mut adapter,
+            &[0x0e, 10, 1, 0x0c, 4, 0x0c, 1, 0, 0x1f, 0x19, 0, 1],
+        );
+        assert_eq!(adapter.submit_command(&reply), Ok(()));
+        expect_next_event(&mut adapter, &complete);
+        expect_event(&mut adapter, &[0x06, 3, 0, 0, 1]);
+        assert_eq!(adapter.submit_command(&reply), Ok(()));
+        expect_event(&mut adapter, &disallowed);
+    }
+
+    #[test]
+    fn authentication_failures_and_disconnect_release_the_request() {
+        let mut adapter = WiiBluetooth::default();
+        assert!(adapter.set_remote_enabled(0, true));
+        adapter.links[0] = RemoteLink::Connected;
+        let request = [0x11, 4, 2, 0, 1];
+        let negative = [0x0c, 4, 6, 1, 0, 0x1f, 0x19, 0, 0];
+        let mut wrong_key = [0; 25];
+        wrong_key[..9].copy_from_slice(&[0x0b, 4, 22, 1, 0, 0x1f, 0x19, 0, 0]);
+        for (reply, auth_status) in [(&wrong_key[..], 0x05), (&negative[..], 0x06)] {
+            assert_eq!(adapter.submit_command(&request), Ok(()));
+            expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 0x11, 4]);
+            expect_event(&mut adapter, &[0x17, 6, 1, 0, 0x1f, 0x19, 0, 0]);
+            assert_eq!(adapter.submit_command(reply), Ok(()));
+            expect_next_event(
+                &mut adapter,
+                &[0x0e, 10, 1, reply[0], 4, 0, 1, 0, 0x1f, 0x19, 0, 0],
+            );
+            expect_event(&mut adapter, &[0x06, 3, auth_status, 0, 1]);
+        }
+
+        assert_eq!(adapter.submit_command(&request), Ok(()));
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 0x11, 4]);
+        assert_eq!(adapter.submit_command(&[6, 4, 3, 0, 1, 0x13]), Ok(()));
+        expect_next_event(&mut adapter, &[0x0f, 4, 0, 1, 6, 4]);
+        expect_event(&mut adapter, &[0x05, 4, 0, 0, 1, 0x16]);
+        assert_eq!(adapter.submit_command(&negative), Ok(()));
+        expect_event(
+            &mut adapter,
+            &[0x0e, 10, 1, 0x0c, 4, 2, 1, 0, 0x1f, 0x19, 0, 0],
+        );
     }
 
     #[test]
