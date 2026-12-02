@@ -11,6 +11,7 @@ use crate::command_processor::CommandProcessor;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
+pub use crate::dsp_core::DspFault;
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::gx_commands::GxCommands;
@@ -412,6 +413,18 @@ impl BootMachine {
         self.dsp.mailbox.pending_upload()
     }
 
+    pub fn advance_dsp(&mut self, cycles: u8) {
+        self.dsp.advance(&self.ram, cycles);
+    }
+
+    pub fn dsp_fault(&self) -> Option<DspFault> {
+        self.dsp.fault
+    }
+
+    pub fn dsp_program_counter(&self) -> Option<u16> {
+        self.dsp.program_counter()
+    }
+
     /// Install locally provided, encoded fonts for the Wii firmware's EXI address ranges.
     pub fn install_exi_fonts(&mut self, japanese: Vec<u8>, western: Vec<u8>) -> bool {
         self.exi.install_fonts(japanese, western)
@@ -736,6 +749,62 @@ mod tests {
         assert!(machine.write(control, 2, 0x0801));
         assert_eq!(machine.pending_dsp_upload(), None);
         assert_eq!(machine.read(from_dsp, 4), Some(0x8071_feed));
+    }
+
+    #[test]
+    fn executes_uploaded_dsp_code_and_delivers_its_mail_interrupt() {
+        let mut machine = BootMachine::default();
+        let to_dsp = 0xcc00_5000;
+        let from_dsp = to_dsp + 4;
+        let control = to_dsp + 0xa;
+        assert!(machine.write(PI_MASK, 4, PI_DSP));
+        assert!(machine.write(control, 2, 0x0900));
+        assert_eq!(machine.read(from_dsp, 4), Some(0x8071_feed));
+
+        let source = 0x8000_4000;
+        let program: [u16; 14] = [
+            0x0092, 0x00ff, // LRI CR, 0xff
+            0x16fc, 0x1234, // SI DMBH, 0x1234
+            0x16fd, 0x5678, // SI DMBL, 0x5678
+            0x16fb, 0x0001, // SI DIRQ, 1
+            0x26ff, // LRS AC0.M, CMBL (consume the CPU mail)
+            0x2efd, // SRS DMBL, AC0.M
+            0x16fb, 0x0001, // SI DIRQ, 1
+            0x0021, // HALT
+            0x0000,
+        ];
+        for (index, word) in program.into_iter().enumerate() {
+            assert!(
+                machine
+                    .ram
+                    .write(source + index as u32 * 2, 2, u32::from(word))
+            );
+        }
+        for mail in [
+            0x80f3_a001,
+            source,
+            0x80f3_a002,
+            28,
+            0x80f3_c002,
+            0x0100,
+            0x80f3_d001,
+            0x0100,
+        ] {
+            assert!(machine.write(to_dsp, 4, mail));
+        }
+        assert_eq!(machine.read(from_dsp, 4).unwrap() >> 31, 0);
+        machine.advance_dsp(4);
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(machine.read(from_dsp, 4), Some(0x9234_5678));
+        assert!(machine.write(control, 2, 0x0980));
+        assert!(!machine.external_interrupt_pending());
+        assert!(machine.write(to_dsp, 4, 0x0123_cafe));
+        machine.advance_dsp(8);
+        assert_eq!(machine.read(to_dsp, 4), Some(0x0123_cafe));
+        assert_eq!(machine.read(from_dsp, 4), Some(0x9234_cafe));
+        assert!(machine.external_interrupt_pending());
+        assert_eq!(machine.dsp_program_counter(), Some(0x10c));
+        assert_eq!(machine.dsp_fault(), None);
     }
 
     #[test]

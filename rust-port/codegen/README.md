@@ -104,13 +104,16 @@ installed exception vectors from guest RAM and supports return through
 The Memory Interface exposes its 16-bit registers and aligned word pairs.
 Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.
-The DSP mailboxes expose the boot ROM and initialization replies, consume
-mail on low-half reads, and record a program upload for the DSP core.
+The DSP mailboxes expose the boot ROM and initialization replies and consume
+mail on low-half reads. The boot probe loads uploaded programs into DSP
+instruction RAM and schedules the Rust DSP core. The core can execute the
+initial mailbox handshake and reports the first unsupported instruction or
+memory access.
 The DSP accelerator can transfer aligned buffers between MEM1 and MEM2
 and raises its completion interrupt after the copy.
 The Audio Interface exposes its sample counter, volume and timing interrupt.
 DSP audio DMA exposes its aligned source, transfer length, block countdown and
-reload interrupts. Execution of uploaded DSP programs and sound output are pending.
+reload interrupts. Full DSP instruction coverage and sound output are pending.
 The EXI controller executes immediate and RAM DMA transfers for the RTC and
 in-memory SRAM and signals transfer completion. It implements the Wii debug
 UART initialization and captures up to 4096 recent guest serial bytes. The probe can serve locally

@@ -97,6 +97,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     for count in 0..limit {
+        if count % 64 == 0 {
+            bus.0.advance_dsp(8);
+        }
         let start_pc = state.pc;
         let start_code = bus.code_address(start_pc, state.instruction_relocation_enabled());
         let start_in_vector = state
@@ -169,6 +172,11 @@ fn report_devices(bus: &mut System) {
             "DSP program pending: {} bytes from {:#010x} to DSP {:#06x}, entry {:#06x}",
             upload.length, upload.source, upload.destination, upload.entry
         );
+    }
+    if let Some(fault) = bus.0.dsp_fault() {
+        println!("DSP stopped: {fault}");
+    } else if let Some(pc) = bus.0.dsp_program_counter() {
+        println!("DSP PC {pc:#06x}");
     }
     let output = bus.0.take_debug_uart_output();
     if !output.is_empty() {

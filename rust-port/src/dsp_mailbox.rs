@@ -26,6 +26,7 @@ enum Program {
     Rom,
     Init,
     AwaitingExecution,
+    Running,
 }
 
 pub(crate) struct DspMailbox {
@@ -62,6 +63,39 @@ impl DspMailbox {
         matches!(self.program, Program::AwaitingExecution).then_some(self.upload)
     }
 
+    pub(crate) fn start_program(&mut self) {
+        self.program = Program::Running;
+        self.to_dsp &= !FULL;
+        self.from_dsp = 0;
+    }
+
+    pub(crate) fn dsp_read(&mut self, register: u8) -> u16 {
+        let mail = if register < 0xfe {
+            &mut self.from_dsp
+        } else {
+            &mut self.to_dsp
+        };
+        if register & 1 == 0 {
+            return (*mail >> 16) as u16;
+        }
+        let value = *mail as u16;
+        *mail &= !FULL;
+        value
+    }
+
+    pub(crate) fn dsp_write(&mut self, register: u8, value: u16) {
+        let mail = if register < 0xfe {
+            &mut self.from_dsp
+        } else {
+            &mut self.to_dsp
+        };
+        if register & 1 == 0 {
+            *mail = (*mail & 0xffff) | (u32::from(value & 0x7fff) << 16);
+        } else {
+            *mail = (*mail & 0xffff_0000) | u32::from(value) | FULL;
+        }
+    }
+
     pub(crate) fn read(&mut self, address: u32, bytes: u8, halted: bool) -> Option<u32> {
         match (address, bytes) {
             (TO_DSP, 4) => Some(self.to_dsp),
@@ -88,7 +122,10 @@ impl DspMailbox {
     pub(crate) fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool {
         match (address, bytes) {
             (TO_DSP, 2) => {
-                self.to_dsp = (value << 16) | (self.to_dsp & 0xffff);
+                self.to_dsp = ((value & 0x7fff) << 16) | (self.to_dsp & 0xffff);
+                if !matches!(self.program, Program::Running) {
+                    self.to_dsp |= (value & 0x8000) << 16;
+                }
                 return true;
             }
             (TO_DSP, 4) => self.to_dsp = value,
@@ -102,7 +139,7 @@ impl DspMailbox {
                 self.to_dsp &= !FULL;
             }
             Program::Init => self.to_dsp &= !FULL,
-            Program::AwaitingExecution => self.to_dsp |= FULL,
+            Program::AwaitingExecution | Program::Running => self.to_dsp |= FULL,
         }
         true
     }

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::dsp_mailbox::DspMailbox;
+use crate::{
+    dsp_core::{DspCore, DspFault},
+    dsp_mailbox::DspMailbox,
+    memory::WiiRam,
+};
 
 pub(crate) const RESET: u16 = 0x0001;
 const ASSERT_INTERRUPT: u16 = 0x0002;
@@ -22,6 +26,8 @@ pub enum DspInterrupt {
 
 pub(crate) struct DspControl {
     pub(crate) mailbox: DspMailbox,
+    core: Option<DspCore>,
+    pub(crate) fault: Option<DspFault>,
     configuration: u16,
     flags: u16,
     init_started: Option<u64>,
@@ -31,6 +37,8 @@ impl Default for DspControl {
     fn default() -> Self {
         Self {
             mailbox: DspMailbox::default(),
+            core: None,
+            fault: None,
             configuration: HALT | INIT,
             flags: 0,
             init_started: None,
@@ -56,12 +64,54 @@ impl DspControl {
             self.mailbox.start_init();
             self.init_started = Some(now);
         }
+        if value & RESET != 0 || start_init {
+            self.core = None;
+            self.fault = None;
+        }
         self.configuration = value & (ASSERT_INTERRUPT | HALT | INIT | ENABLES);
         self.flags &= !value;
     }
 
     pub(crate) fn halted(&self) -> bool {
         self.configuration & HALT != 0
+    }
+
+    pub(crate) fn advance(&mut self, ram: &WiiRam, cycles: u8) {
+        if self.halted() || cycles == 0 || self.fault.is_some() {
+            return;
+        }
+        if let Some(upload) = self.mailbox.pending_upload() {
+            match DspCore::load(upload, ram) {
+                Ok(core) => {
+                    self.core = Some(core);
+                    self.mailbox.start_program();
+                }
+                Err(error) => {
+                    self.fault = Some(error);
+                    return;
+                }
+            }
+        }
+        let Some(core) = &mut self.core else {
+            return;
+        };
+        for _ in 0..cycles {
+            if core.halted {
+                break;
+            }
+            if let Err(error) = core.step(&mut self.mailbox) {
+                self.fault = Some(error);
+                break;
+            }
+        }
+        let interrupt = std::mem::take(&mut core.interrupt);
+        if interrupt {
+            self.signal(DspInterrupt::Mailbox);
+        }
+    }
+
+    pub(crate) fn program_counter(&self) -> Option<u16> {
+        self.core.as_ref().map(|core| core.pc)
     }
 
     pub(crate) fn signal(&mut self, source: DspInterrupt) {

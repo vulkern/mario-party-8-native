@@ -8,6 +8,7 @@ mod boot_ffi;
 mod command_processor;
 mod disc_interface;
 mod dsp_control;
+mod dsp_core;
 mod dsp_mailbox;
 mod exi;
 mod ffi;
