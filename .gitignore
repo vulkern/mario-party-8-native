@@ -12,6 +12,7 @@ recompdata/
 settings.json
 dist/
 /LauncherNative.exe
+/wii-banner-art.exe
 /SDL3.dll
 /libc++.dll
 /libiconv-2.dll

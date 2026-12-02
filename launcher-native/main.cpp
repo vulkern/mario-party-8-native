@@ -14,10 +14,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -39,6 +41,8 @@ constexpr std::array windowFilters{"linear", "nearest"};
 constexpr std::array windowFilterLabels{"Smooth", "Nearest-neighbor"};
 constexpr std::array windowAspects{"original", "stretch"};
 constexpr std::array windowAspectLabels{"Original Wii aspect", "Stretch to fill"};
+constexpr std::array runtimeValues{"standard", "rust", "pal60"};
+constexpr std::array runtimeLabels{"C runtime", "Rust hybrid (experimental)", "Rust hybrid PAL60 (experimental)"};
 enum BuildStep { Tools, Disc, Host, Translate, Compile, Package, Install, Verify, BuildComplete };
 constexpr std::array buildSteps{
     "Check build tools", "Extract and verify the Wii disc", "Build the Windows runtime",
@@ -156,6 +160,49 @@ bool start(const fs::path& root, std::wstring args, DWORD flags, Child& child, c
     return true;
 }
 
+SDL_Texture* loadBanner(SDL_Renderer* renderer, const fs::path& root) {
+    const auto cache = root / "build/launcher-art/RM8P01.bmp";
+    const auto extractor = root / "wii-banner-art.exe";
+    std::error_code error;
+    if (!fs::is_regular_file(cache, error) && fs::is_regular_file(extractor, error)) {
+        const auto extracted = root / "build/runtime/recomp/build-RM8P01";
+        for (fs::directory_iterator dir(extracted, error), end; !error && dir != end; dir.increment(error)) {
+            if (!dir->path().filename().native().starts_with(L"disc-")) continue;
+            std::array<char, 8> header{};
+            std::ifstream discHeader(dir->path() / "disc/header.bin", std::ios::binary);
+            if (!discHeader.read(header.data(), header.size()) ||
+                std::string_view(header.data(), 6) != "RM8P01" || header[7] != 1) continue;
+            const auto source = dir->path() / "files/opening.bnr";
+            if (!fs::is_regular_file(source, error)) { error.clear(); continue; }
+            fs::create_directories(cache.parent_path(), error);
+            if (error) break;
+            const auto temp = cache.parent_path() / (L"banner-" + std::to_wstring(GetCurrentProcessId()) + L".bmp");
+            std::wstring command = quoted(extractor) + L" " + quoted(source) + L" " + quoted(temp);
+            STARTUPINFOW startup{};
+            startup.cb = sizeof startup;
+            PROCESS_INFORMATION info{};
+            if (!CreateProcessW(extractor.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                nullptr, root.c_str(), &startup, &info)) break;
+            CloseHandle(info.hThread);
+            DWORD exitCode = 1;
+            if (WaitForSingleObject(info.hProcess, 1500) == WAIT_OBJECT_0) {
+                GetExitCodeProcess(info.hProcess, &exitCode);
+            } else {
+                TerminateProcess(info.hProcess, 1);
+            }
+            CloseHandle(info.hProcess);
+            if (exitCode == 0) MoveFileExW(temp.c_str(), cache.c_str(), MOVEFILE_REPLACE_EXISTING);
+            fs::remove(temp, error);
+            if (exitCode == 0) break;
+            error.clear();
+        }
+    }
+    SDL_Surface* image = SDL_LoadBMP(utf8(cache).c_str());
+    SDL_Texture* texture = image ? SDL_CreateTextureFromSurface(renderer, image) : nullptr;
+    SDL_DestroySurface(image);
+    return texture;
+}
+
 void open(const fs::path& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
 bool logInUse(const fs::path& path) {
@@ -223,35 +270,32 @@ bool shortcut(const char* id, Icon icon, const char* title, const char* detail, 
     return pressed;
 }
 
-void hero(SDL_Texture* photo, ImFont* headline, bool ready) {
+void artwork(ImDrawList* draw, SDL_Texture* texture, ImVec2 start, ImVec2 end) {
+    float width{}, height{};
+    if (!texture || !SDL_GetTextureSize(texture, &width, &height)) return;
+    const float scale = std::min((end.x - start.x) / width, (end.y - start.y) / height);
+    const ImVec2 center{(start.x + end.x) * 0.5f, (start.y + end.y) * 0.5f};
+    const ImVec2 half{width * scale * 0.5f, height * scale * 0.5f};
+    draw->AddImage(reinterpret_cast<ImTextureID>(texture),
+                   {center.x - half.x, center.y - half.y}, {center.x + half.x, center.y + half.y});
+}
+
+void hero(SDL_Texture* banner, ImFont* headline, bool compact) {
     const float width = ImGui::GetContentRegionAvail().x;
-    const float height = Dp(312);
+    const float height = Dp(compact ? 206 : 278);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     auto* draw = ImGui::GetWindowDrawList();
     const ImVec2 end{p.x + width, p.y + height};
-    draw->AddRectFilled(p, end, ui::Col(ui::color::window), Dp(16));
-    if (photo) {
-        float photoWidth{}, photoHeight{};
-        if (SDL_GetTextureSize(photo, &photoWidth, &photoHeight)) {
-            const float scale = std::max(width / photoWidth, height / photoHeight);
-            const float cropX = width / (scale * photoWidth);
-            const float cropY = height / (scale * photoHeight);
-            draw->AddImageRounded(reinterpret_cast<ImTextureID>(photo), p, end,
-                                  {0.5f - cropX * 0.5f, 0.06f * (1.0f - cropY)},
-                                  {0.5f + cropX * 0.5f, cropY + 0.06f * (1.0f - cropY)},
-                                  IM_COL32_WHITE, Dp(16));
-            const auto ink = ui::Col(ui::color::window);
-            draw->AddRectFilledMultiColor(p, {p.x + width * 0.8f, end.y},
-                ink, ui::Col(ui::color::window, 0.04f), ui::Col(ui::color::window, 0.04f), ink);
-            draw->AddRectFilledMultiColor({p.x, p.y + height * 0.52f}, end,
-                ui::Col(ui::color::window, 0.0f), ui::Col(ui::color::window, 0.0f), ink, ink);
-        }
+    ui::FillGradient(draw, p, end, IM_COL32(53, 51, 96, 255), IM_COL32(20, 24, 49, 255), Dp(16), false);
+    if (banner) {
+        artwork(draw, banner, {p.x + Dp(34), p.y + Dp(26)}, {end.x - Dp(34), end.y - Dp(26)});
+    } else {
+        constexpr const char* title = "Mario Party 8";
+        const float size = Dp(44);
+        const auto label = headline->CalcTextSizeA(size, FLT_MAX, 0.0f, title);
+        draw->AddText(headline, size, {p.x + (width - label.x) * 0.5f, p.y + (height - label.y) * 0.5f},
+                      ui::Col(ui::color::text), title);
     }
-    const auto& fonts = ui::CurrentFonts();
-    ui::DrawLabel(draw, fonts.caption, {p.x + Dp(24), p.y + Dp(128)}, ui::Col(ui::color::accent), "WII  /  NATIVE PC");
-    draw->AddText(headline, Dp(51), {p.x + Dp(21), p.y + Dp(155)}, ui::Col(ui::color::text), "Mario Party 8");
-    ui::DrawLabel(draw, fonts.body, {p.x + Dp(24), p.y + Dp(222)}, ui::Col(ui::color::text),
-                  ready ? "Europe · PAL Rev 1" : "Select your PAL Rev 1 disc to get started");
     ImGui::Dummy({width, height});
 }
 
@@ -278,6 +322,8 @@ struct Launcher {
     bool observingBuild{};
     bool repairRequested{};
     bool gameHasPicture{};
+    bool library{};
+    bool playAfterBuild{};
     enum class Runtime { Standard, Rust, Pal60 };
     Runtime runtime = Runtime::Standard;
     bool rustReady() const {
@@ -288,13 +334,15 @@ struct Launcher {
         return rustReady() && fs::is_regular_file(root / "build/runtime/recomp/build-RM8P01/title-pal60.dll");
     }
 
-    explicit Launcher(fs::path path) : root(std::move(path)) {
+    explicit Launcher(fs::path path, bool libraryMode) : root(std::move(path)), library(libraryMode) {
+        if (library) page = 7;
         if (std::ifstream in(root / "settings.json", std::ios::binary); in) {
             try {
                 in >> settings;
                 if (!settings.is_object()) throw std::runtime_error("settings must be an object");
                 for (const char* key : {"discImage", "renderScale", "displayMode", "fullscreenMode", "windowFilter",
-                                        "windowAspect", "primaryPointer", "presentMode", "controllerAttachment"}) {
+                                        "windowAspect", "primaryPointer", "presentMode", "controllerAttachment",
+                                        "launcherRuntime"}) {
                     if (settings.contains(key) && !settings[key].is_string()) settings.erase(key);
                 }
                 for (const char* key : {"windowWidth", "windowHeight", "displayLimit", "audioVolume",
@@ -334,6 +382,13 @@ struct Launcher {
         if (runtime == Runtime::Pal60) return "Rust hybrid PAL60";
         if (runtime == Runtime::Rust) return "Rust hybrid";
         return "C runtime";
+    }
+
+    Runtime preferredRuntime() const {
+        const auto value = settings.value("launcherRuntime", "standard");
+        if (value == "pal60") return Runtime::Pal60;
+        if (value == "rust") return Runtime::Rust;
+        return Runtime::Standard;
     }
 
     bool prepareLog(const fs::path& log) {
@@ -424,6 +479,7 @@ struct Launcher {
                 buildFailed = step < BuildComplete || !ready();
                 if (buildFailed && step == BuildComplete) step = Verify;
                 status = buildFailed ? "Build stopped. Open the build log." : "Build complete.";
+                if (std::exchange(playAfterBuild, false) && !buildFailed) play(preferredRuntime());
             }
         }
         if (!child.process || WaitForSingleObject(child.process, 0) != WAIT_OBJECT_0) return;
@@ -437,6 +493,7 @@ struct Launcher {
             if (!buildFailed) step = BuildComplete;
             else if (step == BuildComplete) step = Verify;
             status = buildFailed ? "Build stopped. Check the build log." : "Build complete.";
+            if (std::exchange(playAfterBuild, false) && !buildFailed) play(preferredRuntime());
         }
         else {
             gameHasPicture = false;
@@ -445,7 +502,13 @@ struct Launcher {
     }
 
     void play(Runtime selected = Runtime::Standard) {
+        if ((selected == Runtime::Rust && !rustReady()) || (selected == Runtime::Pal60 && !pal60Ready())) {
+            status = "The selected experimental runtime is unavailable. Check Advanced.";
+            return;
+        }
         runtime = selected;
+        settings["launcherRuntime"] = selected == Runtime::Pal60 ? "pal60" :
+                                      selected == Runtime::Rust ? "rust" : "standard";
         if (!save() || !prepareLog(runtimeLog())) return;
         child.building = false;
         gameHasPicture = false;
@@ -456,7 +519,7 @@ struct Launcher {
         const wchar_t* args = selected == Runtime::Pal60 ? L" -Rust -Pal60" : selected == Runtime::Rust ? L" -Rust" : L"";
         const bool launched = start(root, L"-File " + quoted(root / "play-windows.ps1") + args,
                                     CREATE_NO_WINDOW, child, runtimeLog());
-        if (launched) page = 0;
+        if (launched) page = library ? 7 : 0;
         status = launched ? "Starting the game." : "Could not start the game.";
     }
 
@@ -494,9 +557,50 @@ struct Launcher {
         }
     }
 
-    void pageContent(SDL_Texture* photo, ImFont* headline, HWND owner) {
+    void requestPlay(HWND owner) {
+        if (ready()) {
+            play(preferredRuntime());
+            return;
+        }
+        if (!fs::is_regular_file(disc)) {
+            auto file = pickDisc(owner);
+            if (file.empty()) return;
+            disc = std::move(file);
+            settings["discImage"] = utf8(disc);
+        }
+        if (observingBuild || (child.process && child.building)) {
+            playAfterBuild = true;
+            page = 1;
+            return;
+        }
+        build();
+        playAfterBuild = child.process && child.building;
+        page = 1;
+    }
+
+    void libraryContent(SDL_Texture* banner, HWND owner, bool idle) {
+        ui::PageHeader("Library", "1 supported game");
+        const auto origin = ImGui::GetCursorScreenPos();
+        const auto size = Dp(190, 218);
+        ImGui::Dummy(size);
+        auto* draw = ImGui::GetWindowDrawList();
+        const ImVec2 end{origin.x + size.x, origin.y + size.y};
+        ui::FillGradient(draw, origin, end, IM_COL32(66, 54, 108, 255), IM_COL32(26, 31, 59, 255), Dp(13), false);
+        draw->AddRect(origin, end, ui::Col(ui::color::accent), Dp(13), 0, Dp(1.5f));
+        artwork(draw, banner, {origin.x + Dp(12), origin.y + Dp(12)}, {end.x - Dp(12), end.y - Dp(66)});
+        ui::DrawLabel(draw, ui::CurrentFonts().label, {origin.x + Dp(13), end.y - Dp(58)},
+                      ui::Col(ui::color::text), "Mario Party 8");
+        ui::DrawLabel(draw, ui::CurrentFonts().caption, {origin.x + Dp(13), end.y - Dp(31)},
+                      ui::Col(ui::color::muted), ready() ? "Ready to play" : "Disc setup");
+        if (ui::PrimaryButton("library-play", ready() ? "Play" : "Set up and play", Dp(190, 48), idle, Icon::Play)) {
+            requestPlay(owner);
+        }
+        if (ui::GhostButton("library-options", "Game settings", Dp(190, 40), true, Icon::Gear)) page = 2;
+    }
+
+    void pageContent(SDL_Texture* banner, ImFont* headline, HWND owner) {
         const bool idle = !child.process && !observingBuild;
-        if (page == 0) {
+        if (page == 0 || page == 7) {
             if (child.process && !child.building && !gameHasPicture) {
                 ui::PageHeader("Starting Mario Party 8", runtimeName());
                 ui::BeginCard("startup", "Game startup", nullptr, Icon::Play);
@@ -506,11 +610,17 @@ struct Launcher {
                 ui::EndCard();
                 return;
             }
+            if (page == 7) {
+                libraryContent(banner, owner, idle);
+                return;
+            }
             const bool installed = ready();
-            hero(photo, headline, installed);
-            const auto run = ui::SplitPrimaryButton("play", "Play", Dp(235, 52),
-                {Dp(46), Icon::Down, ImGui::IsPopupOpen("runtime-picker"), false}, idle && installed, Icon::Play);
-            if (run.button) play();
+            hero(banner, headline, !library);
+            const float segmentWidth = Dp(46);
+            const auto run = ui::SplitPrimaryButton("play", installed ? "Play" : "Set up and play",
+                {std::max(Dp(120), ImGui::GetContentRegionAvail().x - segmentWidth), Dp(48)},
+                {segmentWidth, Icon::Down, ImGui::IsPopupOpen("runtime-picker"), false}, idle, Icon::Play);
+            if (run.button) requestPlay(owner);
             if (run.segment) ImGui::OpenPopup("runtime-picker");
             if (ImGui::BeginPopup("runtime-picker")) {
                 if (ImGui::MenuItem("Play with the C runtime", nullptr, false, idle && installed)) play();
@@ -518,7 +628,6 @@ struct Launcher {
                 if (pal60Ready() && ImGui::MenuItem("Play Rust hybrid PAL60 (experimental)", nullptr, false, idle && installed)) play(Runtime::Pal60);
                 ImGui::EndPopup();
             }
-            ImGui::SameLine();
             if (ui::SecondaryButton("setup", installed ? "Game files" : "Set up game", Dp(150, 52), true, Icon::Disc)) page = 1;
             ImGui::SameLine();
             ui::Chip(installed ? "Ready to play" : "Disc required", installed ? ui::color::success : ui::color::warning,
@@ -744,6 +853,11 @@ struct Launcher {
         if (ui::SecondaryButton("rust-log", "Open Rust log", Dp(150, 40), fs::is_regular_file(rustLog), Icon::Clipboard)) open(rustLog);
         ui::EndCard();
         ui::BeginCard("rust", "Experimental Rust hybrid", "Uses a separate save and cache directory.", Icon::Sliders);
+        if (ui::BeginRows("default-runtime")) {
+            ui::Row("Preferred runtime", "Used by Play in the library and the standalone launcher.");
+            choice("##runtime", "launcherRuntime", settings, runtimeValues, runtimeLabels);
+            ui::EndRows();
+        }
         if (ui::SecondaryButton("play-rust", "Play Rust hybrid", Dp(178, 40),
                                 idle && ready() && rustReady(), Icon::Play)) play(Runtime::Rust);
         ui::EndCard();
@@ -767,20 +881,23 @@ struct Launcher {
 
 int main(int argc, char** argv) {
     const bool smoke = argc >= 3 && std::string_view(argv[1]) == "--smoke";
+    const bool library = argc >= 2 && (std::string_view(argv[1]) == "--library" ||
+        (smoke && argc >= 4 && std::string_view(argv[3]) == "library"));
+    const int windowWidth = library ? 1080 : 840;
+    const int windowHeight = library ? 690 : 650;
     if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
-    SDL_Window* window = SDL_CreateWindow("Mario Party 8 Native", 1080, 690, SDL_WINDOW_RESIZABLE);
+    SDL_Window* window = SDL_CreateWindow(library ? "Wii Recomp" : "Mario Party 8", windowWidth, windowHeight,
+                                         SDL_WINDOW_RESIZABLE);
     if (!window) { SDL_Quit(); return 1; }
-    SDL_SetWindowMinimumSize(window, 860, 590);
+    SDL_SetWindowMinimumSize(window, library ? 860 : 780, 590);
     SDL_Renderer* renderer = SDL_CreateRenderer(window, smoke ? "software" : nullptr);
     if (!renderer) { SDL_DestroyWindow(window); SDL_Quit(); return 1; }
     SDL_SetRenderVSync(renderer, 1);
 
     const auto project = utf8Path(SDL_GetBasePath());
-    Launcher app(project);
-    if (smoke && argc == 4) app.page = std::clamp(SDL_atoi(argv[3]), 0, 6);
-    SDL_Surface* photo = SDL_LoadBMP(utf8(project / "assets/pacific-pier.bmp").c_str());
-    SDL_Texture* texture = photo ? SDL_CreateTextureFromSurface(renderer, photo) : nullptr;
-    SDL_DestroySurface(photo);
+    Launcher app(project, library);
+    if (smoke && argc == 4 && !library) app.page = std::clamp(SDL_atoi(argv[3]), 0, 6);
+    SDL_Texture* texture = loadBanner(renderer, project);
     auto owner = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
 
     IMGUI_CHECKVERSION();
@@ -794,7 +911,8 @@ int main(int argc, char** argv) {
         static_cast<float>(available.w), static_cast<float>(available.h));
     ui::SetUiScale(metrics.ui);
     ui::ApplyTheme(metrics.ui);
-    const auto extent = ui::FitWindow(1080, 690, metrics.ui, static_cast<float>(available.w), static_cast<float>(available.h));
+    const auto extent = ui::FitWindow(windowWidth, windowHeight, metrics.ui,
+                                      static_cast<float>(available.w), static_cast<float>(available.h));
     SDL_SetWindowSize(window, extent.width, extent.height);
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     ImGui::GetIO().Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
@@ -815,12 +933,13 @@ int main(int argc, char** argv) {
     style.Colors[ImGuiCol_TabSelected] = style.Colors[ImGuiCol_TabDimmedSelected] = ui::color::accent_dark;
     style.Colors[ImGuiCol_TabSelectedOverline] = style.Colors[ImGuiCol_TabDimmedSelectedOverline] = ui::color::accent;
     style.Colors[ImGuiCol_PlotHistogram] = ui::color::accent;
-    const std::array pages{"Play", "Build", "Display", "Audio", "Controls", "Save data", "Diagnostics"};
+    const std::array pages{"Start", "Build", "Graphics", "Audio", "Controller", "Save data", "Advanced"};
     const std::array icons{Icon::Play, Icon::Disc, Icon::Display, Icon::Audio, Icon::Gamepad, Icon::Archive, Icon::Sliders};
     bool running = true;
     bool launcherHidden = false;
     int result = 0;
     int smokeFrames = 0;
+    int previousStep = app.step;
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -828,6 +947,10 @@ int main(int argc, char** argv) {
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) running = false;
         }
         app.poll();
+        if (!texture && previousStep != BuildComplete && app.step == BuildComplete) {
+            texture = loadBanner(renderer, project);
+        }
+        previousStep = app.step;
         if (!smoke && app.gameHasPicture != launcherHidden) {
             launcherHidden = app.gameHasPicture;
             if (launcherHidden) SDL_HideWindow(window);
@@ -845,15 +968,22 @@ int main(int argc, char** argv) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
         ImGui::Begin("##root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImGui::PopStyleVar();
+        ImGui::GetWindowDrawList()->AddRectFilledMultiColor(
+            {0, 0}, ImGui::GetIO().DisplaySize, IM_COL32(42, 42, 72, 255), IM_COL32(27, 35, 66, 255),
+            IM_COL32(23, 26, 47, 255), IM_COL32(32, 30, 55, 255));
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::color::sidebar);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, Dp(12, 17));
-        ImGui::BeginChild("sidebar", Dp(194, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+        const auto sidebarWidth = library ? 194.0f : 159.0f;
+        ImGui::BeginChild("sidebar", Dp(sidebarWidth, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
-        ui::TextColored(ui::CurrentFonts().heading, ui::color::text, "MARIO PARTY 8");
-        ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, "Windows native build");
+        ui::TextColored(ui::CurrentFonts().heading, ui::color::text, library ? "Wii Recomp" : "Mario Party 8");
         ImGui::Dummy(Dp(0, 24));
+        if (library && ui::NavItem("Library", Icon::Layers, app.page == 7, ImGui::GetContentRegionAvail().x)) {
+            app.page = 7;
+        }
         for (std::size_t i = 0; i < pages.size(); ++i) {
+            if (library && i == 0) continue;
             if (ui::NavItem(pages[i], icons[i], app.page == i, ImGui::GetContentRegionAvail().x)) app.page = static_cast<int>(i);
         }
         ImGui::EndChild();
@@ -863,7 +993,7 @@ int main(int argc, char** argv) {
         ImGui::PopStyleVar();
         app.pageContent(texture, headline, owner);
         ImGui::EndChild();
-        ImGui::SetCursorPos({Dp(215), ImGui::GetIO().DisplaySize.y - Dp(54)});
+        ImGui::SetCursorPos({Dp(sidebarWidth + 21), ImGui::GetIO().DisplaySize.y - Dp(54)});
         ui::TextColored(ui::CurrentFonts().caption, ui::color::muted, app.status.c_str());
         ImGui::SameLine(ImGui::GetIO().DisplaySize.x - Dp(148));
         if (ui::SecondaryButton("save", "Save settings", Dp(128, 37), app.settings != app.stored, Icon::Check)) app.save();

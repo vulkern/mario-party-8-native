@@ -10,11 +10,11 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 `██████░░░░░░░░░░░░░░` **30% estimated** · Updated 2 December 2026
 
-The pure-Rust PAL boot reached its 150 million PowerPC step test budget. Mario Party 8 requested `bootdll.rel` and resumed after the first post-initialization video retrace. A targeted trace also confirmed that the KPAD initialization wait reached controller-ready status. The guest cleared the saved Wii Remote entry before HID registration. The game had not started linking `bootdll.rel`. It submitted zero GX draw packets and the 640 × 527 display copy was black. The DSP finished the run without a reported fault, with zero sample accelerator reads and 4,096 silent stereo frames. Automated tests cover linked Wii modules, Wii Remote input reports, and virtual NAND saves across a remount. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
+The pure-Rust PAL boot now discovers the 12 Bluetooth HID state callbacks from the game's code and data. The latest trace completed HID registration and stopped at an untranslated indirect call to `0x801290d8` after 48.6 million PowerPC steps. It had yet to link `bootdll.rel` or submit a GX draw, and the only display copy was black. Unit tests cover the virtual Wii Remote's stored-link-key authentication, and a new boot probe is checking the next callback. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
 
 The same Rust boot probe also ran the PAL combo disc's Wii Sports Resort executable (`SP2P01`, `WiiSports2P.dol`) with the disc launcher's boot arguments. The latest test passed `fmadds`, `frsqrte` and `ps_sum0`, then stopped at `fres` after 7,439,960 PowerPC steps. The game had not yet submitted a GX draw.
 
-![Windows launcher home screen](docs/launcher.png)
+The [Windows launcher](launcher-native/README.md) has a library view and a standalone game view. Both use the same Mario Party 8 settings. The library can prepare the local build and start the game directly.
 
 ## Install on Windows
 
@@ -82,6 +82,6 @@ Release notes list the Windows archive's SHA-256. To compare it with your downlo
 ## Source and credits
 
 - Based on [Mario Party 8 Native](https://github.com/SirWinstonChurchillTheFirst/mario-party-8-native). The pinned [Wii Recomp runtime](https://github.com/SirWinstonChurchillTheFirst/wii-recomp) builds on [Zontex's Wii Recomp](https://github.com/Zontex/wii-recomp). The runtime's `CREDITS.md` identifies where it follows Dolphin.
-- The [Windows launcher](launcher-native/README.md) uses Dear ImGui, SDL3, nlohmann/json, and CC0 widgets from [Recharged](https://github.com/previouslevelgames/recharged) by Previous Level Games. The banner uses a [public-domain Santa Monica Pier photograph](https://commons.wikimedia.org/wiki/File:SantaMonicaPierFerrisWheel.jpg) by Matt A. / Evasion Photography.
+- The [Windows launcher](launcher-native/README.md) uses Dear ImGui, SDL3, nlohmann/json, and CC0 widgets from [Recharged](https://github.com/previouslevelgames/recharged) by Previous Level Games. It loads the original Mario Party 8 wordmark from the player's local disc files.
 - The upstream Windows port and title fixes were developed with Claude assistance. This fork's setup and launcher were developed with Codex assistance. [Support the upstream author](https://ko-fi.com/krogger).
 - Project scripts are [GPL-3.0-or-later](LICENSE). Mario Party 8 is a Nintendo trademark. This project is independent of Nintendo.

@@ -13,12 +13,12 @@ namespace mscharged::launcher
 // Windows launcher palette. The Recharged drawing primitives use these colors.
 namespace color
 {
-inline constexpr ImVec4 window{0.039f, 0.055f, 0.090f, 1.0f};      // #0A0E17
-inline constexpr ImVec4 sidebar{0.051f, 0.071f, 0.118f, 1.0f};     // #0D121E
-inline constexpr ImVec4 card{0.071f, 0.098f, 0.161f, 1.0f};        // #121929
-inline constexpr ImVec4 card_hover{0.090f, 0.125f, 0.200f, 1.0f};  // #172033
-inline constexpr ImVec4 field{0.094f, 0.129f, 0.208f, 1.0f};       // #182135
-inline constexpr ImVec4 border{0.141f, 0.188f, 0.282f, 1.0f};      // #243048
+inline constexpr ImVec4 window{0.074f, 0.092f, 0.174f, 1.0f};
+inline constexpr ImVec4 sidebar{0.102f, 0.111f, 0.203f, 1.0f};
+inline constexpr ImVec4 card{0.110f, 0.122f, 0.216f, 1.0f};
+inline constexpr ImVec4 card_hover{0.151f, 0.158f, 0.267f, 1.0f};
+inline constexpr ImVec4 field{0.150f, 0.153f, 0.257f, 1.0f};
+inline constexpr ImVec4 border{0.216f, 0.215f, 0.336f, 1.0f};
 inline constexpr ImVec4 text{0.918f, 0.941f, 0.980f, 1.0f};        // #EAF0FA
 inline constexpr ImVec4 muted{0.545f, 0.592f, 0.690f, 1.0f};       // #8B97B0
 inline constexpr ImVec4 dim{0.369f, 0.416f, 0.514f, 1.0f};         // #5E6A83

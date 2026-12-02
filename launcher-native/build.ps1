@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath $clang)) { throw 'Install the MSYS2 CLANG64 com
 $env:MSYSTEM = 'CLANG64'
 & "$msys\usr\bin\bash.exe" -lc 'pacman -S --needed --noconfirm mingw-w64-clang-x86_64-nlohmann-json'
 if ($LASTEXITCODE) { throw 'Could not install the JSON header.' }
-New-Item -ItemType Directory -Force $imgui, "$out\assets", "$out\licenses" | Out-Null
+New-Item -ItemType Directory -Force $imgui, "$out\licenses" | Out-Null
 if (-not (Test-Path -LiteralPath "$imgui\.git")) {
   git -C $imgui init --quiet
   if ($LASTEXITCODE) { throw 'Could not initialize the pinned ImGui checkout.' }
@@ -34,9 +34,16 @@ $sources = @(
 & $clang -std=c++20 -O2 -mwindows "-I$imgui" "-I$PSScriptRoot\vendor\recharged" @sources -o $outExe -lSDL3 -lcomdlg32 -lshell32
 if ($LASTEXITCODE) { throw 'The native launcher did not compile.' }
 
+$rustTarget = Join-Path $build 'rust-target'
+cargo build --locked --release --manifest-path (Join-Path $root 'rust-port\Cargo.toml') --target-dir $rustTarget --bin wii-banner-art
+if ($LASTEXITCODE) { throw 'The Wii banner extractor did not compile.' }
+$bannerExe = Join-Path $out 'wii-banner-art.exe'
+Copy-Item -LiteralPath (Join-Path $rustTarget 'release\wii-banner-art.exe') -Destination $bannerExe -Force
+
 $queue = [Collections.Generic.Queue[string]]::new()
 $libraries = @{}
 $queue.Enqueue($outExe)
+$queue.Enqueue($bannerExe)
 while ($queue.Count) {
   $imports = & "$bin\llvm-objdump.exe" -p $queue.Dequeue()
   if ($LASTEXITCODE) { throw 'Could not inspect the launcher dependencies.' }
@@ -50,9 +57,6 @@ while ($queue.Count) {
   }
 }
 
-Add-Type -AssemblyName System.Drawing
-$photo = [Drawing.Image]::FromFile((Join-Path $root 'assets\pacific-pier.jpg'))
-try { $photo.Save("$out\assets\pacific-pier.bmp", [Drawing.Imaging.ImageFormat]::Bmp) } finally { $photo.Dispose() }
 Copy-Item -LiteralPath "$imgui\LICENSE.txt" -Destination "$out\licenses\Dear-ImGui.txt" -Force
 Copy-Item -LiteralPath "$PSScriptRoot\vendor\recharged\LICENSE" -Destination "$out\licenses\Recharged.txt" -Force
 $licenses = Join-Path $msys 'clang64\share\licenses'

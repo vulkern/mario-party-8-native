@@ -35,6 +35,7 @@ pub mod settings;
 mod sysconf;
 pub mod video;
 mod video_interface;
+pub mod wii_banner;
 pub mod wii_bluetooth;
 pub mod wii_bluetooth_acl;
 mod wii_remote_identity;

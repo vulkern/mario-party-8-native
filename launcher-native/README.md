@@ -1,15 +1,22 @@
 # Native Windows launcher
 
-Build after the MSYS2 CLANG64 setup:
+Build with MSYS2 CLANG64 and the Rust toolchain installed:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File launcher-native/build.ps1
 ```
 
-The script writes the launcher, DLLs, photo, and dependency licenses to
+The script writes the launcher, local artwork extractor, DLLs, and dependency licenses to
 `build/launcher-native/package`. Copy those files into the project root to run
-them with `Launcher.bat`. Game setup and launch use the same PowerShell scripts
-and settings as RecompLauncher.
+them. `Launcher.bat` opens the standalone game launcher. `Launcher.bat --library`
+opens the Wii Recomp library. Both use the same saved Mario Party 8 settings.
+Play in the library starts the game directly. If a build is needed, the library
+shows setup progress and launches the game when setup succeeds. The library
+currently supports Mario Party 8.
+
+The launcher extracts the original wordmark from the local PAL Rev 1 disc
+banner after setup and caches it under `build/launcher-art`. The package contains
+the extractor code and executable. Each player supplies their own disc image.
 
 The Build page shows the current setup step, completed and pending steps, and
 the latest log messages. The current PowerPC translator emits C, which the
