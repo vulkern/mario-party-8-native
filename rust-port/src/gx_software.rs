@@ -593,7 +593,7 @@ impl<'a> DrawState<'a> {
                                 / divisor;
                             (coord * 128.0) as i32
                         });
-                        texture.image.sample_nearest(s, t)
+                        texture.image.sample(s, t)
                     } else {
                         [0; 4]
                     };

@@ -10,6 +10,9 @@ use std::fmt;
 use crate::memory::WiiRam;
 
 const PLANE_BYTES: usize = 32;
+const MAG_LINEAR: u32 = 1 << 4;
+const MIN_LINEAR: u32 = 1 << 7;
+const UNSUPPORTED_FILTER: u32 = (3 << 5) | (3 << 19);
 
 #[derive(Clone, Copy)]
 enum TextureFormat {
@@ -151,7 +154,7 @@ impl GxTextureError {
             Self::Format(_) => "unsupported GX texture format",
             Self::WrapMode => "GX texture sampler requires clamp on both axes",
             Self::Filter => {
-                "GX texture sampler requires nearest filtering without mipmaps or anisotropy"
+                "GX texture sampler requires matching min/mag filters without mipmaps or anisotropy"
             }
             Self::ManualTextureMemory => "GX texture sampler requires a RAM-backed texture",
             Self::UnmappedImage { .. } => "GX texture image extends outside mapped RAM",
@@ -180,6 +183,7 @@ impl std::error::Error for GxTextureError {}
 pub struct GxTexture<'a> {
     bytes: &'a [u8],
     format: TextureFormat,
+    linear: bool,
     width: usize,
     height: usize,
     tiles_per_row: usize,
@@ -202,7 +206,9 @@ impl<'a> GxTexture<'a> {
         if mode & 0x0f != 0 {
             return Err(GxTextureError::WrapMode);
         }
-        if mode & (0xf0 | (3 << 19)) != 0 {
+        let linear = mode & MAG_LINEAR != 0;
+        // Matching filters avoid a minification/magnification decision when sampling level zero.
+        if mode & UNSUPPORTED_FILTER != 0 || linear != (mode & MIN_LINEAR != 0) {
             return Err(GxTextureError::Filter);
         }
         if bp[0x8c + unit_offset] & (1 << 21) != 0 {
@@ -225,6 +231,7 @@ impl<'a> GxTexture<'a> {
         Ok(Self {
             bytes,
             format,
+            linear,
             width,
             height,
             tiles_per_row,
@@ -234,10 +241,40 @@ impl<'a> GxTexture<'a> {
         })
     }
 
-    /// Sample scaled GX texture coordinates with seven fractional bits.
+    /// Sample scaled GX texture coordinates with seven fractional bits using the BP filter.
+    pub fn sample(&self, s: i32, t: i32) -> [u8; 4] {
+        if !self.linear {
+            return self.sample_nearest(s, t);
+        }
+
+        // Linear filtering measures its weights from the centers of the texels.
+        let s = i64::from(s) - 64;
+        let t = i64::from(t) - 64;
+        let left = (s >> 7) as i32;
+        let top = (t >> 7) as i32;
+        let s_weight = (s & 127) as u32;
+        let t_weight = (t & 127) as u32;
+        let top_left = self.texel(left, top);
+        let top_right = self.texel(left + 1, top);
+        let bottom_left = self.texel(left, top + 1);
+        let bottom_right = self.texel(left + 1, top + 1);
+        std::array::from_fn(|channel| {
+            let top = u32::from(top_left[channel]) * (128 - s_weight)
+                + u32::from(top_right[channel]) * s_weight;
+            let bottom = u32::from(bottom_left[channel]) * (128 - s_weight)
+                + u32::from(bottom_right[channel]) * s_weight;
+            ((top * (128 - t_weight) + bottom * t_weight) >> 14) as u8
+        })
+    }
+
+    /// Explicit nearest sampling of scaled GX texture coordinates with seven fractional bits.
     pub fn sample_nearest(&self, s: i32, t: i32) -> [u8; 4] {
-        let x = (s >> 7).clamp(0, self.width as i32 - 1) as usize;
-        let y = (t >> 7).clamp(0, self.height as i32 - 1) as usize;
+        self.texel(s >> 7, t >> 7)
+    }
+
+    fn texel(&self, x: i32, y: i32) -> [u8; 4] {
+        let x = x.clamp(0, self.width as i32 - 1) as usize;
+        let y = y.clamp(0, self.height as i32 - 1) as usize;
         let tile = (y >> self.tile_y_shift) * self.tiles_per_row + (x >> self.tile_x_shift);
         let in_tile_x = x & ((1 << self.tile_x_shift) - 1);
         let in_tile_y = y & ((1 << self.tile_y_shift) - 1);
@@ -386,6 +423,35 @@ mod tests {
     }
 
     #[test]
+    fn filters_rgb5a3_at_texel_centers_with_integer_rgba_weights_and_edge_clamp() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 32).unwrap();
+        bytes.fill(0x33);
+        for (offset, pixel) in [(0, 0xfc00_u16), (2, 0x83e0), (8, 0x801f), (10, 0x0fff)] {
+            bytes[offset..offset + 2].copy_from_slice(&pixel.to_be_bytes());
+        }
+        let mut bp = [0; 256];
+        bp[0x88] = (5 << 20) | (1 << 10) | 1;
+        bp[0x94] = ADDRESS >> 5;
+        let nearest = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(nearest.sample(128, 64), [0, 255, 0, 255]);
+
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        let linear = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        for (s, t, expected) in [
+            (64, 64, [255, 0, 0, 255]),
+            (96, 64, [191, 63, 0, 255]),
+            (128, 128, [127, 127, 127, 191]),
+            (96, 160, [95, 63, 191, 207]),
+            (192, 192, [255, 255, 255, 0]),
+            (i32::MIN, 128, [127, 0, 127, 255]),
+            (i32::MAX, i32::MAX, [255, 255, 255, 0]),
+        ] {
+            assert_eq!(linear.sample(s, t), expected, "{s}, {t}");
+        }
+    }
+
+    #[test]
     fn decodes_cmpr_selectors_and_transparent_midpoint_across_padded_tiles() {
         let mut ram = WiiRam::default();
         let bytes = ram.dma_bytes(ADDRESS, 128).unwrap();
@@ -452,6 +518,10 @@ mod tests {
         assert_eq!(texture.sample_nearest(4 << 7, 1 << 7), [51, 62, 73, 84]);
         assert_eq!(texture.sample_nearest(i32::MIN, i32::MAX), [21, 32, 43, 54]);
         assert_eq!(texture.sample_nearest(i32::MAX, i32::MAX), [91, 82, 73, 64]);
+
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        assert_eq!(texture.sample(4 << 7, 192), [26, 32, 38, 44]);
     }
 
     #[test]
@@ -499,7 +569,13 @@ mod tests {
             GxTexture::from_bp(&bp, 0, &ram),
             Err(GxTextureError::WrapMode)
         ));
-        for filter in [1 << 4, 1 << 5, 1 << 7, 1 << 19] {
+        for filter in [
+            MAG_LINEAR,
+            MIN_LINEAR,
+            MAG_LINEAR | MIN_LINEAR | (1 << 5),
+            MAG_LINEAR | MIN_LINEAR | (1 << 6),
+            1 << 19,
+        ] {
             bp[0x80] = filter;
             assert!(matches!(
                 GxTexture::from_bp(&bp, 0, &ram),
