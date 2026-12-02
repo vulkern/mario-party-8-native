@@ -165,9 +165,9 @@ enum ColorBlend {
 }
 
 impl ColorBlend {
-    fn from_bp(word: u32, destination_alpha: u32) -> Result<Self, &'static str> {
-        if word & ((1 << 1) | (1 << 11)) != 0 || destination_alpha & (1 << 8) != 0 {
-            return Err("GX software subtractive blend, logic operation or destination alpha");
+    fn from_bp(word: u32) -> Result<Self, &'static str> {
+        if word & ((1 << 1) | (1 << 11)) != 0 {
+            return Err("GX software subtractive blend or logic operation");
         }
         if word & 1 == 0 {
             return Ok(Self::Replace);
@@ -215,6 +215,7 @@ struct DrawState<'a> {
     blend: ColorBlend,
     rgba6: bool,
     dither: bool,
+    destination_alpha: Option<u8>,
     write_rgb: bool,
     write_alpha: bool,
     depth_compare: Option<Compare>,
@@ -265,7 +266,7 @@ impl<'a> DrawState<'a> {
                 });
             }
         }
-        let blend = ColorBlend::from_bp(bp[0x41], bp[0x42])?;
+        let blend = ColorBlend::from_bp(bp[0x41])?;
         let rgba6 = match bp[0x43] & 7 {
             0 => false,
             1 => true,
@@ -324,6 +325,7 @@ impl<'a> DrawState<'a> {
             blend,
             rgba6,
             dither: rgba6 && bp[0x41] & 4 != 0,
+            destination_alpha: (rgba6 && bp[0x42] & (1 << 8) != 0).then_some(bp[0x42] as u8),
             write_rgb: bp[0x41] & 8 != 0,
             write_alpha: rgba6 && bp[0x41] & 16 != 0,
             depth_compare,
@@ -476,6 +478,9 @@ impl<'a> DrawState<'a> {
     fn store_color(&self, source: [u8; 4], pixel: &mut [u8; 4], x: usize, y: usize) {
         let mut output = self.blend.rgba(source, *pixel);
         if self.rgba6 {
+            if let Some(alpha) = self.destination_alpha {
+                output[3] = alpha;
+            }
             if self.dither && self.write_rgb {
                 let threshold = [[0, 2], [3, 1]][y & 1][x & 1];
                 for channel in &mut output[..3] {
@@ -816,7 +821,7 @@ mod tests {
                 expected
             );
         }
-        assert!(ColorBlend::from_bp(1 | (6 << 8) | (7 << 5), 0).is_err());
+        assert!(ColorBlend::from_bp(1 | (6 << 8) | (7 << 5)).is_err());
     }
 
     #[test]
@@ -928,6 +933,51 @@ mod tests {
         assert_eq!(color[2 * 8 + 3], [101, 101, 101, 97]);
         assert_eq!(color[3 * 8 + 2], [101, 101, 101, 97]);
         assert_eq!(color[3 * 8 + 3], [97; 4]);
+    }
+
+    #[test]
+    fn destination_alpha_overrides_only_the_masked_rgba6_store_after_the_alpha_test() {
+        let (mut bp, mut xf) = state();
+        xf[0x100e] = 0;
+        xf[0x100c] = 0x8080_8080;
+        let vertices = triangle();
+        let registers = GxTevRegisters::default();
+        let mut renderer = GxSoftwareRenderer::default();
+        let destination = [20, 81, 203, 0];
+        for (format, mask, alpha, threshold, expected) in [
+            (1, 24, 63, 128, [73, 105, 166, 60]),
+            (1, 8, 63, 128, [73, 105, 166, 0]),
+            (1, 16, 63, 128, [20, 81, 203, 60]),
+            (1, 24, 200, 129, destination),
+            (0, 24, 63, 128, [74, 104, 165, 255]),
+        ] {
+            bp[0x43] = format;
+            bp[0x41] = 1 | (4 << 8) | (5 << 5) | mask;
+            bp[0x42] = (1 << 8) | alpha;
+            bp[0xf3] = threshold | (threshold << 8) | (6 << 16) | (6 << 19);
+            let mut color = [destination; 64];
+            let mut depth = [MAX_DEPTH; 64];
+            renderer
+                .draw(GxDraw {
+                    topology: GxTopology::Triangles,
+                    vertices: &vertices,
+                    bp: &bp,
+                    tev_registers: &registers,
+                    xf: &xf,
+                    target: GxRenderTarget {
+                        width: 8,
+                        height: 8,
+                        color: &mut color,
+                        depth24: &mut depth,
+                    },
+                })
+                .unwrap();
+            assert_eq!(color[2 * 8 + 2], expected);
+            assert_eq!(
+                depth[2 * 8 + 2],
+                if threshold == 128 { 4 } else { MAX_DEPTH }
+            );
+        }
     }
 
     #[test]
