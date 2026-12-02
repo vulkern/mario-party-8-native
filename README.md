@@ -12,7 +12,7 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 The pure-Rust PAL boot reached its 150 million PowerPC step test budget. The game requested `bootdll.rel`, but had not started linking it. The Wii Remote callback rejected the connection because the guest HID table had no matching device. The game submitted zero GX draw packets and the 640 × 527 display copy was black. The DSP finished the run without a reported fault, with zero sample accelerator reads and 4,096 silent stereo frames. Automated tests cover linked Wii modules, Wii Remote input reports, and virtual NAND saves across a remount. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
 
-The same Rust boot probe also ran the PAL combo disc's Wii Sports Resort executable (`SP2P01`, `WiiSports2P.dol`). The first test executed 7,439,689 PowerPC steps and stopped at `fmadds` before submitting any GX draws.
+The same Rust boot probe also ran the PAL combo disc's Wii Sports Resort executable (`SP2P01`, `WiiSports2P.dol`). The second test loaded the disc launcher's boot arguments, passed `fmadds`, and reached 7,440,644 PowerPC steps before stopping at `frsqrte`. It had not yet submitted a GX draw.
 
 ![Windows launcher home screen](docs/launcher.png)
 
@@ -73,7 +73,7 @@ The source includes a setup script for Debian/Ubuntu and compatible x86-64 distr
 
 This is a beta. On Windows with PAL Rev 1, the Rust hybrid created a new save and reached the Minigame Tent, character selection, and rules confirmation. The test stalled when Free Play Arcade loaded a 3D model. Board gameplay, individual minigames, and controller compatibility still need testing. Wii Remote speaker audio is unavailable in the runtime. Please include your disc revision, OS, GPU, and the game log in an [issue](https://github.com/vulkern/mario-party-8-native/issues).
 
-The optional [Rust hybrid](rust-port/README.md) replaces the disc reader, DOL loader, Wii boot-memory initialization, INI parser, and Wii video timing. Build it locally, then use the **Play** menu, **Diagnostics → Play Rust hybrid**, or `Play-Rust.bat`. The window identifies it as **Rust Hybrid (Experimental)**. Its saves and caches are separate. The expanded hybrid reached Vulkan frames, and synthetic Rust and C boot-state comparisons passed. A native-only run stopped before the title screen. The standard release uses the C host. The separate [PowerPC-to-Rust code generator](rust-port/codegen/README.md) compiles and runs synthetic guest programs. It does not yet compile the complete title.
+The optional [Rust hybrid](rust-port/README.md) replaces the disc reader, DOL loader, Wii boot-memory initialization, INI parser, and Wii video timing. Build it locally, then use the **Play** menu, **Diagnostics → Play Rust hybrid**, or `Play-Rust.bat`. The window identifies it as **Rust Hybrid (Experimental)**. Its saves and caches are separate. The expanded hybrid reached Vulkan frames, and synthetic Rust and C boot-state comparisons passed. The standard release uses the C host. The separate [PowerPC-to-Rust code generator](rust-port/codegen/README.md) runs translated PAL Nintendo Wii code through the Rust CPU and device models. See the Rust migration status above for tested titles and current boot limits.
 
 ## Release files
 
