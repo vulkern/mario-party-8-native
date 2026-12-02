@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Diagnostic GX renderer for unlit, untextured triangles that fit inside the clip volume.
+//! Diagnostic GX renderer for unlit, untextured triangles.
 
 use crate::gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex};
 
@@ -13,7 +13,56 @@ const BOTH_FIELDS: u32 = 3;
 /// Uses pixel-center coverage and rejects state outside its supported subset.
 #[derive(Default)]
 pub struct GxSoftwareRenderer {
-    vertices: Vec<ScreenVertex>,
+    vertices: Vec<ClipVertex>,
+}
+
+#[derive(Clone, Copy)]
+struct ClipVertex {
+    position: [f64; 4],
+    color: [f64; 3],
+}
+
+// The GX clip volume is -w <= x,y <= w and -w <= z <= 0.
+const CLIP_PLANES: [[f64; 4]; 6] = [
+    [1.0, 0.0, 0.0, 1.0],
+    [-1.0, 0.0, 0.0, 1.0],
+    [0.0, 1.0, 0.0, 1.0],
+    [0.0, -1.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0, 1.0],
+    [0.0, 0.0, -1.0, 0.0],
+];
+
+const MAX_CLIPPED_VERTICES: usize = 3 + CLIP_PLANES.len();
+
+impl ClipVertex {
+    fn plane_distance(self, plane: [f64; 4]) -> f64 {
+        self.position
+            .into_iter()
+            .zip(plane)
+            .map(|(coordinate, coefficient)| coordinate * coefficient)
+            .sum()
+    }
+
+    fn outcode(self) -> u8 {
+        CLIP_PLANES
+            .into_iter()
+            .enumerate()
+            .fold(0, |mask, (index, plane)| {
+                mask | (u8::from(self.plane_distance(plane) < 0.0) << index)
+            })
+    }
+
+    fn intersection(self, other: Self, distance: f64, other_distance: f64) -> Self {
+        // Symmetric weights keep a shared edge consistent in either direction.
+        let left_weight = other_distance.abs();
+        let right_weight = distance.abs();
+        let sum = left_weight + right_weight;
+        let lerp = |left, right| (left * left_weight + right * right_weight) / sum;
+        Self {
+            position: std::array::from_fn(|i| lerp(self.position[i], other.position[i])),
+            color: std::array::from_fn(|i| lerp(self.color[i], other.color[i])),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -22,7 +71,7 @@ struct ScreenVertex {
     y: f64,
     depth: f64,
     reciprocal_w: f64,
-    color: [u8; 4],
+    color: [f64; 3],
 }
 
 struct DrawState {
@@ -136,7 +185,7 @@ impl DrawState {
         })
     }
 
-    fn transform(&self, vertex: &GxVertex, xf: &[u32]) -> Result<ScreenVertex, &'static str> {
+    fn transform(&self, vertex: &GxVertex, xf: &[u32]) -> Result<ClipVertex, &'static str> {
         let [x, y, z] = vertex
             .position
             .ok_or("GX software skipped position index")?
@@ -162,15 +211,23 @@ impl DrawState {
             (1.0, 1.0)
         };
         let [x, y, z] = [a * x + b * offset, c * y + d * offset, e * z + f];
-        if ![x, y, z, w].into_iter().all(f64::is_finite)
-            || w <= 0.0
-            || x.abs() > w
-            || y.abs() > w
-            || z < -w
-            || z > 0.0
-        {
-            return Err("GX software draw requires clipping or has nonfinite coordinates");
+        let position = [x, y, z, w];
+        if !position.into_iter().all(f64::is_finite) {
+            return Err("GX software nonfinite vertex coordinates");
         }
+        let [red, green, blue, _] = if self.vertex_rgb {
+            vertex.colors[0].ok_or("GX software missing vertex color")?
+        } else {
+            self.material
+        };
+        Ok(ClipVertex {
+            position,
+            color: [red, green, blue].map(f64::from),
+        })
+    }
+
+    fn screen_vertex(&self, vertex: ClipVertex) -> ScreenVertex {
+        let [x, y, z, w] = vertex.position;
         let reciprocal_w = 1.0 / w;
         let [
             half_width,
@@ -180,18 +237,50 @@ impl DrawState {
             y_origin,
             far_depth,
         ] = self.viewport;
-        let color = if self.vertex_rgb {
-            vertex.colors[0].ok_or("GX software missing vertex color")?
-        } else {
-            self.material
-        };
-        Ok(ScreenVertex {
+        ScreenVertex {
             x: x * reciprocal_w * half_width + x_origin - f64::from(self.origin[0]),
             y: y * reciprocal_w * half_height + y_origin - f64::from(self.origin[1]),
             depth: z * reciprocal_w * depth_range + far_depth,
             reciprocal_w,
-            color,
-        })
+            color: vertex.color,
+        }
+    }
+
+    fn clip_and_rasterize(&self, triangle: [ClipVertex; 3], target: &mut GxRenderTarget<'_>) {
+        let [a, b, c] = triangle.map(ClipVertex::outcode);
+        if a & b & c != 0 {
+            return;
+        }
+        let active_planes = a | b | c;
+        if active_planes == 0 && triangle.iter().all(|v| v.position[3] > 0.0) {
+            self.rasterize(triangle.map(|v| self.screen_vertex(v)), target);
+            return;
+        }
+        // Each clipping plane adds at most one vertex to a convex polygon.
+        let mut input = [triangle[0]; MAX_CLIPPED_VERTICES];
+        let mut output = input;
+        input[..3].copy_from_slice(&triangle);
+        let mut count = 3;
+        for (index, plane) in CLIP_PLANES.into_iter().enumerate() {
+            if active_planes & (1 << index) != 0 {
+                count = clip_polygon(&input[..count], &mut output, plane);
+                if count < 3 {
+                    return;
+                }
+                std::mem::swap(&mut input, &mut output);
+            }
+        }
+        let mut screen = input[..count]
+            .iter()
+            .filter(|vertex| vertex.position[3] > 0.0)
+            .map(|vertex| self.screen_vertex(*vertex));
+        let (Some(first), Some(mut previous)) = (screen.next(), screen.next()) else {
+            return;
+        };
+        for current in screen {
+            self.rasterize([first, previous, current], target);
+            previous = current;
+        }
     }
 
     fn rasterize(&self, mut vertices: [ScreenVertex; 3], target: &mut GxRenderTarget<'_>) {
@@ -267,10 +356,36 @@ fn interpolate_color(
     (vertices
         .into_iter()
         .zip(weights)
-        .map(|(vertex, weight)| f64::from(vertex.color[channel]) * weight)
+        .map(|(vertex, weight)| vertex.color[channel] * weight)
         .sum::<f64>()
         / divisor)
         .round() as u8
+}
+
+fn clip_polygon(
+    input: &[ClipVertex],
+    output: &mut [ClipVertex; MAX_CLIPPED_VERTICES],
+    plane: [f64; 4],
+) -> usize {
+    let mut previous = input[input.len() - 1];
+    let mut previous_distance = previous.plane_distance(plane);
+    let mut count = 0;
+    for &current in input {
+        let distance = current.plane_distance(plane);
+        if (previous_distance < 0.0 && distance > 0.0)
+            || (previous_distance > 0.0 && distance < 0.0)
+        {
+            output[count] = previous.intersection(current, previous_distance, distance);
+            count += 1;
+        }
+        if distance >= 0.0 {
+            output[count] = current;
+            count += 1;
+        }
+        previous = current;
+        previous_distance = distance;
+    }
+    count
 }
 
 fn edge(first: ScreenVertex, second: ScreenVertex, x: f64, y: f64) -> f64 {
@@ -304,7 +419,7 @@ impl GxDrawSink for GxSoftwareRenderer {
             self.vertices.push(state.transform(vertex, draw.xf)?);
         }
         for triangle in self.vertices.chunks_exact(3) {
-            state.rasterize([triangle[0], triangle[1], triangle[2]], &mut draw.target);
+            state.clip_and_rasterize([triangle[0], triangle[1], triangle[2]], &mut draw.target);
         }
         Ok(())
     }
@@ -392,10 +507,90 @@ mod tests {
     }
 
     #[test]
+    fn clips_a_perspective_triangle_to_the_near_plane_before_dividing() {
+        let (bp, mut xf) = state();
+        // Near and far eye-space distances of 1 and 3, with w = -eye_z.
+        xf[0x1020..0x1026].copy_from_slice(&[1.0_f32, 0.0, 1.0, 0.0, -0.5, -1.5].map(f32::to_bits));
+        xf[0x1026] = 0;
+        let mut vertices = triangle();
+        for (vertex, position) in
+            vertices
+                .iter_mut()
+                .zip([[-0.75, 0.25, -0.5], [0.5, 1.0, -2.0], [-1.5, -1.0, -2.0]])
+        {
+            vertex.position = Some(position);
+        }
+
+        let mut color = [[0; 4]; 64];
+        let mut depth = [MAX_DEPTH; 64];
+        let mut renderer = GxSoftwareRenderer::default();
+        renderer
+            .draw(GxDraw {
+                topology: GxTopology::Triangles,
+                vertices: &vertices,
+                bp: &bp,
+                xf: &xf,
+                target: GxRenderTarget {
+                    width: 8,
+                    height: 8,
+                    color: &mut color,
+                    depth24: &mut depth,
+                },
+            })
+            .unwrap();
+        assert_eq!(color[2 * 8 + 2], [0; 4], "in front of the near plane");
+        assert_eq!(depth[2 * 8 + 2], MAX_DEPTH);
+        assert_eq!(color[3 * 8 + 3], [146, 55, 55, 255]);
+        assert_eq!(depth[3 * 8 + 3], 1);
+    }
+
+    #[test]
+    fn clips_against_each_view_frustum_plane_and_rejects_outside_triangles() {
+        let inside = ClipVertex {
+            position: [0.0, 0.0, -0.5, 1.0],
+            color: [0.0; 3],
+        };
+        let other_inside = ClipVertex {
+            position: [0.25, 0.25, -0.5, 1.0],
+            color: [0.0; 3],
+        };
+        for (index, (plane, position)) in CLIP_PLANES
+            .into_iter()
+            .zip([
+                [-2.0, 0.0, -0.5, 1.0],
+                [2.0, 0.0, -0.5, 1.0],
+                [0.0, -2.0, -0.5, 1.0],
+                [0.0, 2.0, -0.5, 1.0],
+                [0.0, 0.0, -2.0, 1.0],
+                [0.0, 0.0, 1.0, 1.0],
+            ])
+            .enumerate()
+        {
+            let outside = ClipVertex {
+                position,
+                color: [1.0; 3],
+            };
+            assert_eq!(outside.outcode(), 1 << index);
+            let mut clipped = [inside; MAX_CLIPPED_VERTICES];
+            assert_eq!(
+                clip_polygon(&[inside, outside, other_inside], &mut clipped, plane),
+                4
+            );
+            assert!(
+                clipped[..4]
+                    .iter()
+                    .all(|vertex| vertex.plane_distance(plane).abs() < 1e-12
+                        || vertex.outcode() == 0)
+            );
+            assert_eq!(clip_polygon(&[outside; 3], &mut clipped, plane), 0);
+        }
+    }
+
+    #[test]
     fn rejects_an_unsupported_draw_before_changing_the_target() {
         let (mut bp, xf) = state();
         let mut vertices = triangle().repeat(2);
-        vertices[5].position = Some([1.0, 0.5, -0.5]);
+        vertices[5].position = Some([f32::NAN, 0.5, -0.5]);
         let mut color = [[0; 4]; 64];
         let mut depth = [MAX_DEPTH; 64];
         let mut renderer = GxSoftwareRenderer::default();
@@ -413,10 +608,7 @@ mod tests {
                 },
             })
         };
-        assert_eq!(
-            draw(&bp),
-            Err("GX software draw requires clipping or has nonfinite coordinates")
-        );
+        assert_eq!(draw(&bp), Err("GX software nonfinite vertex coordinates"));
         bp[0x28] = 1 << 6;
         assert_eq!(draw(&bp), Err("GX software texture sampling"));
         assert_eq!(color, [[0; 4]; 64]);
