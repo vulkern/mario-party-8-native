@@ -19,6 +19,14 @@ const NO_DEVICE: i32 = -6;
 const BAD_DESCRIPTOR: i32 = -106;
 const FS_INVALID: i32 = -101;
 const FS_ACCESS_DENIED: i32 = -102;
+const FS_NOT_FOUND: i32 = -106;
+const FS_READ_DIRECTORY: u32 = 4;
+const FS_GET_ATTRIBUTES: u32 = 6;
+const FS_GET_USAGE: u32 = 12;
+const NAND_PATH_SIZE: usize = 64;
+const NAND_NAME_SLOT: usize = 13;
+const NAND_CLUSTER_SIZE: usize = 0x4000;
+const SYSCONF_PATH: &[u8] = b"/shared2/sys/SYSCONF";
 const ES_INVALID: i32 = -1017;
 const ALREADY_WAITING: i32 = -2;
 const FIRST_FD: i32 = 3;
@@ -72,6 +80,9 @@ impl Ios {
                     Some(Device::Di) if matches!(command, IOCTL | IOCTLV) => {
                         Some(di_request(ram, disc, command, address))
                     }
+                    Some(Device::Fs) if matches!(command, IOCTL | IOCTLV) => {
+                        Some(fs_request(ram, command, address, disc.title_id()))
+                    }
                     Some(Device::Sysconf(position)) => {
                         Some(self.sysconf_request(ram, command, address, fd, position))
                     }
@@ -107,8 +118,8 @@ impl Ios {
                     b"/dev/es" => Device::Es,
                     b"/dev/di" => Device::Di,
                     b"/dev/fs" => Device::Fs,
-                    b"/shared2/sys/SYSCONF" if mode & 3 == 1 => Device::Sysconf(0),
-                    b"/shared2/sys/SYSCONF" => return FS_ACCESS_DENIED,
+                    SYSCONF_PATH if mode & 3 == 1 => Device::Sysconf(0),
+                    SYSCONF_PATH => return FS_ACCESS_DENIED,
                     _ => return NO_DEVICE,
                 };
                 let Some(slot) = self.descriptors.iter().position(Option::is_none) else {
@@ -250,6 +261,23 @@ impl Buffer {
         }
         ram.dma_bytes(self.address, size)
     }
+
+    fn nand_path(self, ram: &WiiRam) -> Option<&[u8]> {
+        if self.size < NAND_PATH_SIZE {
+            return None;
+        }
+        let bytes = ram.read_bytes(self.address, NAND_PATH_SIZE)?;
+        let path = &bytes[..bytes.iter().position(|&byte| byte == 0)?];
+        let components = path.strip_prefix(b"/")?;
+        if !components.is_empty()
+            && components.split(|&byte| byte == b'/').any(|name| {
+                name.is_empty() || name.len() >= NAND_NAME_SLOT || matches!(name, b"." | b"..")
+            })
+        {
+            return None;
+        }
+        Some(path)
+    }
 }
 
 fn vectors<const N: usize>(ram: &WiiRam, request: u32, inputs: u32) -> Option<[Option<Buffer>; N]> {
@@ -263,6 +291,170 @@ fn vectors<const N: usize>(ram: &WiiRam, request: u32, inputs: u32) -> Option<[O
     Some(std::array::from_fn(|index| {
         Buffer::from_words(ram, list + index as u32 * 8)
     }))
+}
+
+// None denotes a directory. The namespace is entirely virtual and read-only.
+const NAND_SYSTEM_ENTRIES: &[(&[u8], Option<usize>)] = &[
+    (b"/", None),
+    (b"/shared2", None),
+    (b"/shared2/sys", None),
+    (SYSCONF_PATH, Some(sysconf::SIZE)),
+    (b"/title", None),
+];
+
+fn title_paths(id: u64) -> [String; 4] {
+    let group = format!("/title/{:08x}", id >> 32);
+    let title = format!("{group}/{:08x}", id as u32);
+    let data = format!("{title}/data");
+    let content = format!("{title}/content");
+    [group, title, data, content]
+}
+
+fn nand_entries(title: Option<&[String; 4]>) -> impl Iterator<Item = (&[u8], Option<usize>)> {
+    NAND_SYSTEM_ENTRIES.iter().copied().chain(
+        title
+            .into_iter()
+            .flatten()
+            .map(|path| (path.as_bytes(), None)),
+    )
+}
+
+fn nand_entry(path: &[u8], title: Option<&[String; 4]>) -> Result<Option<usize>, i32> {
+    nand_entries(title)
+        .find_map(|(name, size)| (path == name).then_some(size))
+        .ok_or(FS_NOT_FOUND)
+}
+
+fn nand_descendant<'a>(path: &[u8], entry: &'a [u8]) -> Option<&'a [u8]> {
+    let tail = entry.strip_prefix(path)?;
+    let rest = if path == b"/" {
+        tail
+    } else {
+        tail.strip_prefix(b"/")?
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn fs_request(ram: &mut WiiRam, command: u32, request: u32, title: Option<u64>) -> i32 {
+    let title = title.map(title_paths);
+    let title = title.as_ref();
+    let result = match (command, ram.read(request + 12, 4)) {
+        (IOCTL, Some(FS_GET_ATTRIBUTES)) => fs_attributes(ram, request, title),
+        (IOCTLV, Some(FS_READ_DIRECTORY)) => fs_read_directory(ram, request, title),
+        (IOCTLV, Some(FS_GET_USAGE)) => fs_usage(ram, request, title),
+        _ => Err(FS_INVALID),
+    };
+    result.map_or_else(|error| error, |()| 0)
+}
+
+fn fs_attributes(ram: &mut WiiRam, request: u32, title: Option<&[String; 4]>) -> Result<(), i32> {
+    const ATTRIBUTES_SIZE: usize = 74;
+    const MODES: usize = 6 + NAND_PATH_SIZE;
+    let path = Buffer::from_words(ram, request + 16)
+        .and_then(|input| input.nand_path(ram))
+        .ok_or(FS_INVALID)?;
+    nand_entry(path, title)?;
+    let modes = if path == b"/" { [0, 1, 1] } else { [1; 3] };
+    let output = Buffer::from_words(ram, request + 24)
+        .and_then(|output| output.output(ram, ATTRIBUTES_SIZE))
+        .ok_or(FS_INVALID)?;
+    // IOS writes UID, GID, permission modes and attributes. Leave its unused
+    // path field zeroed rather than exposing uninitialised stack bytes.
+    output.fill(0);
+    output[MODES..MODES + 3].copy_from_slice(&modes);
+    Ok(())
+}
+
+fn fs_read_directory(
+    ram: &mut WiiRam,
+    request: u32,
+    title: Option<&[String; 4]>,
+) -> Result<(), i32> {
+    let (path, count, names) = match ram.read(request + 16, 4) {
+        Some(1) => {
+            let [Some(path), Some(count)] = vectors(ram, request, 1).ok_or(FS_INVALID)? else {
+                return Err(FS_INVALID);
+            };
+            (path, count, None)
+        }
+        Some(2) => {
+            let [Some(path), Some(limit), names, Some(count)] =
+                vectors(ram, request, 2).ok_or(FS_INVALID)?
+            else {
+                return Err(FS_INVALID);
+            };
+            if limit.size != 4 {
+                return Err(FS_INVALID);
+            }
+            let limit = ram.read(limit.address, 4).ok_or(FS_INVALID)? as usize;
+            let size = limit.checked_mul(NAND_NAME_SLOT).ok_or(FS_INVALID)?;
+            if size == 0 {
+                // IOS permits a null array for a caller that requests no names.
+                let list = ram.read(request + 24, 4).ok_or(FS_INVALID)?;
+                if ram.read(list + 20, 4) != Some(0) {
+                    return Err(FS_INVALID);
+                }
+            } else if names.is_none_or(|buffer| buffer.size != size) {
+                return Err(FS_INVALID);
+            }
+            (path, count, Some((names, limit)))
+        }
+        _ => return Err(FS_INVALID),
+    };
+    if path.size != NAND_PATH_SIZE || count.size != 4 {
+        return Err(FS_INVALID);
+    }
+    let path = path.nand_path(ram).ok_or(FS_INVALID)?;
+    if nand_entry(path, title)?.is_some() {
+        return Err(FS_INVALID);
+    }
+    let mut children: Vec<_> = nand_entries(title)
+        .filter_map(|(entry, _)| nand_descendant(path, entry))
+        .filter(|name| !name.contains(&b'/'))
+        .collect();
+    children.sort_unstable_by(|left, right| right.cmp(left));
+    if let Some((names, limit)) = names {
+        children.truncate(limit);
+        if !children.is_empty() {
+            let names = names.ok_or(FS_INVALID)?;
+            let bytes = children.iter().map(|name| name.len() + 1).sum();
+            let output = names.output(ram, bytes).ok_or(FS_INVALID)?;
+            let mut at = 0;
+            for name in &children {
+                output[at..at + name.len()].copy_from_slice(name);
+                at += name.len();
+                output[at] = 0;
+                at += 1;
+            }
+        }
+    }
+    ram.write(count.address, 4, children.len() as u32);
+    Ok(())
+}
+
+fn fs_usage(ram: &mut WiiRam, request: u32, title: Option<&[String; 4]>) -> Result<(), i32> {
+    let [Some(path), Some(clusters), Some(inodes)] = vectors(ram, request, 1).ok_or(FS_INVALID)?
+    else {
+        return Err(FS_INVALID);
+    };
+    if path.size != NAND_PATH_SIZE || clusters.size != 4 || inodes.size != 4 {
+        return Err(FS_INVALID);
+    }
+    let path = path.nand_path(ram).ok_or(FS_INVALID)?;
+    if nand_entry(path, title)?.is_some() {
+        return Err(FS_INVALID);
+    }
+    let (used_clusters, used_inodes) = nand_entries(title)
+        .filter(|(entry, _)| entry == &path || nand_descendant(path, entry).is_some())
+        .fold((0, 0), |(clusters, inodes), (_, size)| {
+            (
+                clusters + size.unwrap_or(0).div_ceil(NAND_CLUSTER_SIZE),
+                inodes + 1,
+            )
+        });
+    ram.write(clusters.address, 4, used_clusters as u32);
+    ram.write(inodes.address, 4, used_inodes);
+    Ok(())
 }
 
 fn es_request(ram: &mut WiiRam, disc: &mut DiscInterface, request: u32) -> i32 {
@@ -398,6 +590,119 @@ fn complete(ipc: &mut Ipc, ram: &mut WiiRam, address: u32, command: u32, result:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::BootMachine;
+
+    fn write_words(ram: &mut WiiRam, address: u32, words: &[u32]) {
+        for (index, &word) in words.iter().enumerate() {
+            assert!(ram.write(address + index as u32 * 4, 4, word));
+        }
+    }
+
+    fn write_nand_path(ram: &mut WiiRam, address: u32, path: &[u8]) {
+        let buffer = ram.dma_bytes(address, NAND_PATH_SIZE).unwrap();
+        buffer.fill(0);
+        buffer[..path.len()].copy_from_slice(path);
+    }
+
+    #[test]
+    fn dev_fs_reports_attributes_for_the_virtual_sysconf_file() {
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        let registers = 0xcd00_0000;
+        let request = 0x1000;
+        let path = 0x1100;
+        let output = 0x1200;
+        let submit = |machine: &mut BootMachine, words: &[u32]| {
+            write_words(&mut machine.ram, request, words);
+            assert!(machine.write(registers, 4, request));
+            assert!(machine.write(registers + 4, 4, 1));
+            assert!(machine.write(registers + 4, 4, 2));
+            assert_eq!(machine.read(registers + 8, 4), Some(request));
+            assert_eq!(machine.ram.read(request, 4), Some(REPLY));
+            assert_eq!(machine.ram.read(request + 8, 4), Some(words[0]));
+            assert!(machine.write(registers + 4, 4, 4));
+            machine.ram.read(request + 4, 4).unwrap() as i32
+        };
+
+        write_nand_path(&mut machine.ram, path, b"/dev/fs");
+        let fd = submit(&mut machine, &[OPEN, 0, 0, path, 0, 0, 0, 0]);
+        assert_eq!(fd, FIRST_FD);
+
+        let getattr = [IOCTL, 0, fd as u32, FS_GET_ATTRIBUTES, path, 64, output, 74];
+        machine.ram.dma_bytes(output, 76).unwrap().fill(0xcc);
+        write_nand_path(&mut machine.ram, path, SYSCONF_PATH);
+        assert_eq!(submit(&mut machine, &getattr), 0);
+        assert_eq!(machine.ram.read_bytes(output, 70).unwrap(), &[0; 70]);
+        assert_eq!(
+            machine.ram.read_bytes(output + 70, 6).unwrap(),
+            &[1, 1, 1, 0, 0xcc, 0xcc]
+        );
+
+        machine.ram.dma_bytes(output, 76).unwrap().fill(0xcc);
+        write_nand_path(&mut machine.ram, path, b"/shared2/sys/absent");
+        assert_eq!(submit(&mut machine, &getattr), FS_NOT_FOUND);
+        write_nand_path(&mut machine.ram, path, b"/shared2/../SYSCONF");
+        assert_eq!(submit(&mut machine, &getattr), FS_INVALID);
+        assert_eq!(machine.ram.read_bytes(output, 76).unwrap(), &[0xcc; 76]);
+
+        write_nand_path(&mut machine.ram, path, SYSCONF_PATH);
+        let mut short = getattr;
+        short[7] = 73;
+        assert_eq!(submit(&mut machine, &short), FS_INVALID);
+        assert_eq!(machine.ram.read_bytes(output, 76).unwrap(), &[0xcc; 76]);
+    }
+
+    #[test]
+    fn virtual_nand_directory_listing_and_usage_follow_the_mounted_title() {
+        let mut ram = WiiRam::default();
+        let title = Some(0x0001_0000_5445_5354);
+        let request = 0x1000;
+        let list = 0x1100;
+        let path = 0x1200;
+        let size = 0x1300;
+        let names = 0x1400;
+        let count = 0x1500;
+        write_nand_path(&mut ram, path, b"/title/00010000/54455354");
+        write_words(
+            &mut ram,
+            request,
+            &[IOCTLV, 0, 3, FS_READ_DIRECTORY, 1, 1, list, 0],
+        );
+        write_words(&mut ram, list, &[path, 64, count, 4]);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, None), FS_NOT_FOUND);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), 0);
+        assert_eq!(ram.read(count, 4), Some(2));
+
+        write_words(&mut ram, request + 16, &[2, 2]);
+        write_words(&mut ram, size, &[2]);
+        write_words(&mut ram, list, &[path, 64, size, 4, names, 26, count, 4]);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), 0);
+        assert_eq!(ram.read_bytes(names, 13).unwrap(), b"data\0content\0");
+        assert_eq!(ram.read(count, 4), Some(2));
+
+        write_words(&mut ram, size, &[1]);
+        write_words(&mut ram, list + 20, &[13]);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), 0);
+        assert_eq!(ram.read_bytes(names, 5).unwrap(), b"data\0");
+        assert_eq!(ram.read(count, 4), Some(1));
+
+        write_words(&mut ram, size, &[0]);
+        write_words(&mut ram, list + 16, &[0, 0]);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), 0);
+        assert_eq!(ram.read(count, 4), Some(0));
+
+        write_nand_path(&mut ram, path, b"/shared2");
+        write_words(&mut ram, request + 12, &[FS_GET_USAGE, 1, 2]);
+        write_words(&mut ram, list, &[path, 64, size, 4, count, 4]);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), 0);
+        assert_eq!(ram.read(size, 4), Some(1)); // One 16 KiB SYSCONF cluster.
+        assert_eq!(ram.read(count, 4), Some(3)); // Two directories and one file.
+
+        write_nand_path(&mut ram, path, SYSCONF_PATH);
+        assert_eq!(fs_request(&mut ram, IOCTLV, request, title), FS_INVALID);
+        assert_eq!(ram.read(size, 4), Some(1));
+        assert_eq!(ram.read(count, 4), Some(3));
+    }
 
     #[test]
     fn ios_serves_a_read_only_system_configuration_with_independent_file_positions() {
