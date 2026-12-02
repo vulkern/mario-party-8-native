@@ -39,8 +39,12 @@ pub struct GxVertex {
     pub position_matrix: u8,
     pub normal: Option<[f32; 3]>,
     pub colors: [Option<[u8; 4]>; 2],
+    /// TEX0 attribute and matrix selection.
     pub texture_coordinate: Option<[f32; 2]>,
     pub texture_matrix: u8,
+    /// TEX1 attribute and matrix selection.
+    pub texture_coordinate_1: Option<[f32; 2]>,
+    pub texture_matrix_1: u8,
 }
 
 pub struct GxDraw<'a> {
@@ -299,27 +303,30 @@ impl Color {
 pub(crate) struct VertexLayout {
     position_matrix: bool,
     texture_matrix: bool,
+    texture_matrix_1: bool,
     position: Vector,
     normal: Option<Vector>,
     colors: [Option<Color>; 2],
     texture: Option<Vector>,
+    texture_1: Option<Vector>,
     pub(crate) packed_len: usize,
 }
 
 impl VertexLayout {
-    /// Supports position, one normal, both colors, and the first texture set.
+    /// Supports position, one normal, both colors, and the first two texture sets.
     /// Other vertex attributes stop decoding before consuming the packet.
     pub(crate) fn from_cp(cp: &[u32; 256], vat_index: usize) -> Result<Self, GxVertexError> {
         let lo = cp[0x50];
         let hi = cp[0x60];
         let vat = cp[0x70 + vat_index];
-        if lo & 0x1fc != 0 || hi & 0xfffc != 0 {
+        if lo & 0x1f8 != 0 || hi & 0xfff0 != 0 {
             return Err(GxVertexError::UnsupportedAttribute(
-                "texture coordinate or matrix set 1–7",
+                "texture coordinate or matrix set 2–7",
             ));
         }
         let position_matrix = lo & 1 != 0;
         let texture_matrix = lo & 2 != 0;
+        let texture_matrix_1 = lo & 4 != 0;
         let fraction = |shift: u8| ((vat >> shift) & 31) as u8;
         let dequantize = vat & (1 << 30) != 0;
         let position = Vector::from_vat(
@@ -362,8 +369,29 @@ impl VertexLayout {
                 )
             })
             .transpose()?;
+        let texture_1 = Source::field(hi, 2)
+            .map(|source| {
+                // TEX1 occupies the low nine bits of the independent VAT B word.
+                let vat_b = cp[0x80 + vat_index];
+                let format = ((vat_b >> 1) & 7) as u8;
+                let fraction = if dequantize || format >= 2 {
+                    ((vat_b >> 4) & 31) as u8
+                } else {
+                    0
+                };
+                Vector::from_vat(
+                    source,
+                    format,
+                    if vat_b & 1 == 0 { 1 } else { 2 },
+                    fraction,
+                    5,
+                    "texture coordinate 1",
+                )
+            })
+            .transpose()?;
         let packed_len = usize::from(position_matrix)
             + usize::from(texture_matrix)
+            + usize::from(texture_matrix_1)
             + position.packed_len()
             + normal.map_or(0, Vector::packed_len)
             + colors
@@ -371,14 +399,17 @@ impl VertexLayout {
                 .flatten()
                 .map(Color::packed_len)
                 .sum::<usize>()
-            + texture.map_or(0, Vector::packed_len);
+            + texture.map_or(0, Vector::packed_len)
+            + texture_1.map_or(0, Vector::packed_len);
         Ok(Self {
             position_matrix,
             texture_matrix,
+            texture_matrix_1,
             position,
             normal,
             colors,
             texture,
+            texture_1,
             packed_len,
         })
     }
@@ -407,6 +438,11 @@ impl VertexLayout {
             } else {
                 ((matrices >> 6) & 63) as u8
             };
+            let texture_matrix_1 = if self.texture_matrix_1 {
+                take(&mut stream, 1)?[0] & 63
+            } else {
+                ((matrices >> 12) & 63) as u8
+            };
             let position = self.position.read(&mut stream, cp, ram)?;
             let normal = self
                 .normal
@@ -424,6 +460,11 @@ impl VertexLayout {
                 .map(|vector| vector.read(&mut stream, cp, ram))
                 .transpose()?
                 .flatten();
+            let texture_coordinate_1 = self
+                .texture_1
+                .map(|vector| vector.read(&mut stream, cp, ram))
+                .transpose()?
+                .flatten();
             output.push(GxVertex {
                 position,
                 position_matrix,
@@ -431,6 +472,8 @@ impl VertexLayout {
                 colors,
                 texture_coordinate,
                 texture_matrix,
+                texture_coordinate_1,
+                texture_matrix_1,
             });
         }
         Ok(())
@@ -443,4 +486,69 @@ fn take<'a>(stream: &mut &'a [u8], bytes: usize) -> Result<&'a [u8], GxVertexErr
         .ok_or(GxVertexError::IncompleteVertex)?;
     *stream = rest;
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_independent_tex0_and_tex1_matrices_and_indexed_coordinates() {
+        let mut ram = WiiRam::default();
+        let mut cp = [0; 256];
+        let slot = 3;
+        cp[0x30] = 10 | (20 << 6) | (30 << 12);
+        cp[0x50] = 7 | (1 << 9); // Three matrix bytes, then direct XY position.
+        cp[0x60] = 1 | (3 << 2); // Direct TEX0 and 16-bit indexed TEX1.
+        cp[0x70 + slot] = (1 << 21) | (4 << 22); // TEX0 ST float.
+        cp[0x80 + slot] = 1 | (3 << 1) | (2 << 4); // TEX1 ST signed short, /4.
+        cp[0xa5] = 0x9000_2000;
+        cp[0xb5] = 8;
+        let tex1_address = 0x1000_2000 + 0x0102 * 8;
+        assert!(ram.write(tex1_address, 4, 0xfffa_000a));
+
+        let mut stream = vec![0xc3, 0xc6, 0xe9, 1, 2];
+        stream.extend_from_slice(&0.25_f32.to_be_bytes());
+        stream.extend_from_slice(&0.75_f32.to_be_bytes());
+        stream.extend_from_slice(&[1, 2]);
+        let layout = VertexLayout::from_cp(&cp, slot).unwrap();
+        assert_eq!(layout.packed_len, stream.len());
+        let mut output = Vec::new();
+        layout.decode(&stream, 1, &cp, &ram, &mut output).unwrap();
+        assert_eq!(
+            output,
+            [GxVertex {
+                position: Some([1.0, 2.0, 0.0]),
+                position_matrix: 3,
+                normal: None,
+                colors: [None; 2],
+                texture_coordinate: Some([0.25, 0.75]),
+                texture_matrix: 6,
+                texture_coordinate_1: Some([-1.5, 2.5]),
+                texture_matrix_1: 41,
+            }]
+        );
+
+        cp[0x50] &= !7;
+        let layout = VertexLayout::from_cp(&cp, slot).unwrap();
+        assert_eq!(layout.packed_len, stream.len() - 3);
+        layout
+            .decode(&stream[3..], 1, &cp, &ram, &mut output)
+            .unwrap();
+        assert_eq!(output[0].position_matrix, 10);
+        assert_eq!(output[0].texture_matrix, 20);
+        assert_eq!(output[0].texture_matrix_1, 30);
+        assert_eq!(output[0].texture_coordinate_1, Some([-1.5, 2.5]));
+
+        cp[0xa5] = 0x017f_ffff;
+        assert_eq!(
+            layout.decode(&stream[3..], 1, &cp, &ram, &mut output),
+            Err(GxVertexError::UnmappedIndex {
+                array: 5,
+                index: 0x0102,
+                address: 0x017f_ffff + 0x0102 * 8,
+            })
+        );
+        assert!(output.is_empty());
+    }
 }

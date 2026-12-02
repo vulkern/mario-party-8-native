@@ -911,6 +911,8 @@ mod tests {
             colors: [Some(color), None],
             texture_coordinate: None,
             texture_matrix: 0,
+            texture_coordinate_1: None,
+            texture_matrix_1: 0,
         })
     }
 

@@ -695,6 +695,8 @@ mod tests {
             assert_eq!(vertex.position_matrix, matrix);
             assert_eq!(vertex.texture_matrix, 2);
             assert_eq!(vertex.texture_coordinate, Some([-1.0, 4.0]));
+            assert_eq!(vertex.texture_matrix_1, 0);
+            assert_eq!(vertex.texture_coordinate_1, None);
             assert_eq!(vertex.colors, [Some([0x20, 0x40, 0x60, 0x80]), None]);
         }
         assert_eq!(result.vertices.len(), 3);
@@ -723,13 +725,13 @@ mod tests {
         assert_eq!(pixel.read(0x0e, 2), Some(0));
 
         gx.reset_stream();
-        gx.cp[0x60] = 1 << 2;
+        gx.cp[0x60] = 1 << 4;
         gx.push_burst(burst, &mut pixel, &mut ram);
         assert_eq!(
             gx.error,
             Some(GxDecodeError::Vertex {
                 opcode: 0x90,
-                error: GxVertexError::UnsupportedAttribute("texture coordinate or matrix set 1–7"),
+                error: GxVertexError::UnsupportedAttribute("texture coordinate or matrix set 2–7"),
             })
         );
         assert_eq!(pixel.read(0x0e, 2), Some(0));
