@@ -430,6 +430,12 @@ impl DspCore {
                 self.add_to_accumulator(acc, right);
                 self.apply_extension(writes);
             }
+            0x5c00..=0x5dff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                self.accumulators[acc] =
+                    self.subtract_with_flags(self.accumulators[acc], self.accumulators[1 - acc]);
+                self.apply_extension(writes);
+            }
             0x6800..=0x6bff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let value = self.secondary_accumulator(usize::from((op >> 9) & 1));
@@ -1173,6 +1179,61 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pal_subtracts_the_other_40_bit_accumulator_and_preserves_parallel_inputs() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x5d00_5d39));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_MUL_MODIFY | SR_40_BIT | SR_LOGIC_ZERO;
+        for (left, right, expected, flags) in [
+            (-1, -1, 0, SR_CARRY | SR_ZERO | SR_TOP_EQUAL),
+            (0, 1, -1, SR_SIGN | SR_TOP_EQUAL),
+            (0x1_0001, 0x1_0000, 1, SR_CARRY | SR_TOP_EQUAL),
+            (
+                -0x80_0000_0000,
+                1,
+                0x7f_ffff_ffff,
+                SR_CARRY | SR_OVERFLOW | SR_STICKY | SR_WIDE | SR_TOP_EQUAL,
+            ),
+            (
+                0x7f_ffff_ffff,
+                -1,
+                -0x80_0000_0000,
+                SR_OVERFLOW | SR_STICKY | SR_SIGN | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.pc = 0;
+            core.accumulators = [right, left];
+            core.registers[SR] = modes | SR_CARRY | SR_OVERFLOW;
+            core.step(&mut mail, &mut ram).unwrap(); // PAL SUB AC1, AC0 (0x5d00).
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators, [right, expected]);
+            assert_eq!(core.registers[SR], modes | flags);
+        }
+
+        core.accumulators = [0x1_0001, 0x3_beef];
+        core.registers[1] = 0x200;
+        core.step(&mut mail, &mut ram).unwrap(); // The store sees the pre-subtraction AC1.M.
+        assert_eq!(core.pc, 2);
+        assert_eq!(core.accumulators, [0x1_0001, 0x2_beee]);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_STICKY | SR_TOP_EQUAL
+        );
+        assert_eq!(core.data[0x200], 3);
+        assert_eq!(core.registers[1], 0x201);
+    }
 
     #[test]
     fn ax_stereo_staging_saturates_and_interleaves_right_then_left() {
