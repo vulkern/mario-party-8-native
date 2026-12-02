@@ -16,6 +16,7 @@ const UNSUPPORTED_FILTER: u32 = (3 << 5) | (3 << 19);
 const TLUT_ADDRESS_MASK: u32 = (1 << 10) - 1;
 const TLUT_BANK_BYTES: usize = 512;
 const TLUT_LINE_BYTES: usize = 32;
+const C14X2_ENTRIES: usize = 1 << 14;
 
 /// The GX palette memory populated by BP writes to LOADTLUT1.
 /// The backing store expands only when a command writes to a new range.
@@ -148,6 +149,7 @@ enum TextureFormat<'a> {
     Rgba8,
     Ci4(Palette<'a>),
     Ci8(Palette<'a>),
+    C14X2(Palette<'a>),
     Cmpr,
 }
 
@@ -167,6 +169,11 @@ impl<'a> TextureFormat<'a> {
             6 => Ok(Self::Rgba8),
             8 => Ok(Self::Ci4(Palette::from_state(tlut, selector, 16)?)),
             9 => Ok(Self::Ci8(Palette::from_state(tlut, selector, 256)?)),
+            10 => Ok(Self::C14X2(Palette::from_state(
+                tlut,
+                selector,
+                C14X2_ENTRIES,
+            )?)),
             14 => Ok(Self::Cmpr),
             _ => Err(GxTextureError::Format(format)),
         }
@@ -177,7 +184,7 @@ impl<'a> TextureFormat<'a> {
         match self {
             Self::I4 | Self::Ci4(_) | Self::Cmpr => (3, 3, 32),
             Self::I8 | Self::Ia4 | Self::Ci8(_) => (3, 2, 32),
-            Self::Ia8 | Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
+            Self::Ia8 | Self::Rgb565 | Self::Rgb5A3 | Self::C14X2(_) => (2, 2, 32),
             Self::Rgba8 => (2, 2, 64),
         }
     }
@@ -209,6 +216,9 @@ impl<'a> TextureFormat<'a> {
             }
             Self::Ci4(palette) => palette.decode(usize::from(nibble_index(tile, index))),
             Self::Ci8(palette) => palette.decode(usize::from(tile[index])),
+            Self::C14X2(palette) => {
+                palette.decode(c14x2_index(tile[2 * index], tile[2 * index + 1]))
+            }
             Self::Cmpr => decode_cmpr(tile, index),
         }
     }
@@ -221,6 +231,10 @@ fn intensity_alpha(intensity: u8, alpha: u8) -> [u8; 4] {
 fn nibble_index(tile: &[u8], index: usize) -> u8 {
     let shift = 4 * (1 - index % 2);
     (tile[index / 2] >> shift) & 15
+}
+
+fn c14x2_index(high: u8, low: u8) -> usize {
+    usize::from(u16::from_be_bytes([high, low]) & 0x3fff)
 }
 
 fn expand_5(value: u16) -> u8 {
@@ -411,12 +425,27 @@ impl<'a> GxTexture<'a> {
             tile_y_shift,
             tile_bytes,
         };
-        if let TextureFormat::Ci8(palette) = texture.format {
-            let entries = palette.bytes.len() / 2;
-            // The load may cover fewer than 256 entries. Ignore unused tile padding.
-            if entries < 256 && !texture.ci8_indices_fit(entries as u8) {
-                return Err(GxTextureError::PaletteUnloaded);
+        // A short TLUT is valid when it covers all visible palette indices.
+        match texture.format {
+            TextureFormat::Ci8(palette) => {
+                let entries = palette.bytes.len() / 2;
+                if entries < 256 && !texture.ci8_indices_fit(entries as u8) {
+                    return Err(GxTextureError::PaletteUnloaded);
+                }
             }
+            TextureFormat::C14X2(palette) => {
+                let entries = palette.bytes.len() / 2;
+                if entries < C14X2_ENTRIES
+                    && !texture.indexed_tiles_fit::<4, 2>(|bytes| {
+                        bytes
+                            .chunks_exact(2)
+                            .all(|word| c14x2_index(word[0], word[1]) < entries)
+                    })
+                {
+                    return Err(GxTextureError::PaletteUnloaded);
+                }
+            }
+            _ => {}
         }
         Ok(texture)
     }
@@ -453,27 +482,35 @@ impl<'a> GxTexture<'a> {
     }
 
     fn ci8_indices_fit(&self, entries: u8) -> bool {
-        let check = |bytes: &[u8]| {
+        self.indexed_tiles_fit::<8, 1>(|bytes| {
             bytes
                 .iter()
                 .copied()
                 .max()
                 .is_none_or(|index| index < entries)
-        };
-        if self.width.is_multiple_of(8) && self.height.is_multiple_of(4) {
+        })
+    }
+
+    fn indexed_tiles_fit<const TILE_WIDTH: usize, const INDEX_BYTES: usize>(
+        &self,
+        check: impl Fn(&[u8]) -> bool,
+    ) -> bool {
+        // CI8 and C14X2 each store four scanlines of eight bytes per tile.
+        const ROW_BYTES: usize = 8;
+        if self.width.is_multiple_of(TILE_WIDTH) && self.height.is_multiple_of(4) {
             return check(self.bytes);
         }
 
         for (tile_y, row) in self.bytes.chunks_exact(self.tiles_per_row * 32).enumerate() {
             let rows = (self.height - tile_y * 4).min(4);
             for (tile_x, tile) in row.chunks_exact(32).enumerate() {
-                let columns = (self.width - tile_x * 8).min(8);
-                let valid = if columns == 8 {
-                    check(&tile[..rows * 8])
+                let columns = (self.width - tile_x * TILE_WIDTH).min(TILE_WIDTH);
+                let valid = if columns == TILE_WIDTH {
+                    check(&tile[..rows * ROW_BYTES])
                 } else {
-                    tile.chunks_exact(8)
+                    tile.chunks_exact(ROW_BYTES)
                         .take(rows)
-                        .all(|line| check(&line[..columns]))
+                        .all(|line| check(&line[..columns * INDEX_BYTES]))
                 };
                 if !valid {
                     return false;
@@ -701,6 +738,71 @@ mod tests {
             GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
             Err(GxTextureError::PaletteUnloaded)
         ));
+    }
+
+    #[test]
+    fn validates_short_c14x2_palettes_and_masks_index_high_bits() {
+        let mut ram = WiiRam::default();
+        let source = ADDRESS + 128;
+        let bank = 0x248;
+        let mut tlut = GxTlut::default();
+        let palette = ram.dma_bytes(source, 25 * 32).unwrap();
+        palette[..2].copy_from_slice(&[201, 37]);
+        palette[774..776].copy_from_slice(&[15, 223]); // Entry 387.
+        palette[798..800].copy_from_slice(&[169, 9]); // Entry 399, last loaded.
+        tlut.load(source >> 5, bank | (25 << 10), &ram).unwrap();
+        ram.dma_bytes(source, 25 * 32).unwrap().fill(0); // The TLUT snapshots RAM.
+
+        let image = ram.dma_bytes(ADDRESS, 128).unwrap();
+        image.fill(255);
+        for y in 0..5 {
+            for x in 0..5 {
+                let offset = ((y / 4) * 2 + x / 4) * 32 + (y % 4) * 8 + (x % 4) * 2;
+                image[offset..offset + 2].copy_from_slice(&[0x80, 0]);
+            }
+        }
+        image[32..34].copy_from_slice(&0xc183_u16.to_be_bytes());
+        image[96..98].copy_from_slice(&0x418f_u16.to_be_bytes());
+        let mut bp = [0; 256];
+        bp[0x88] = (10 << 20) | (4 << 10) | 4;
+        bp[0x94] = ADDRESS >> 5;
+        bp[0x98] = bank; // IA8 palette.
+        bp[0x80] = MAG_LINEAR | MIN_LINEAR;
+        assert!(matches!(
+            GxTexture::from_bp(&bp, 0, &ram),
+            Err(GxTextureError::PaletteUnloaded)
+        ));
+        let texture = GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)).unwrap();
+        assert_eq!(texture.sample_nearest(0, 0), [37, 37, 37, 201]);
+        assert_eq!(texture.sample_nearest(4 << 7, 0), [223, 223, 223, 15]);
+        assert_eq!(texture.sample(4 << 7, 64), [130, 130, 130, 108]);
+        assert_eq!(texture.sample(i32::MAX, i32::MAX), [9, 9, 9, 169]);
+
+        ram.dma_bytes(ADDRESS + 96, 2)
+            .unwrap()
+            .copy_from_slice(&0xc190_u16.to_be_bytes()); // Entry 400 is not loaded.
+        assert!(matches!(
+            GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)),
+            Err(GxTextureError::PaletteUnloaded)
+        ));
+    }
+
+    #[test]
+    fn samples_the_final_c14x2_entry_after_a_full_32_kib_palette_load() {
+        let mut ram = WiiRam::default();
+        let source = ADDRESS + 32;
+        let bank = 0x280;
+        let mut tlut = GxTlut::default();
+        let palette = ram.dma_bytes(source, C14X2_ENTRIES * 2).unwrap();
+        palette[C14X2_ENTRIES * 2 - 2..].copy_from_slice(&[0x5a, 0x3c]);
+        tlut.load(source >> 5, bank | (1024 << 10), &ram).unwrap();
+        ram.dma_bytes(ADDRESS, 32).unwrap().fill(255);
+        let mut bp = [0; 256];
+        bp[0x88] = 10 << 20;
+        bp[0x94] = ADDRESS >> 5;
+        bp[0x98] = bank | (2 << 10); // RGB5A3 palette.
+        let texture = GxTexture::from_bp_with_tlut(&bp, 0, &ram, Some(&tlut)).unwrap();
+        assert_eq!(texture.sample_nearest(0, 0), [170, 51, 204, 182]);
     }
 
     #[test]
@@ -1025,10 +1127,10 @@ mod tests {
         bp[0x88] = 0; // A complete padded I4 tile is 32 bytes and fits here.
         assert!(GxTexture::from_bp(&bp, 0, &ram).is_ok());
         bp[0x94] = ADDRESS >> 5;
-        bp[0x88] = 10 << 20;
+        bp[0x88] = 11 << 20;
         assert!(matches!(
             GxTexture::from_bp(&bp, 0, &ram),
-            Err(GxTextureError::Format(10))
+            Err(GxTextureError::Format(11))
         ));
         bp[0x88] = 6 << 20;
         bp[0x80] = 1;
