@@ -10,6 +10,8 @@ const RAM_WORDS: usize = 0x1000;
 const CR: usize = 0x12;
 const SR: usize = 0x13;
 const ACM: usize = 0x1e;
+const CALL_STACK: usize = 0;
+const DATA_STACK: usize = 1;
 const SR_CARRY: u16 = 1;
 const SR_OVERFLOW: u16 = 2;
 const SR_ZERO: u16 = 4;
@@ -80,6 +82,7 @@ pub(crate) struct DspCore {
     instructions: Box<[u16]>,
     data: Box<[u16]>,
     registers: [u16; 32],
+    stacks: [DspStack; 4],
     accumulators: [i64; 2],
     dma: DspDma,
     pub(crate) pc: u16,
@@ -115,6 +118,7 @@ impl DspCore {
             instructions,
             data: vec![0; RAM_WORDS].into_boxed_slice(),
             registers,
+            stacks: std::array::from_fn(|_| DspStack::default()),
             accumulators: [0; 2],
             dma: DspDma::default(),
             pc: upload.entry,
@@ -155,11 +159,26 @@ impl DspCore {
                 self.halted = true;
                 self.pc = pc;
             }
+            0x0800..=0x0fff => {
+                let destination = 0x18 + usize::from((op >> 8) & 7);
+                self.load_register(destination, (op as i8 as i16) as u16);
+            }
             0x1200..=0x13ff => self.set_flag(1 << ((op & 7) + 6), op & 0x100 != 0),
-            0x0290..=0x029f => {
+            0x0290..=0x029f | 0x02b0..=0x02bf => {
                 let target = self.fetch()?;
                 if self.condition(op & 15) {
+                    if op & 0x20 != 0 {
+                        self.stacks[CALL_STACK].push(self.pc);
+                    }
                     self.pc = target;
+                }
+            }
+            0x02d0..=0x02df | 0x02f0..=0x02ff => {
+                if self.condition(op & 15) {
+                    if op & 0x20 != 0 {
+                        self.registers[SR] = self.stacks[DATA_STACK].pop();
+                    }
+                    self.pc = self.stacks[CALL_STACK].pop();
                 }
             }
             0x1600..=0x16ff => {
@@ -167,23 +186,45 @@ impl DspCore {
                 let value = self.fetch()?;
                 self.write_data(pc, address, value, mail, ram)?;
             }
+            0x1700..=0x17ff => {
+                if self.condition(op & 15) {
+                    if op & 0x10 != 0 {
+                        self.stacks[CALL_STACK].push(self.pc);
+                    }
+                    self.pc = self.registers[usize::from((op >> 5) & 7)];
+                }
+            }
             0x1c00..=0x1fff => {
-                let value = self.read_register(reg, unsupported)?;
+                let value = self.read_register(reg);
                 let destination = usize::from((op >> 5) & 0x1f);
-                self.load_register(destination, value, unsupported)?;
+                self.load_register(destination, value);
             }
             0x2000..=0x27ff => {
                 let address = self.short_address(op);
                 let value = self.read_data(pc, address, mail)?;
-                self.load_register(0x18 + usize::from((op >> 8) & 7), value, unsupported)?;
+                self.load_register(0x18 + usize::from((op >> 8) & 7), value);
             }
             0x2c00..=0x2fff => {
-                let value = self.read_register(0x1c + usize::from((op >> 8) & 3), unsupported)?;
+                let value = self.read_register(0x1c + usize::from((op >> 8) & 3));
                 self.write_data(pc, self.short_address(op), value, mail, ram)?;
             }
-            0x8100 | 0x8900 => {
-                self.accumulators[usize::from((op >> 11) & 1)] = 0;
-                self.result_flags(0, false, false, false, 0);
+            0x8100..=0x81ff | 0x8900..=0x89ff | 0xb100..=0xb1ff | 0xb900..=0xb9ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let accumulator = &mut self.accumulators[usize::from((op >> 11) & 1)];
+                if op & 0x2000 == 0 {
+                    *accumulator = 0; // CLR. TST only sets the flags.
+                }
+                let result = *accumulator;
+                self.result_flags(
+                    result,
+                    false,
+                    false,
+                    result != i64::from(result as i32),
+                    result >> 30,
+                );
+                for (register, value) in writes.into_iter().flatten() {
+                    self.load_register(register, value);
+                }
             }
             0x8200 => {
                 let [left, right] = self.accumulators;
@@ -208,16 +249,16 @@ impl DspCore {
             }
             _ if op & 0xffe0 == 0x0080 => {
                 let value = self.fetch()?;
-                self.load_register(reg, value, unsupported)?;
+                self.load_register(reg, value);
             }
             _ if op & 0xffe0 == 0x00c0 => {
                 let address = self.fetch()?;
                 let value = self.read_data(pc, address, mail)?;
-                self.load_register(reg, value, unsupported)?;
+                self.load_register(reg, value);
             }
             _ if op & 0xffe0 == 0x00e0 => {
                 let address = self.fetch()?;
-                let value = self.read_register(reg, unsupported)?;
+                let value = self.read_register(reg);
                 self.write_data(pc, address, value, mail, ram)?;
             }
             _ if matches!(op & 0xfeff, 0x02a0 | 0x02c0) => {
@@ -244,6 +285,66 @@ impl DspCore {
             _ => return Err(unsupported),
         }
         Ok(())
+    }
+
+    fn memory_extension(
+        &mut self,
+        pc: u16,
+        opcode: u16,
+        mail: &mut DspMailbox,
+        ram: &mut WiiRam,
+    ) -> Result<[Option<(usize, u16)>; 2], DspFault> {
+        let extension = opcode as u8;
+        let address_register = usize::from(extension & 3);
+        let address = self.registers[address_register];
+        let indexed = extension & 4 != 0;
+        let advance = || {
+            Some((
+                address_register,
+                self.advance_address(address_register, indexed),
+            ))
+        };
+        match extension {
+            0..=3 => Ok([None, None]),
+            0x20..=0x3f => {
+                let next = advance();
+                let value = self.read_register(0x1c + usize::from((extension >> 3) & 3));
+                self.write_data(pc, address, value, mail, ram)?;
+                Ok([None, next])
+            }
+            0x40..=0x7f => {
+                let next = advance();
+                let destination = 0x18 + usize::from((extension >> 3) & 7);
+                let value = self.read_data(pc, address, mail)?;
+                Ok([Some((destination, value)), next])
+            }
+            _ => Err(DspFault::Opcode { pc, opcode }),
+        }
+    }
+
+    fn advance_address(&self, register: usize, indexed: bool) -> u16 {
+        let address = u32::from(self.registers[register]);
+        let wrap = u32::from(self.registers[register + 8]);
+        let limit = (wrap | 1) << 1;
+        if !indexed {
+            let next = address + 1;
+            return if (next ^ address) > limit {
+                next.wrapping_sub(wrap + 1)
+            } else {
+                next
+            } as u16;
+        }
+        let step = self.registers[register + 4] as i16;
+        let offset = i32::from(step) as u32;
+        let next = address.wrapping_add(offset);
+        let changed = (next ^ address ^ offset) & limit;
+        if step >= 0 && changed > wrap {
+            next.wrapping_sub(wrap + 1) as u16
+        } else if step < 0 && ((next.wrapping_add(wrap + 1) ^ next) & changed) <= wrap {
+            next.wrapping_add(wrap + 1) as u16
+        } else {
+            next as u16
+        }
     }
 
     fn short_address(&self, opcode: u16) -> u16 {
@@ -301,9 +402,9 @@ impl DspCore {
         Ok(())
     }
 
-    fn read_register(&self, reg: usize, unsupported: DspFault) -> Result<u16, DspFault> {
-        let value = match reg {
-            0x0c..=0x0f => return Err(unsupported), // Hardware stacks need pop semantics.
+    fn read_register(&mut self, reg: usize) -> u16 {
+        match reg {
+            0x0c..=0x0f => self.stacks[reg - 0x0c].pop(),
             0x10..=0x11 => (self.accumulators[reg - 0x10] >> 32) as u16,
             0x1c..=0x1d => self.accumulators[reg - 0x1c] as u16,
             0x1e..=0x1f => {
@@ -315,18 +416,12 @@ impl DspCore {
                 }
             }
             _ => self.registers[reg],
-        };
-        Ok(value)
+        }
     }
 
-    fn load_register(
-        &mut self,
-        reg: usize,
-        value: u16,
-        unsupported: DspFault,
-    ) -> Result<(), DspFault> {
+    fn load_register(&mut self, reg: usize, value: u16) {
         match reg {
-            0x0c..=0x0f => return Err(unsupported),
+            0x0c..=0x0f => self.stacks[reg - 0x0c].push(value),
             0x10..=0x11 => {
                 let acc = &mut self.accumulators[reg - 0x10];
                 *acc = (*acc & 0xffff_ffff) | (i64::from(value as i8) << 32);
@@ -347,7 +442,6 @@ impl DspCore {
             }
             _ => self.registers[reg] = value,
         }
-        Ok(())
     }
 
     fn set_flag(&mut self, bit: u16, enabled: bool) {
@@ -394,6 +488,26 @@ impl DspCore {
 
 fn sign_40(value: i64) -> i64 {
     (value << 24) >> 24
+}
+
+#[derive(Default)]
+struct DspStack {
+    top: u16,
+    saved: [u16; 32],
+    pointer: usize,
+}
+
+impl DspStack {
+    fn push(&mut self, value: u16) {
+        self.pointer = (self.pointer + 1) % self.saved.len();
+        self.saved[self.pointer] = std::mem::replace(&mut self.top, value);
+    }
+
+    fn pop(&mut self) -> u16 {
+        let value = std::mem::replace(&mut self.top, self.saved[self.pointer]);
+        self.pointer = self.pointer.wrapping_sub(1) % self.saved.len();
+        value
+    }
 }
 
 #[derive(Default)]
@@ -453,6 +567,75 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_calls_and_stack_register_reads_restore_the_return_address() {
+        let words: [u16; 17] = [
+            0x02b5, 0x0001, // CALLZ not taken with the reset flags
+            0x02bf, 0x0005, // CALL immediate
+            0x0021, // HALT after both subroutines return
+            0x0081, 0x000d, // LRI AR1, 13
+            0x173f, // CALLR AR1
+            0x02df, // RET
+            0, 0, 0, 0, 0x1c4c, // MRR AR2, ST0 (pop return address)
+            0x1d82, // MRR ST0, AR2 (push it again)
+            0x02d5, // RETZ not taken
+            0x02df, // RET to instruction 8
+        ];
+        let mut ram = WiiRam::default();
+        for (index, word) in words.iter().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, u32::from(*word)));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 34,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        for expected_pc in [2, 5, 7, 13, 14, 15, 16, 8, 4, 4] {
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, expected_pc);
+        }
+        assert!(core.halted);
+        assert_eq!(core.registers[2], 8);
+        assert_eq!(core.stacks[CALL_STACK].top, 0);
+        assert_eq!(core.stacks[CALL_STACK].pointer, 0);
+    }
+
+    #[test]
+    fn paired_dsp_memory_operations_run_with_pre_instruction_values() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x8938_8978));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0] = 3;
+        core.registers[8] = 3;
+        core.load_register(0x1f, 0xaaa9);
+        core.data[0] = 0x2222;
+
+        core.step(&mut mail, &mut ram).unwrap(); // CLR AC1 and store its previous middle word
+        assert_eq!(core.data[3], 0xaaa9);
+        assert_eq!(core.registers[0], 0);
+        assert_eq!(core.accumulators[1], 0);
+        core.step(&mut mail, &mut ram).unwrap(); // CLR AC1 and load its middle word
+        assert_eq!(core.read_register(0x1f), 0x2222);
+        assert_eq!(core.registers[0], 1);
+        assert_ne!(core.registers[SR] & SR_ZERO, 0);
+    }
 
     #[test]
     fn transfers_big_endian_words_between_wii_and_dsp_memory() {
