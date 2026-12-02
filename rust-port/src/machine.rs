@@ -421,6 +421,11 @@ impl BootMachine {
     /// Take the next completed stereo PCM block from the DSP audio DMA.
     pub fn take_audio_pcm(&mut self) -> Option<AudioDmaBlock> {
         self.advance_audio_dma();
+        self.take_buffered_audio_pcm()
+    }
+
+    /// Drain one completed block without sampling the clock or advancing DMA.
+    pub fn take_buffered_audio_pcm(&mut self) -> Option<AudioDmaBlock> {
         self.audio_dma.pop_pcm()
     }
 

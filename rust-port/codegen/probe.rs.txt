@@ -230,9 +230,7 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     } else {
         println!("Rust boot execution wall time {:.3} s", elapsed.as_secs_f64());
     }
-    if let Some(block) = bus.0.take_audio_pcm() {
-        println!("DSP audio DMA supplied stereo PCM at {} Hz", block.sample_rate_hz);
-    }
+    report_audio(bus);
     if let Some((width, height)) = bus.0.capture_vi_rgba(&mut Vec::new()) {
         println!("VI selected an RGBA scanout of {width}x{height}");
     }
@@ -262,5 +260,28 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     let output = bus.0.take_debug_uart_output();
     if !output.is_empty() {
         println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
+    }
+}
+
+fn report_audio(bus: &mut System) {
+    let mut pending = bus.0.take_audio_pcm();
+    let mut frames = [0usize; 2];
+    let mut nonzero = 0;
+    let mut peak = [0u16; 2];
+    while let Some(block) = pending {
+        let rate = usize::from(block.sample_rate_hz == 48_000);
+        frames[rate] += block.frames.len();
+        for [left, right] in block.frames {
+            nonzero += usize::from(left != 0 || right != 0);
+            peak[0] = peak[0].max(left.unsigned_abs());
+            peak[1] = peak[1].max(right.unsigned_abs());
+        }
+        pending = bus.0.take_buffered_audio_pcm();
+    }
+    if frames != [0; 2] {
+        println!(
+            "Buffered Wii stereo PCM: {} frames at 32000 Hz, {} at 48000 Hz, {nonzero} nonzero, peak L/R {}/{}",
+            frames[0], frames[1], peak[0], peak[1]
+        );
     }
 }
