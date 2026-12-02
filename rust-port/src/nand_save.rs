@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Persistent storage for the mounted title's virtual NAND data directory.
+//! Persistent NAND data and temporary scratch storage for the mounted title.
 //!
 //! The caller provides an existing, application-controlled directory. Guest paths
 //! are keys in a private snapshot and are never used as host paths. Cooperating
@@ -12,6 +12,7 @@ use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 const MAGIC: &[u8; 8] = b"WIISAVE\x02";
 const MAGIC_V1: &[u8; 8] = b"WIISAVE\x01";
@@ -19,6 +20,8 @@ const PATH_BYTES: usize = 63;
 const NAME_BYTES: usize = 12;
 const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
+const SCRATCH_ROOT: &[u8] = b"/tmp";
+const SCRATCH_NAMESPACE: &[u8] = b"/tmp/sys";
 const DIRECTORY_TAG: u8 = 0;
 const FILE_TAG: u8 = 1;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -85,12 +88,13 @@ impl Default for SaveAttributes {
     }
 }
 
+#[derive(Debug, Clone)]
 struct StoredEntry {
     data: Entry,
     attributes: SaveAttributes,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Entry {
     Directory,
     File(Vec<u8>),
@@ -110,6 +114,7 @@ pub struct NandSave {
     host_root: PathBuf,
     title_id: u64,
     guest_root: String,
+    scratch: Mutex<Tree>,
 }
 
 impl NandSave {
@@ -122,6 +127,7 @@ impl NandSave {
             host_root: root.canonicalize()?,
             title_id,
             guest_root: format!("/title/{:08x}/{:08x}/data", title_id >> 32, title_id as u32),
+            scratch: Mutex::default(),
         };
         store.snapshot()?;
         Ok(store)
@@ -140,68 +146,79 @@ impl NandSave {
     }
 
     pub(crate) fn info(&self, path: &[u8]) -> Result<(SaveMetadata, SaveAttributes), SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.path(path)?;
         if path.is_empty() {
             return Ok((SaveMetadata::Directory, SaveAttributes::default()));
         }
-        self.snapshot()?
-            .get(path)
-            .map(|entry| (entry.data.metadata(), entry.attributes))
-            .ok_or(SaveError::NotFound)
+        self.read_tree(scratch, |tree| {
+            tree.get(path)
+                .map(|entry| (entry.data.metadata(), entry.attributes))
+                .ok_or(SaveError::NotFound)
+        })
     }
 
-    /// Determine whether a guest path names this data directory or a child.
+    /// Determine whether a guest path is handled by this title's NAND store.
     pub(crate) fn owns_path(&self, path: &[u8]) -> bool {
         let root = self.root_path().as_bytes();
-        path == root || is_descendant(path, root)
+        path == root || is_descendant(path, root) || is_scratch_path(path)
     }
 
     /// Count the requested directory and its descendants.
     pub(crate) fn usage(&self, path: &[u8], cluster_size: usize) -> Result<(u32, u32), SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.path(path)?;
-        let tree = self.snapshot()?;
-        require_directory(&tree, path)?;
-        let mut inodes = 1;
-        let mut clusters = 0;
-        for (key, stored) in &tree {
-            if path.is_empty() || is_descendant(key, path) {
-                inodes += 1;
-                if let Entry::File(data) = &stored.data {
-                    clusters += data.len().div_ceil(cluster_size) as u32;
+        self.read_tree(scratch, |tree| {
+            require_directory(tree, path)?;
+            let mut inodes = 1;
+            let mut clusters = 0;
+            for (key, stored) in tree {
+                if path.is_empty() || is_descendant(key, path) {
+                    inodes += 1;
+                    if let Entry::File(data) = &stored.data {
+                        clusters += data.len().div_ceil(cluster_size) as u32;
+                    }
                 }
             }
-        }
-        Ok((clusters, inodes))
+            Ok((clusters, inodes))
+        })
     }
 
     /// Return immediate child names in byte order.
     pub fn list(&self, path: &[u8]) -> Result<Vec<Vec<u8>>, SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.path(path)?;
-        let tree = self.snapshot()?;
-        require_directory(&tree, path)?;
-        Ok(tree
-            .keys()
-            .filter_map(|key| {
-                let (parent, name) = split_path(key);
-                (parent == path).then(|| name.to_vec())
-            })
-            .collect())
+        self.read_tree(scratch, |tree| {
+            require_directory(tree, path)?;
+            Ok(tree
+                .keys()
+                .filter_map(|key| {
+                    let (parent, name) = split_path(key);
+                    (parent == path).then(|| name.to_vec())
+                })
+                .collect())
+        })
     }
 
     /// Read into a caller-provided buffer, returning zero at or past EOF.
     pub fn read(&self, path: &[u8], offset: usize, output: &mut [u8]) -> Result<usize, SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.file_path(path)?;
-        let tree = self.snapshot()?;
-        let Entry::File(data) = &tree.get(path).ok_or(SaveError::NotFound)?.data else {
-            return Err(SaveError::IsDirectory);
-        };
-        let remaining = data.get(offset..).unwrap_or_default();
-        let count = remaining.len().min(output.len());
-        output[..count].copy_from_slice(&remaining[..count]);
-        Ok(count)
+        self.read_tree(scratch, |tree| {
+            let Entry::File(data) = &tree.get(path).ok_or(SaveError::NotFound)?.data else {
+                return Err(SaveError::IsDirectory);
+            };
+            let remaining = data.get(offset..).unwrap_or_default();
+            let count = remaining.len().min(output.len());
+            output[..count].copy_from_slice(&remaining[..count]);
+            Ok(count)
+        })
     }
 
     pub(crate) fn create_file(&self, path: &[u8], attrs: SaveAttributes) -> Result<(), SaveError> {
+        if path == SCRATCH_NAMESPACE {
+            return Err(SaveError::IsDirectory);
+        }
         self.create(path, Entry::File(Vec::new()), attrs)
     }
 
@@ -215,6 +232,7 @@ impl NandSave {
         data: Entry,
         attributes: SaveAttributes,
     ) -> Result<(), SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.path(path)?;
         if !valid_modes(attributes.modes) {
             return Err(SaveError::InvalidPath);
@@ -222,10 +240,13 @@ impl NandSave {
         if path.is_empty() {
             return Err(SaveError::AlreadyExists);
         }
-        self.update(|tree| {
+        self.update_tree(scratch, |tree| {
             require_directory(tree, split_path(path).0)?;
             if tree.contains_key(path) {
                 return Err(SaveError::AlreadyExists);
+            }
+            if tree.len() >= MAX_ENTRIES {
+                return Err(SaveError::NoSpace);
             }
             tree.insert(path.to_vec(), StoredEntry { data, attributes });
             Ok(())
@@ -240,13 +261,24 @@ impl NandSave {
                 SaveMetadata::File { .. } => Ok(0),
             };
         }
+        let scratch = is_scratch_path(path);
         let path = self.file_path(path)?;
-        self.update(|tree| {
+        self.update_tree(scratch, |tree| {
+            let all_bytes: usize = if scratch {
+                tree.values()
+                    .map(|entry| match &entry.data {
+                        Entry::Directory => 0,
+                        Entry::File(data) => data.len(),
+                    })
+                    .sum()
+            } else {
+                0
+            };
             let Entry::File(data) = &mut tree.get_mut(path).ok_or(SaveError::NotFound)?.data else {
                 return Err(SaveError::IsDirectory);
             };
             let end = offset.checked_add(input.len()).ok_or(SaveError::NoSpace)?;
-            if end > MAX_SNAPSHOT_BYTES {
+            if end > MAX_SNAPSHOT_BYTES - all_bytes.saturating_sub(data.len()) {
                 return Err(SaveError::NoSpace);
             }
             if data.len() < end {
@@ -259,8 +291,9 @@ impl NandSave {
 
     /// Remove a file or a whole directory subtree. The title root is permanent.
     pub fn remove(&self, path: &[u8]) -> Result<(), SaveError> {
+        let scratch = is_scratch_path(path);
         let path = self.child_path(path)?;
-        self.update(|tree| {
+        self.update_tree(scratch, |tree| {
             tree.remove(path).ok_or(SaveError::NotFound)?;
             tree.retain(|key, _| !is_descendant(key, path));
             Ok(())
@@ -269,9 +302,16 @@ impl NandSave {
 
     /// Atomically move a file or subtree, replacing an existing entry of the same kind.
     pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), SaveError> {
+        let scratch_source = is_scratch_path(from);
+        if is_scratch_path(to) {
+            return Err(SaveError::InvalidPath);
+        }
         let from_full = from;
         let from = self.child_path(from_full)?;
         let to = self.child_path(to)?;
+        if scratch_source {
+            return self.commit_scratch_file(from, to);
+        }
         if from == to {
             return self.metadata(from_full).map(|_| ());
         }
@@ -316,6 +356,15 @@ impl NandSave {
     }
 
     fn path<'a>(&self, full: &'a [u8]) -> Result<&'a [u8], SaveError> {
+        if is_scratch_path(full) {
+            if full == SCRATCH_ROOT {
+                return Ok(&[]);
+            }
+            let relative = &full[SCRATCH_ROOT.len() + 1..];
+            return valid_relative(relative, PATH_BYTES - SCRATCH_ROOT.len() - 1)
+                .then_some(relative)
+                .ok_or(SaveError::InvalidPath);
+        }
         if full == self.guest_root.as_bytes() {
             return Ok(&[]);
         }
@@ -347,6 +396,57 @@ impl NandSave {
             return Err(SaveError::IsDirectory);
         }
         Ok(path)
+    }
+
+    fn scratch(&self) -> Result<MutexGuard<'_, Tree>, SaveError> {
+        self.scratch.lock().map_err(|_| SaveError::Busy)
+    }
+
+    fn read_tree<T>(
+        &self,
+        scratch: bool,
+        read: impl FnOnce(&Tree) -> Result<T, SaveError>,
+    ) -> Result<T, SaveError> {
+        if scratch {
+            let tree = self.scratch()?;
+            read(&tree)
+        } else {
+            read(&self.snapshot()?)
+        }
+    }
+
+    fn update_tree<T>(
+        &self,
+        scratch: bool,
+        write: impl FnOnce(&mut Tree) -> Result<T, SaveError>,
+    ) -> Result<T, SaveError> {
+        if scratch {
+            let mut tree = self.scratch()?;
+            write(&mut tree)
+        } else {
+            self.update(write)
+        }
+    }
+
+    fn commit_scratch_file(&self, from: &[u8], to: &[u8]) -> Result<(), SaveError> {
+        let mut scratch = self.scratch()?;
+        let entry = scratch.get(from).ok_or(SaveError::NotFound)?;
+        if matches!(entry.data, Entry::Directory) {
+            return Err(SaveError::IsDirectory);
+        }
+        self.update(|tree| {
+            require_directory(tree, split_path(to).0)?;
+            if matches!(
+                tree.get(to).map(|entry| &entry.data),
+                Some(Entry::Directory)
+            ) {
+                return Err(SaveError::IsDirectory);
+            }
+            tree.insert(to.to_vec(), entry.clone());
+            Ok(())
+        })?;
+        scratch.remove(from);
+        Ok(())
     }
 
     fn verify_root(&self) -> Result<(), SaveError> {
@@ -488,6 +588,10 @@ fn valid_modes(modes: [u8; 3]) -> bool {
 fn is_descendant(path: &[u8], parent: &[u8]) -> bool {
     path.strip_prefix(parent)
         .is_some_and(|suffix| suffix.starts_with(b"/"))
+}
+
+fn is_scratch_path(path: &[u8]) -> bool {
+    path == SCRATCH_ROOT || path == SCRATCH_NAMESPACE || is_descendant(path, SCRATCH_NAMESPACE)
 }
 
 fn decode(bytes: &[u8], max_relative: usize) -> Result<Tree, SaveError> {

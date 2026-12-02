@@ -828,6 +828,7 @@ const NAND_SYSTEM_ENTRIES: &[(&[u8], Option<usize>)] = &[
     (b"/title/00000001/00000002", None),
     (b"/title/00000001/00000002/data", None),
     (CONSOLE_SETTINGS_PATH, Some(sysconf::CONSOLE_SETTINGS_SIZE)),
+    (b"/tmp", None),
 ];
 
 fn title_paths(id: u64) -> [String; 4] {
@@ -2381,6 +2382,182 @@ mod tests {
         bytes[TABLE + 16..TABLE + 24].copy_from_slice(&(TMD as u64).to_le_bytes());
         bytes[TABLE + 24..TABLE + 32].copy_from_slice(&((TABLE - TMD) as u64).to_le_bytes());
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn resort_safe_open_replaces_title_data_only_after_scratch_close_and_rename() {
+        const TITLE: u64 = 0x0001_0000_5350_3250;
+        const SAVE: &[u8] = b"/title/00010000/53503250/data/save.bin";
+        const FOREIGN: &[u8] = b"/title/00010000/524D3850/data/save.bin";
+        const TEMP_DIR: &[u8] = b"/tmp/sys/00000000";
+        const TEMP_FILE: &[u8] = b"/tmp/sys/00000000/save.bin";
+        let root = TestDirectory::new();
+        let disc = root.path().join("resort.wrd");
+        write_disc_with_title(&disc, TITLE);
+        let persistent = NandSave::open(root.path(), TITLE).unwrap();
+        persistent
+            .create_file(SAVE, SaveAttributes::default())
+            .unwrap();
+        persistent.write_at(SAVE, 0, b"old").unwrap();
+
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        machine.mount_disc(&disc).unwrap();
+        machine.set_save_directory(root.path()).unwrap();
+        let request = 0x1000;
+        let input = 0x1100;
+        let output = 0x1200;
+        let submit = |machine: &mut BootMachine, words: &[u32]| submit_ipc(machine, request, words);
+        write_nand_path(&mut machine.ram, input, b"/dev/fs");
+        let fs = submit(&mut machine, &[OPEN, 0, 0, input, 0, 0, 0, 0]) as u32;
+        assert_eq!(fs, FIRST_FD as u32);
+        let create = |machine: &mut BootMachine, op, path, attrs| {
+            write_nand_path(&mut machine.ram, input + FS_ATTR_PATH as u32, path);
+            machine
+                .ram
+                .dma_bytes(input + FS_ATTR_MODES as u32, 4)
+                .unwrap()
+                .copy_from_slice(attrs);
+            submit(
+                machine,
+                &[IOCTL, 0, fs, op, input, FS_ATTR_BYTES as u32, 0, 0],
+            )
+        };
+        let open = |machine: &mut BootMachine, path, mode| {
+            write_nand_path(&mut machine.ram, input, path);
+            submit(machine, &[OPEN, 0, 0, input, mode, 0, 0, 0])
+        };
+
+        // The SDK tolerates an already present /tmp/sys and copies the original's attributes.
+        assert_eq!(
+            create(
+                &mut machine,
+                FS_CREATE_DIRECTORY,
+                b"/tmp/sys",
+                &[3, 3, 3, 0]
+            ),
+            0
+        );
+        assert_eq!(
+            create(
+                &mut machine,
+                FS_CREATE_DIRECTORY,
+                b"/tmp/sys",
+                &[3, 3, 3, 0]
+            ),
+            FS_ALREADY_EXISTS
+        );
+        assert_eq!(
+            create(
+                &mut machine,
+                FS_CREATE_DIRECTORY,
+                b"/tmp/unrelated",
+                &[3, 0, 0, 0]
+            ),
+            FS_ACCESS_DENIED
+        );
+        assert_eq!(
+            create(
+                &mut machine,
+                FS_CREATE_DIRECTORY,
+                b"/tmp/sys/../escape",
+                &[3, 0, 0, 0]
+            ),
+            FS_INVALID
+        );
+        write_nand_path(&mut machine.ram, input, SAVE);
+        assert_eq!(
+            submit(
+                &mut machine,
+                &[IOCTL, 0, fs, FS_GET_ATTRIBUTES, input, 64, output, 74]
+            ),
+            0
+        );
+        let attrs: [u8; 4] = machine
+            .ram
+            .read_bytes(output + FS_ATTR_MODES as u32, 4)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let original = open(&mut machine, SAVE, MODE_READ) as u32;
+        assert_eq!(
+            create(&mut machine, FS_CREATE_DIRECTORY, TEMP_DIR, &[3, 0, 0, 0]),
+            0
+        );
+        assert_eq!(create(&mut machine, FS_CREATE_FILE, TEMP_FILE, &attrs), 0);
+        let scratch = open(&mut machine, TEMP_FILE, MODE_READ | MODE_WRITE) as u32;
+        assert_eq!((original, scratch), (fs + 1, fs + 2));
+        assert_eq!(
+            submit(&mut machine, &[READ, 0, original, output, 3, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            submit(&mut machine, &[WRITE, 0, scratch, output, 3, 0, 0, 0]),
+            3
+        );
+        assert_eq!(submit(&mut machine, &[SEEK, 0, scratch, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            submit(&mut machine, &[READ, 0, scratch, output, 3, 0, 0, 0]),
+            3
+        );
+        assert_eq!(machine.ram.read_bytes(output, 3).unwrap(), b"old");
+        assert_eq!(submit(&mut machine, &[SEEK, 0, scratch, 0, 0, 0, 0, 0]), 0);
+        machine
+            .ram
+            .dma_bytes(output, 3)
+            .unwrap()
+            .copy_from_slice(b"new");
+        assert_eq!(
+            submit(&mut machine, &[WRITE, 0, scratch, output, 3, 0, 0, 0]),
+            3
+        );
+
+        write_nand_path(&mut machine.ram, input, TEMP_FILE);
+        write_nand_path(&mut machine.ram, input + 64, SAVE);
+        let rename = [IOCTL, 0, fs, FS_RENAME, input, 128, 0, 0];
+        assert_eq!(submit(&mut machine, &rename), FS_IN_USE);
+        assert_eq!(submit(&mut machine, &[CLOSE, 0, scratch, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            submit(&mut machine, &[CLOSE, 0, original, 0, 0, 0, 0, 0]),
+            0
+        );
+        write_nand_path(&mut machine.ram, input + 64, FOREIGN);
+        assert_eq!(submit(&mut machine, &rename), FS_ACCESS_DENIED);
+        write_nand_path(&mut machine.ram, input + 64, SAVE);
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(format!("{TITLE:016x}.nand-save.lock")))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(submit(&mut machine, &rename), FS_IN_USE);
+        let mut saved = [0; 3];
+        assert_eq!(persistent.read(SAVE, 0, &mut saved), Ok(3));
+        assert_eq!(&saved, b"old");
+        drop(lock);
+        assert_eq!(submit(&mut machine, &rename), 0);
+        assert_eq!(persistent.read(SAVE, 0, &mut saved), Ok(3));
+        assert_eq!(&saved, b"new");
+        assert_eq!(submit(&mut machine, &rename), FS_NOT_FOUND);
+        write_nand_path(&mut machine.ram, input, TEMP_DIR);
+        assert_eq!(
+            submit(&mut machine, &[IOCTL, 0, fs, FS_DELETE, input, 64, 0, 0]),
+            0
+        );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 3);
+
+        machine.mount_disc(&disc).unwrap();
+        machine.set_save_directory(root.path()).unwrap();
+        assert_eq!(open(&mut machine, TEMP_FILE, MODE_READ), FS_NOT_FOUND);
+        assert_eq!(
+            create(
+                &mut machine,
+                FS_CREATE_DIRECTORY,
+                b"/tmp/sys",
+                &[3, 3, 3, 0]
+            ),
+            0
+        );
     }
 
     #[test]
