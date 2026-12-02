@@ -174,6 +174,77 @@ pub trait Bus {
 }
 
 #[allow(dead_code)]
+#[inline]
+fn load_integer<const WIDTH: u8, const SIGNED: bool>(
+    state: &mut State,
+    bus: &mut impl Bus,
+    address: u32,
+    register: usize,
+) -> Result<(), Exit> {
+    let value = bus.read(address, WIDTH).ok_or(Exit::Memory {
+        pc: state.pc,
+        address,
+        bytes: WIDTH,
+    })?;
+    state.r[register] = match (WIDTH, SIGNED) {
+        (1, _) => u32::from(value as u8),
+        (2, false) => u32::from(value as u16),
+        (2, true) => value as i16 as u32,
+        _ => value,
+    };
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[inline]
+fn store_integer<const WIDTH: u8>(
+    state: &State,
+    bus: &mut impl Bus,
+    address: u32,
+    register: usize,
+) -> Result<(), Exit> {
+    let value = state.r[register];
+    let value = match WIDTH {
+        1 => u32::from(value as u8),
+        2 => u32::from(value as u16),
+        _ => value,
+    };
+    if !bus.write(address, WIDTH, value) {
+        return Err(Exit::Memory {
+            pc: state.pc,
+            address,
+            bytes: WIDTH,
+        });
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn transfer_words<const LOAD: bool>(
+    state: &mut State,
+    bus: &mut impl Bus,
+    mut address: u32,
+    first_register: usize,
+) -> Result<(), Exit> {
+    if address & 3 != 0 {
+        return Err(Exit::Memory {
+            pc: state.pc,
+            address,
+            bytes: 4,
+        });
+    }
+    for register in first_register..32 {
+        if LOAD {
+            load_integer::<4, false>(state, bus, address, register)?;
+        } else {
+            store_integer::<4>(state, bus, address, register)?;
+        }
+        address = address.wrapping_add(4);
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub fn run(state: &mut State, memory: &mut [u8], memory_base: u32, budget: usize) -> Exit {
     run_with_bus(
         state,

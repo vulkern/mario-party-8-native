@@ -175,8 +175,7 @@ fn compile_linked_text(
         for (index, bytes) in bytes.chunks_exact(4).enumerate() {
             let pc = base + (index * 4) as u32;
             let word = u32::from_be_bytes(bytes.try_into().unwrap());
-            let std::collections::btree_map::Entry::Vacant(entry) = code.entry((pc, word))
-            else {
+            let std::collections::btree_map::Entry::Vacant(entry) = code.entry((pc, word)) else {
                 continue;
             };
             entry.insert(compile_instruction(pc, word)?);
@@ -319,7 +318,9 @@ fn translate_all_text(
     // guest-address order without retaining generated bodies for all DOL words.
     paged_source(std::iter::from_fn(|| {
         if let Some(&((linked_pc, _), _)) = linked.peek()
-            && dol_words.peek().is_none_or(|&(dol_pc, _)| linked_pc < dol_pc)
+            && dol_words
+                .peek()
+                .is_none_or(|&(dol_pc, _)| linked_pc < dol_pc)
         {
             let ((pc, expected), instruction) = linked.next().unwrap();
             return Some(Ok((pc, instruction, Some(expected))));
@@ -346,11 +347,13 @@ fn paged_source(
 ) -> Result<String, Error> {
     // Keep rustc from lowering an entire title-sized match as one function.
     const PAGE_SHIFT: u32 = 12;
+    const PAGE_MASK: u32 = (1 << PAGE_SHIFT) - 1;
     // Put each 64 KiB address range in its own Rust module so incremental
     // rustc can compile its specialized page functions in a separate unit.
     const GROUP_SHIFT: u32 = 4;
     let mut source = module_header();
     let mut pages: Vec<u32> = Vec::new();
+    let mut occupied = [0u64; (1 << PAGE_SHIFT) / (4 * u64::BITS as usize)];
     let mut code = code.into_iter().peekable();
     while let Some(entry) = code.next() {
         let (address, instruction, expected) = entry?;
@@ -358,8 +361,9 @@ fn paged_source(
         if pages.last() != Some(&page) {
             let group = page >> GROUP_SHIFT;
             let previous_group = pages.last().map(|page| page >> GROUP_SHIFT);
-            if !pages.is_empty() {
-                dispatcher_end(&mut source);
+            if let Some(&previous) = pages.last() {
+                finish_page(&mut source, previous, &occupied);
+                occupied.fill(0);
             }
             if previous_group != Some(group) {
                 if previous_group.is_some() {
@@ -368,8 +372,34 @@ fn paged_source(
                 writeln!(source, "mod group_{group:x} {{\nuse super::*;").unwrap();
             }
             pages.push(page);
-            writeln!(source, "#[allow(unused_variables)]\npub(super) fn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{\n    let mut checked_address = Some(first_address);\n    loop {{\n        let code_address = if let Some(address) = checked_address.take() {{\n            address\n        }} else {{\n            state.poll_async_exceptions(bus, *budget);\n            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}\n            state.code_address(bus)\n        }};\n        match code_address {{").unwrap();
+            writeln!(source, "#[allow(unused_variables)]
+pub(super) fn page_{page:x}(state: &mut State, bus: &mut impl Bus, budget: &mut usize, first_address: u32) -> Exit {{
+    let mut checked_address = Some(first_address);
+    loop {{
+        let code_address = if let Some(address) = checked_address.take() {{
+            address
+        }} else {{
+            state.poll_async_exceptions(bus, *budget);
+            if state.at_exception_vector() {{ return Exit::Outside(state.pc); }}
+            state.code_address(bus)
+        }};
+        if *budget == 0 {{
+            let slot = ((code_address & {PAGE_MASK:#x}) >> 2) as usize;
+            return if code_address >> {PAGE_SHIFT} == {page:#x}
+                && code_address & 3 == 0
+                && (OCCUPIED_{page:X}[slot / 64] >> (slot % 64)) & 1 != 0
+            {{
+                Exit::Budget
+            }} else {{
+                Exit::Outside(state.pc)
+            }};
+        }}
+        match code_address {{").unwrap();
         }
+        // All DOL text and linked snapshots contain aligned PowerPC words.
+        debug_assert_eq!(address & 3, 0);
+        let slot = ((address & PAGE_MASK) >> 2) as usize;
+        occupied[slot / 64] |= 1 << (slot % 64);
         write_arm_start(&mut source, address);
         let same_address = |entry: &Result<CompiledInstruction, Error>| matches!(entry, Ok((next, _, Some(_))) if *next == address);
         if let Some(word) = expected
@@ -393,8 +423,8 @@ fn paged_source(
         }
         source.push_str("            }\n");
     }
-    if !pages.is_empty() {
-        dispatcher_end(&mut source);
+    if let Some(&page) = pages.last() {
+        finish_page(&mut source, page, &occupied);
         source.push_str("}\n");
     }
     write_run_start(&mut source);
@@ -420,6 +450,16 @@ fn paged_source(
     Ok(source)
 }
 
+fn finish_page(source: &mut String, page: u32, occupied: &[u64]) {
+    dispatcher_end(source);
+    writeln!(
+        source,
+        "const OCCUPIED_{page:X}: [u64; {}] = {occupied:?};",
+        occupied.len()
+    )
+    .unwrap();
+}
+
 #[cfg(test)]
 #[test]
 fn paged_source_groups_neighboring_pages_by_address() {
@@ -436,6 +476,26 @@ fn paged_source_groups_neighboring_pages_by_address() {
     assert!(source.contains("0x8000f => group_8000::page_8000f("));
     assert!(source.contains("0x80010 => group_8001::page_80010("));
     assert!(source.contains("0x80030 => group_8003::page_80030("));
+}
+
+#[cfg(test)]
+#[test]
+fn paged_empty_budget_marks_unsupported_and_linked_addresses() {
+    let source = paged_source([
+        Ok((0x8000_4000, Err(0x4400_0000), None)),
+        Ok((0x8000_4008, Ok((String::new(), true)), Some(0x6000_0000))),
+        Ok((0x8000_4008, Err(0x4400_0000), Some(0x4400_0000))),
+        Ok((0x8000_4ffc, Ok((String::new(), true)), None)),
+        Ok((0x8000_5004, Ok((String::new(), true)), None)),
+    ])
+    .unwrap();
+    let mut first_page = [0u64; 16];
+    first_page[0] = 0b101;
+    first_page[15] = 1 << 63;
+    let mut next_page = [0u64; 16];
+    next_page[0] = 0b10;
+    assert!(source.contains(&format!("const OCCUPIED_80004: [u64; 16] = {first_page:?};")));
+    assert!(source.contains(&format!("const OCCUPIED_80005: [u64; 16] = {next_page:?};")));
 }
 
 fn module_header() -> String {
@@ -485,14 +545,13 @@ fn write_exception_dispatch(source: &mut String, boundary_already_polled: bool) 
 
 fn write_arm(source: &mut String, address: u32, body: &str, falls_through: bool) {
     write_arm_start(source, address);
+    source.push_str("                if *budget == 0 { return Exit::Budget; }\n");
     write_arm_body(source, body, falls_through);
     source.push_str("            }\n");
 }
 
 fn write_arm_start(source: &mut String, address: u32) {
-    writeln!(source,
-        "            {address:#010x} => {{\n                if *budget == 0 {{ return Exit::Budget; }}"
-    ).unwrap();
+    writeln!(source, "            {address:#010x} => {{").unwrap();
 }
 
 fn write_linked_variant(source: &mut String, word: u32, instruction: InstructionBody) {
@@ -901,26 +960,14 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             };
             line!("let address = {base}.wrapping_add({offset});");
             if load {
-                line!("let Some(value) = bus.read(address, {bytes}) else {{");
-                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
-                line!("}};");
-                let conversion = match operation {
-                    32 => "value",
-                    34 => "u32::from(value as u8)",
-                    40 => "u32::from(value as u16)",
-                    42 => "value as i16 as u32",
-                    _ => unreachable!(),
-                };
-                line!("state.r[{rs}] = {conversion};");
+                let signed = operation == 42;
+                line!(
+                    "if let Err(exit) = load_integer::<{bytes}, {signed}>(state, bus, address, {rs}) {{ return exit; }}"
+                );
             } else {
-                let mask = match bytes {
-                    1 => " & 0xff",
-                    2 => " & 0xffff",
-                    _ => "",
-                };
-                line!("if !bus.write(address, {bytes}, state.r[{rs}]{mask}) {{");
-                line!("    return Exit::Memory {{ pc: state.pc, address, bytes: {bytes} }};");
-                line!("}}");
+                line!(
+                    "if let Err(exit) = store_integer::<{bytes}>(state, bus, address, {rs}) {{ return exit; }}"
+                );
             }
             if update {
                 line!("state.r[{ra}] = address;");
@@ -930,23 +977,11 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
             if opcode == 46 && ra >= rs {
                 return Err(Error::Unsupported { address, word });
             }
-            line!("let mut address = {base}.wrapping_add({signed:#010x});");
+            let load = opcode == 46;
+            line!("let address = {base}.wrapping_add({signed:#010x});");
             line!(
-                "if address & 3 != 0 {{ return Exit::Memory {{ pc: state.pc, address, bytes: 4 }}; }}"
+                "if let Err(exit) = transfer_words::<{load}>(state, bus, address, {rs}) {{ return exit; }}"
             );
-            line!("for register in {rs}..32 {{");
-            if opcode == 46 {
-                line!("    let Some(value) = bus.read(address, 4) else {{");
-                line!("        return Exit::Memory {{ pc: state.pc, address, bytes: 4 }};");
-                line!("    }};");
-                line!("    state.r[register] = value;");
-            } else {
-                line!("    if !bus.write(address, 4, state.r[register]) {{");
-                line!("        return Exit::Memory {{ pc: state.pc, address, bytes: 4 }};");
-                line!("    }}");
-            }
-            line!("    address = address.wrapping_add(4);");
-            line!("}}");
         }
         48..=55 | 31 if opcode != 31 || matches!(indexed_transfer, Some(48..=55)) => {
             let transfer = indexed_transfer.unwrap_or(opcode);
@@ -1074,9 +1109,18 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 "state.compare_floats({cr_shift}, state.fpr[{ra}][{lane}], state.fpr[{rb}][{lane}], {ordered});"
             );
         }
-        4 | 59 | 63 if ra == 0 && matches!((opcode, extended), (4, 24 | 26) | (59, 24) | (63, 26)) => {
-            let operation = if extended == 24 { "Reciprocal" } else { "ReciprocalSquareRoot" };
-            line!("state.float_estimate({rs}, {rb}, {}, FloatEstimate::{operation});", opcode == 4);
+        4 | 59 | 63
+            if ra == 0 && matches!((opcode, extended), (4, 24 | 26) | (59, 24) | (63, 26)) =>
+        {
+            let operation = if extended == 24 {
+                "Reciprocal"
+            } else {
+                "ReciprocalSquareRoot"
+            };
+            line!(
+                "state.float_estimate({rs}, {rb}, {}, FloatEstimate::{operation});",
+                opcode == 4
+            );
             if word & 1 != 0 {
                 line!("state.record_fpscr();");
             }
