@@ -15,8 +15,16 @@ enum FloatFormat {
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum FloatOperation {
+    Add,
+    Subtract,
     Multiply,
     Divide,
+}
+
+impl FloatOperation {
+    fn is_sum(self) -> bool {
+        matches!(self, Self::Add | Self::Subtract)
+    }
 }
 
 #[allow(dead_code)]
@@ -57,6 +65,14 @@ impl State {
         if !paired && matches!(operation, FloatOperation::Multiply)
             || first & !FP64_SIGN > FP64_INFINITY
             || second & !FP64_SIGN > FP64_INFINITY
+            || operation.is_sum()
+                && ([left0, right0]
+                    .into_iter()
+                    .any(|bits| bits & !FP64_SIGN == FP64_INFINITY)
+                    || paired
+                        && [left1, right1]
+                            .into_iter()
+                            .any(|bits| bits & !FP64_SIGN == FP64_INFINITY))
         {
             self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
         }
@@ -114,6 +130,29 @@ impl State {
             };
         let right_abs = right & !FP64_SIGN;
         match operation {
+            FloatOperation::Add | FloatOperation::Subtract => {
+                if left_abs == FP64_INFINITY || right_abs == FP64_INFINITY {
+                    let effective_right = if matches!(operation, FloatOperation::Subtract) {
+                        right ^ FP64_SIGN
+                    } else {
+                        right
+                    };
+                    if left_abs == FP64_INFINITY
+                        && right_abs == FP64_INFINITY
+                        && left != effective_right
+                    {
+                        return (FP64_INFINITY | FP64_QUIET, 1 << 23); // VXISI
+                    }
+                    return (
+                        if left_abs == FP64_INFINITY {
+                            left
+                        } else {
+                            effective_right
+                        },
+                        0,
+                    );
+                }
+            }
             FloatOperation::Multiply => {
                 if left_abs == FP64_INFINITY || right_abs == FP64_INFINITY {
                     if left_abs == 0 || right_abs == 0 {
@@ -141,18 +180,44 @@ impl State {
             let left = f64::from_bits(left);
             let right = f64::from_bits(right);
             let result = match operation {
+                FloatOperation::Add => left + right,
+                FloatOperation::Subtract => left - right,
                 FloatOperation::Multiply => left * right,
                 FloatOperation::Divide => left / right,
             }
             .to_bits();
             if flush && result & FP64_INFINITY == 0 {
-                return (sign, 0);
+                return (result & FP64_SIGN, 0);
             }
             return (result, 0);
         }
 
         let (a, a_exponent) = binary_parts(left_abs);
         let (b, b_exponent) = binary_parts(right_abs);
+        if operation.is_sum() {
+            let a_negative = left & FP64_SIGN != 0;
+            let b_negative =
+                (right & FP64_SIGN != 0) ^ matches!(operation, FloatOperation::Subtract);
+            let exponent = a_exponent.max(b_exponent) - 70;
+            let a = align_significand(a, a_exponent - exponent);
+            let b = align_significand(b, b_exponent - exponent);
+            let (significand, negative) = if a_negative == b_negative {
+                (a + b, a_negative)
+            } else {
+                match a.cmp(&b) {
+                    std::cmp::Ordering::Greater => (a - b, a_negative),
+                    std::cmp::Ordering::Less => (b - a, b_negative),
+                    std::cmp::Ordering::Equal => (0, mode == 3),
+                }
+            };
+            if significand == 0 {
+                return (u64::from(negative) << 63, 0);
+            }
+            return (
+                round_binary(significand, exponent, negative, single, mode, flush),
+                0,
+            );
+        }
         let (significand, exponent) = match operation {
             FloatOperation::Multiply => (u128::from(a) * u128::from(b), a_exponent + b_exponent),
             FloatOperation::Divide => {
@@ -169,9 +234,23 @@ impl State {
                     a_exponent - b_exponent - shift - 1,
                 )
             }
+            FloatOperation::Add | FloatOperation::Subtract => unreachable!(),
         };
         let result = round_binary(significand, exponent, sign != 0, single, mode, flush);
         (result, 0)
+    }
+}
+
+// Keep exact low bits where cancellation is possible. Distant bits only
+// affect rounding, so fold them into a single sticky bit.
+fn align_significand(value: u64, shift: i32) -> u128 {
+    let value = u128::from(value);
+    if shift >= 0 {
+        value << shift
+    } else {
+        let shift = (-shift) as u32;
+        let retained = value.checked_shr(shift).unwrap_or(0);
+        retained | u128::from(value != retained.checked_shl(shift).unwrap_or(0))
     }
 }
 

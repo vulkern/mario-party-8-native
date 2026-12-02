@@ -50,9 +50,10 @@ direct and indirect branches, scalar floating-point memory operations with
 immediate and indexed addressing, quantized paired-single
 loads and stores, paired-single merges, scalar and paired-single moves and
 sign operations, ordered and unordered scalar and paired comparisons,
-integer word conversions, scalar and paired multiplication and division, and FPSCR
+integer word conversions, scalar and paired addition, subtraction,
+multiplication and division, and FPSCR
 transfers with condition recording. The floating-point register file keeps
-both lanes as raw bits. Conversions, products and quotients honor guest rounding, and
+both lanes as raw bits. Conversions and arithmetic honor guest rounding, and
 FPSCR writes maintain the exception summary and rounding flags. Other
 arithmetic instructions and delivery of floating-point exceptions are pending.
 Loads and stores use big-endian guest data and a bounded RAM slice with `run`, or

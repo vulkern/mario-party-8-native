@@ -242,6 +242,9 @@ fn generated_rust_executes_a_synthetic_region() {
                 63 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1, // fdiv.
                 59 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1, // fdivs.
                 4 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 18 << 1 | 1,  // ps_div.
+                59 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 20 << 1,     // fsubs
+                63 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 21 << 1,     // fadd
+                4 << 26 | 3 << 21 | 1 << 16 | 2 << 11 | 20 << 1,      // ps_sub
             ]),
             BASE,
         )
@@ -668,6 +671,7 @@ fn main() {
     float_conversion_checks();
     float_product_checks();
     float_division_checks();
+    float_sum_checks();
     let mut state = State { pc: 0x80004000, ctr: 2, summary_overflow: true, ..State::default() };
     state.r[0] = 1000;
     state.r[4] = 0x90001000;
@@ -1007,7 +1011,7 @@ fn float_division_checks() {
     state.fpscr = 0x10;
     state.fpr[1] = [bits(1.0), bits(6.0)];
     state.fpr[2] = [bits(-0.0), bits(2.0)];
-    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Outside(START + 12));
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
     assert_eq!(state.fpr[3], [bits(f64::NEG_INFINITY), bits(3.0)]);
     assert_eq!(state.fpscr, 0xc400_9010);
 
@@ -1017,6 +1021,44 @@ fn float_division_checks() {
     assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
     assert!(f64::from_bits(state.fpr[3][0]).is_nan());
     assert_eq!(state.fpscr, 0xa021_1000);
+}
+
+fn float_sum_checks() {
+    const START: u32 = 0x80004020;
+    let bits = f64::to_bits;
+    let mut state = products::State::default();
+    for (mode, expected) in [(0, 1.0), (1, f64::from(f32::from_bits(0x3f7fffff))), (2, 1.0)] {
+        state.pc = START;
+        state.fpscr = mode;
+        state.fpr[1][0] = bits(1.0);
+        state.fpr[2][0] = bits(2.0f64.powi(-200));
+        assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+        assert_eq!(state.fpr[3], [bits(expected); 2]);
+    }
+
+    state.pc = START + 4;
+    state.fpscr = 3;
+    state.fpr[1][0] = bits(12.0);
+    state.fpr[2][0] = bits(-12.0);
+    state.fpr[3][1] = 9;
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert_eq!(state.fpr[3], [bits(-0.0), 9]);
+    assert_eq!(state.fpscr, 0x12003);
+
+    state.pc = START + 8;
+    state.fpscr = 0;
+    state.fpr[1] = [bits(5.5), bits(-6.0)];
+    state.fpr[2] = [bits(2.0), bits(4.0)];
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Outside(START + 12));
+    assert_eq!(state.fpr[3], [bits(3.5), bits(-10.0)]);
+
+    state.pc = START;
+    state.fpscr = 0x60080;
+    state.fpr[1][0] = bits(f64::INFINITY);
+    state.fpr[2][0] = bits(f64::INFINITY);
+    assert_eq!(products::run(&mut state, &mut [], 0, 1), products::Exit::Budget);
+    assert_eq!(state.fpr[3], [bits(3.5), bits(-10.0)]);
+    assert_eq!(state.fpscr, 0xe0800080);
 }
 "#,
     )

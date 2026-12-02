@@ -687,14 +687,19 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("}}");
             }
         }
-        4 | 59 | 63 if extended == 18 => {
+        4 | 59 | 63 if matches!(extended, 18 | 20 | 21) => {
             let mode = match opcode {
                 4 => "Paired",
                 59 => "Single",
                 _ => "Double",
             };
+            let operation = match extended {
+                18 => "Divide",
+                20 => "Subtract",
+                _ => "Add",
+            };
             line!(
-                "state.binary_floats({rs}, {ra}, {rb}, FloatFormat::{mode}, FloatOperation::Divide);"
+                "state.binary_floats({rs}, {ra}, {rb}, FloatFormat::{mode}, FloatOperation::{operation});"
             );
             if word & 1 != 0 {
                 line!("state.record_fpscr();");
