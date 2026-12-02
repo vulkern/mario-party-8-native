@@ -18,6 +18,8 @@ Run the CPU boot probe against a local DOL from any Wii title:
 ```
 
 Use `-Root @('80004000', '80005000')` to add known indirect entry addresses.
+Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
+the recent PCs, link register, argument registers, and device state.
 Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
 targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
@@ -107,7 +109,8 @@ The DSP control register provides initialization timing and interrupt flags.
 The DSP mailboxes expose the boot ROM and initialization replies and consume
 mail on low-half reads. The boot probe loads uploaded programs into DSP
 instruction RAM and schedules the Rust DSP core. The core can execute the
-initial mailbox handshake and transfer data through the DSP DMA registers. It
+initial mailbox handshake and transfer data through the DSP DMA registers. DSP
+hardware loops use the DSP call and loop stacks for nested blocks. The probe
 reports the first unsupported instruction or memory access.
 The DSP accelerator can transfer aligned buffers between MEM1 and MEM2
 and raises its completion interrupt after the copy.

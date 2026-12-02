@@ -12,6 +12,8 @@ const SR: usize = 0x13;
 const ACM: usize = 0x1e;
 const CALL_STACK: usize = 0;
 const DATA_STACK: usize = 1;
+const LOOP_END_STACK: usize = 2;
+const LOOP_COUNT_STACK: usize = 3;
 const SR_CARRY: u16 = 1;
 const SR_OVERFLOW: u16 = 2;
 const SR_ZERO: u16 = 4;
@@ -149,7 +151,14 @@ impl DspCore {
     pub(crate) fn step(&mut self, mail: &mut DspMailbox, ram: &mut WiiRam) -> Result<(), DspFault> {
         let pc = self.pc;
         let opcode = self.fetch()?;
-        self.execute(pc, opcode, mail, ram)
+        self.execute(pc, opcode, mail, ram)?;
+        if self.stacks[LOOP_COUNT_STACK].top != 0
+            && self.stacks[LOOP_END_STACK].top == pc
+            && self.pc == pc.wrapping_add(instruction_words(opcode))
+        {
+            self.finish_loop_iteration();
+        }
+        Ok(())
     }
 
     fn fetch(&mut self) -> Result<u16, DspFault> {
@@ -181,11 +190,21 @@ impl DspCore {
                 self.halted = true;
                 self.pc = pc;
             }
+            0x0040..=0x007f => {
+                let count = self.read_register(reg);
+                self.start_loop(count, op & 0x20 != 0)?;
+            }
             0x0800..=0x0fff => {
                 let destination = 0x18 + usize::from((op >> 8) & 7);
                 self.load_register(destination, (op as i8 as i16) as u16);
             }
+            0x1000..=0x11ff => self.start_loop(op & 0xff, op & 0x0100 != 0)?,
             0x1200..=0x13ff => self.set_flag(1 << ((op & 7) + 6), op & 0x100 != 0),
+            0x0270..=0x027f => {
+                if !self.condition(op & 15) {
+                    self.skip_instruction()?;
+                }
+            }
             0x0290..=0x029f | 0x02b0..=0x02bf => {
                 let target = self.fetch()?;
                 if self.condition(op & 15) {
@@ -343,6 +362,35 @@ impl DspCore {
             _ => return Err(unsupported),
         }
         Ok(())
+    }
+
+    fn skip_instruction(&mut self) -> Result<(), DspFault> {
+        let opcode = self.read_instruction(self.pc)?;
+        self.pc = self.pc.wrapping_add(instruction_words(opcode));
+        Ok(())
+    }
+
+    fn start_loop(&mut self, count: u16, block: bool) -> Result<(), DspFault> {
+        let end = if block { self.fetch()? } else { self.pc };
+        if count == 0 {
+            self.pc = end;
+            return self.skip_instruction();
+        }
+        self.stacks[CALL_STACK].push(self.pc);
+        self.stacks[LOOP_END_STACK].push(end);
+        self.stacks[LOOP_COUNT_STACK].push(count);
+        Ok(())
+    }
+
+    fn finish_loop_iteration(&mut self) {
+        self.stacks[LOOP_COUNT_STACK].top -= 1;
+        if self.stacks[LOOP_COUNT_STACK].top != 0 {
+            self.pc = self.stacks[CALL_STACK].top;
+        } else {
+            self.stacks[CALL_STACK].pop();
+            self.stacks[LOOP_END_STACK].pop();
+            self.stacks[LOOP_COUNT_STACK].pop();
+        }
     }
 
     fn memory_extension(
@@ -579,6 +627,22 @@ impl DspCore {
 
 fn sign_40(value: i64) -> i64 {
     (value << 24) >> 24
+}
+
+// A skipped instruction still consumes its immediate or address word.
+fn instruction_words(opcode: u16) -> u16 {
+    if matches!(opcode & 0xffe0, 0x0060 | 0x0080 | 0x00c0 | 0x00e0)
+        || matches!(opcode & 0xff00, 0x1100 | 0x1600)
+        || matches!(opcode & 0xfff0, 0x0290 | 0x02b0)
+        || matches!(
+            opcode & 0xfeff,
+            0x0200 | 0x0220 | 0x0240 | 0x0260 | 0x0280 | 0x02a0 | 0x02c0
+        )
+    {
+        2
+    } else {
+        1
+    }
 }
 
 #[derive(Default)]
@@ -832,5 +896,48 @@ mod tests {
             Err(DspFault::Dma { dsp_address: 3, .. })
         ));
         assert_eq!(ram.read(0x9000_0104, 4), Some(0x1234_5678));
+    }
+    #[test]
+    fn nested_hardware_loops_restore_the_outer_loop_and_skip_complete_instructions() {
+        let words: [u16; 14] = [
+            0x1102, 0x0005, // BLOOPI 2, 5
+            0x1003, // LOOPI 3
+            0x1b40, // SRRI @AR2, AR0
+            0, 0x00e0, 0x0020, // SR @0x0020, AR0 (two-word loop endpoint)
+            0x1000, // LOOPI 0
+            0x16ff, 0x1111, // Skipped SI to the CPU mailbox
+            0x0275, // IFZ (false with the reset flags)
+            0x0090, 0x2222, // Skipped LRI to AC0.H
+            0x0021,
+        ];
+        let mut ram = WiiRam::default();
+        for (index, word) in words.into_iter().enumerate() {
+            assert!(ram.write(0x100 + index as u32 * 2, 2, u32::from(word)));
+        }
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 28,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0] = 0xcafe;
+        core.registers[2] = 1;
+
+        for expected_pc in [2, 3, 3, 3, 4, 5, 2, 3, 3, 3, 4, 5, 7, 10, 13, 13] {
+            core.step(&mut mail, &mut ram).unwrap();
+            assert_eq!(core.pc, expected_pc);
+        }
+        assert!(core.halted);
+        assert_eq!(&core.data[1..7], &[0xcafe; 6]);
+        assert_eq!(core.data[0x20], 0xcafe);
+        assert_eq!(core.accumulators[0], 0);
+        assert_eq!(mail.dsp_read(0xfe), 0);
+        assert_eq!(core.stacks[LOOP_COUNT_STACK].top, 0);
+        assert_eq!(core.stacks[CALL_STACK].pointer, 0);
     }
 }

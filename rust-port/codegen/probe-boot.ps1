@@ -6,6 +6,8 @@ param(
     [string[]] $Root = @(),
     [string] $FontDirectory,
     [string] $DiscPath,
+    [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
+    [string] $StopAtPc,
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0
 )
@@ -15,6 +17,7 @@ $dol = (Get-Item -LiteralPath $DolPath).FullName
 $probeArgs = @()
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
+if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $work = Join-Path $probeRoot ([Guid]::NewGuid().ToString('N'))

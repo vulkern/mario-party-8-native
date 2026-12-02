@@ -1,5 +1,6 @@
 mod generated;
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::OsString;
 
@@ -64,6 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     bus.0.enable_headless_gx();
     bus.0.enable_ios();
     let mut discovery = None;
+    let mut stop = None;
     let mut boot_from_disc = false;
     for option in extra.chunks(2) {
         match option {
@@ -80,9 +82,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 boot_from_disc = true;
             }
             [flag, path] if flag == "--discovery-file" => discovery = Some(path),
+            [flag, address] if flag == "--stop-at-pc" => {
+                let address = address
+                    .to_str()
+                    .ok_or("expected a hexadecimal PowerPC address")?;
+                let address = u32::from_str_radix(address.trim_start_matches("0x"), 16)?;
+                if address & 3 != 0 {
+                    return Err("stop address must be aligned to a PowerPC instruction".into());
+                }
+                stop = Some((address, VecDeque::<u32>::with_capacity(24)));
+            }
             _ => {
                 return Err(
-                    "expected --fonts DIRECTORY, --disc IMAGE or --discovery-file PATH".into(),
+                    "expected --fonts DIRECTORY, --disc IMAGE, --discovery-file PATH or --stop-at-pc ADDRESS".into(),
                 );
             }
         }
@@ -101,6 +113,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             bus.0.advance_dsp(8);
         }
         let start_pc = state.pc;
+        if let Some((address, recent)) = &mut stop {
+            if start_pc == *address {
+                println!(
+                    "Stopped after {count} step calls at PowerPC PC {start_pc:#010x}, LR {:#010x}",
+                    state.lr
+                );
+                println!("Recent PowerPC PCs {recent:08x?}");
+                println!("PowerPC r3-r7 {:08x?}", &state.r[3..8]);
+                report_devices(&mut bus);
+                return Ok(());
+            }
+            if recent.len() == 24 {
+                recent.pop_front();
+            }
+            recent.push_back(start_pc);
+        }
         let start_code = bus.code_address(start_pc, state.instruction_relocation_enabled());
         let start_in_vector = state
             .exception_vector
