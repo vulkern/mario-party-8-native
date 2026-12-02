@@ -4,6 +4,8 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub use mp8_input_output::{Pointer, WiiButtons, WiiControlIntent};
+#[cfg(windows)]
 pub use windows::WindowsPresenter;
 
 use std::{error::Error, fmt};

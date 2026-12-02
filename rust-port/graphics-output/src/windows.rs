@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use minifb::{ScaleMode, Window, WindowOptions};
+use mp8_input_output::{DesktopMapper, WiiControlIntent};
 
 use crate::{PresentationError, pack_rgb, pixel_count, validated_pixel_count};
 
@@ -14,6 +15,7 @@ pub struct WindowsPresenter {
     window: Window,
     pixels: Vec<u32>,
     dimensions: Option<(usize, usize)>,
+    input: DesktopMapper,
 }
 
 impl WindowsPresenter {
@@ -39,6 +41,7 @@ impl WindowsPresenter {
             window,
             pixels: Vec::new(),
             dimensions: None,
+            input: DesktopMapper::default(),
         })
     }
 
@@ -85,5 +88,11 @@ impl WindowsPresenter {
             self.window.update();
         }
         Ok(self.window.is_open())
+    }
+
+    /// Sample Wii Remote intent from this focused window after `present` or
+    /// `poll_events`. The pointer is unavailable until a frame is presented.
+    pub fn sample_wii_input(&mut self) -> WiiControlIntent {
+        self.input.sample_window(&self.window, self.dimensions)
     }
 }

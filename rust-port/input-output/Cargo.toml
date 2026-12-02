@@ -1,0 +1,10 @@
+[package]
+name = "mp8-input-output"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+description = "Desktop keyboard and mouse mapping to Wii control intent"
+
+[target.'cfg(windows)'.dependencies]
+minifb = { version = "0.29.0", default-features = false }

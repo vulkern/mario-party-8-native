@@ -213,6 +213,14 @@ name = "mp8-graphics-output"
 version = "0.1.0"
 dependencies = [
  "minifb",
+ "mp8-input-output",
+]
+
+[[package]]
+name = "mp8-input-output"
+version = "0.1.0"
+dependencies = [
+ "minifb",
 ]
 
 [[package]]
