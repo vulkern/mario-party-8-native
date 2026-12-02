@@ -70,11 +70,19 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         .ok()?
         .chunks_exact(4)
         .map(word);
-    let [guard, mut high, mut scale, mut low, load, counter, jump] =
+    let [mut guard, mut high, mut scale, mut low, load, counter, jump] =
         std::array::from_fn(|_| words.next().unwrap());
 
     // cmplwi index, max; bgt default. Only the fall-through uses the table.
-    let (start, compare) = switch_compare(dol, guard_address)?;
+    let scale_before_compare = high >> 26 == 16;
+    let guard_address = if scale_before_compare {
+        guard = high;
+        high = scale;
+        guard_address + 4
+    } else {
+        guard_address
+    };
+    let (compare_address, compare, guard_writes) = switch_compare(dol, guard_address)?;
     let field = (compare >> 23) & 7;
     if jump & !1 != 0x4e80_0420
         || compare >> 26 != 10
@@ -87,20 +95,29 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         return None;
     }
     let default = branch_target(guard_address, guard, 0xfffc, 16);
-    if (start..=branch).contains(&default) {
-        return None;
-    }
-
     // Some schedules put the independent index scaling before the table base
-    // or after its low half. The register flow below verifies the resulting
-    // load regardless of that ordering.
+    // or before the comparison. Verify that neither the comparison nor the
+    // load observes an index clobbered by instructions in between.
+    let mut start = compare_address;
     let scale_first = high >> 26 == 21;
-    if scale_first {
+    if scale_before_compare {
+        let index = ra(compare);
+        let scaled_index = if ra(load) == rs(high) {
+            rb(load)
+        } else {
+            ra(load)
+        };
+        if index == scaled_index || guard_writes & (1 << scaled_index) != 0 {
+            return None;
+        }
+        (start, scale) = earlier_scale(dol, compare_address, index, scaled_index)?;
+    } else if scale_first {
         std::mem::swap(&mut high, &mut scale);
     } else if low >> 26 == 21 {
         std::mem::swap(&mut low, &mut scale);
     }
-    if high >> 26 != 15
+    if (start..=branch).contains(&default)
+        || high >> 26 != 15
         || ra(high) != 0
         || low >> 26 != 14
         || ra(low) != rs(high)
@@ -111,7 +128,7 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         || rs(scale) != ra(compare)
         || ra(scale) == rs(high)
         || rs(high) == 0
-        || (ra(compare) == rs(high) && !scale_first)
+        || (ra(compare) == rs(high) && !scale_first && !scale_before_compare)
         || load >> 26 != 31
         || load & 0x7ff != 23 << 1
         || ra(load) == 0
@@ -139,19 +156,53 @@ pub(crate) fn targets(dol: &Dol<'_>, branch: u32) -> Option<Vec<u32>> {
         .collect()
 }
 
-fn switch_compare(dol: &Dol<'_>, guard: u32) -> Option<(u32, u32)> {
+const SWITCH_LOOKBACK: u32 = 12;
+
+fn switch_compare(dol: &Dol<'_>, guard: u32) -> Option<(u32, u32, u32)> {
     let mut assigned = 0u32;
-    for distance in 1..=4 {
+    for distance in 1..=SWITCH_LOOKBACK {
         let address = guard.checked_sub(distance * 4)?;
         let instruction = word(dol.text_range(address, 4).ok()?);
-        match instruction >> 26 {
-            10 if assigned & (1 << ra(instruction)) == 0 => return Some((address, instruction)),
-            // A compiler can initialize independent locals between cmplwi and bgt.
-            14 if ra(instruction) == 0 => assigned |= 1 << rs(instruction),
-            _ => return None,
+        if instruction >> 26 == 10 {
+            return (assigned & (1 << ra(instruction)) == 0).then_some((
+                address,
+                instruction,
+                assigned,
+            ));
+        }
+        assigned |= scheduling_writes(instruction)?;
+    }
+    None
+}
+
+fn earlier_scale(dol: &Dol<'_>, compare: u32, index: u32, scaled: u32) -> Option<(u32, u32)> {
+    for distance in 1..=SWITCH_LOOKBACK {
+        let address = compare.checked_sub(distance * 4)?;
+        let instruction = word(dol.text_range(address, 4).ok()?);
+        if instruction >> 26 == 21 && ra(instruction) == scaled {
+            return (rs(instruction) == index).then_some((address, instruction));
+        }
+        if scheduling_writes(instruction)? & ((1 << index) | (1 << scaled)) != 0 {
+            return None;
         }
     }
     None
+}
+
+// Straight-line instructions used for scheduling around a switch. Reject
+// all instructions that might change the condition register or branch.
+fn scheduling_writes(instruction: u32) -> Option<u32> {
+    match instruction >> 26 {
+        14 | 15 | 32 => Some(1 << rs(instruction)), // addi, addis, lwz
+        36 => Some(0),                              // stw
+        20 | 21 if instruction & 1 == 0 => Some(1 << ra(instruction)), // rlwimi, rlwinm
+        31 if instruction & 1 == 0 => match (instruction >> 1) & 0x3ff {
+            24 | 444 => Some(1 << ra(instruction)),  // slw, or
+            266 | 778 => Some(1 << rs(instruction)), // add, addo
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn word(bytes: &[u8]) -> u32 {
@@ -260,6 +311,38 @@ mod tests {
         words[2] = 0x3800_0000; // Replacing r0 invalidates the range check.
         let bytes = image(&words, &entries);
         assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 40).is_none());
+    }
+
+    #[test]
+    fn discovers_switch_with_index_scaled_before_the_comparison() {
+        let words = [
+            0x5469_103a, // slwi r9,r3,2
+            0x3808_ffc0, // addi r0,r8,-64
+            0x2803_0001, // cmplwi r3,1
+            0x80aa_05fc, // lwz r5,1532(r10)
+            0x900a_05fc, // stw r0,1532(r10)
+            0x4181_0020, // bgt default
+            0x3c60_8002, // lis r3,0x8002
+            0x3863_8040, // addi r3,r3,-32704
+            0x7c63_482e, // lwzx r3,r3,r9
+            0x7c69_03a6, // mtctr r3
+            0x4e80_0420, // bctr
+            0x4e80_0020, // first case
+            0x4e80_0020, // second case
+            0x4e80_0020, // default
+        ];
+        let entries = [TEXT + 44, TEXT + 48];
+        let bytes = image(&words, &entries);
+        assert_eq!(
+            targets(&Dol::parse(&bytes).unwrap(), TEXT + 40),
+            Some(entries.to_vec())
+        );
+        for (slot, instruction) in [(1, 0x3860_0000), (3, 0x3920_0000), (3, 0x7ca0_0379)] {
+            let mut changed = words;
+            changed[slot] = instruction;
+            let bytes = image(&changed, &entries);
+            assert!(targets(&Dol::parse(&bytes).unwrap(), TEXT + 40).is_none());
+        }
     }
 
     #[test]
