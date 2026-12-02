@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 use crate::TIME_BASE_HZ;
 use crate::aram::Aram;
 use crate::audio_dma::AudioDma;
-pub use crate::audio_dma::AudioDmaBlock;
+pub use crate::audio_dma::{AudioDmaBlock, AudioDmaSourceSnapshot};
 use crate::audio_interface::AudioInterface;
 use crate::command_processor::CommandProcessor;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
-pub use crate::dsp_core::DspFault;
+pub use crate::dsp_core::{DspDmaWritebackReport, DspFault};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
 use crate::gx_commands::GxCommands;
@@ -557,6 +557,19 @@ impl BootMachine {
         self.dsp.program_counter()
     }
 
+    /// Record bounded statistics on writes from the DSP into Wii RAM.
+    pub fn enable_dsp_dma_writeback_report(&mut self) {
+        self.dsp.enable_dma_writeback_report();
+    }
+
+    pub fn dsp_dma_writeback_report(&self) -> Option<&DspDmaWritebackReport> {
+        self.dsp.dma_writeback_report()
+    }
+
+    pub fn audio_dma_source_snapshot(&self) -> AudioDmaSourceSnapshot {
+        self.audio_dma.source_snapshot()
+    }
+
     /// Install locally provided, encoded fonts for the Wii firmware's EXI address ranges.
     pub fn install_exi_fonts(&mut self, japanese: Vec<u8>, western: Vec<u8>) -> bool {
         self.exi.install_fonts(japanese, western)
@@ -618,6 +631,30 @@ impl BootMachine {
         self.ios
             .get_or_insert_with(Ios::default)
             .set_wii_remote_enabled(slot, enabled, &mut self.ipc, &mut self.ram)
+    }
+
+    /// Replace the latest host sample for an explicitly enabled remote.
+    pub fn set_wii_remote_sample(
+        &mut self,
+        slot: usize,
+        sample: crate::wii_remote_reports::RemoteSample,
+    ) -> bool {
+        self.ios
+            .as_mut()
+            .is_some_and(|ios| ios.set_wii_remote_sample(slot, sample))
+    }
+
+    /// Advance virtual Wii Remote input at a host service boundary.
+    pub fn poll_wii_remotes(&mut self) {
+        if self.ios.as_ref().is_some_and(Ios::has_active_wii_remotes) {
+            self.poll_wii_remotes_at(self.host_time_base());
+        }
+    }
+
+    pub(crate) fn poll_wii_remotes_at(&mut self, now: u64) {
+        if let Some(ios) = &mut self.ios {
+            ios.poll_wii_remotes(now, &mut self.ipc, &mut self.ram);
+        }
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.
@@ -975,6 +1012,7 @@ mod tests {
     #[test]
     fn dsp_computed_stereo_reaches_audio_dma_through_wii_ram() {
         let mut machine = BootMachine::default();
+        machine.enable_dsp_dma_writeback_report();
         let to_dsp = 0xcc00_5000;
         let program_source = 0x8000_4000;
         let entry = 0x0100;
@@ -1034,6 +1072,16 @@ mod tests {
                 Some(0x2000_e000)
             );
         }
+        let report = machine.dsp_dma_writeback_report().unwrap();
+        assert_eq!(
+            (
+                report.total_transfers,
+                report.total_bytes,
+                report.total_nonzero_words
+            ),
+            (1, 32, 16)
+        );
+        let writeback = *report.recent().next().unwrap();
 
         for (control, blocks_per_second, sample_rate_hz) in
             [(0x40, 4_000, 32_000), (0, 6_000, 48_000)]
@@ -1046,6 +1094,8 @@ mod tests {
             machine.audio.write(0x0c00_6c00, control, start);
             assert!(machine.audio_dma.write(0x0c00_5030, 4, audio_source, start));
             assert!(machine.audio_dma.write(0x0c00_5036, 2, 0x8001, start));
+            let latched = machine.audio_dma_source_snapshot().latched.unwrap();
+            assert!(writeback.overlaps(latched.physical_address, latched.bytes()));
             machine.advance_audio_dma_at(Some(start + block_ticks - 1));
             assert_eq!(machine.take_buffered_audio_pcm(), None);
             machine.advance_audio_dma_at(Some(start + block_ticks));

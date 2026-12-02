@@ -3,8 +3,9 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use mp8_graphics_output::WindowsPresenter;
+use mp8_disc::wii_remote_reports::{InfraredDot, RemoteSample};
 use mp8_graphics_output::pacing::{PresentationLimit, PresentationPacer};
+use mp8_graphics_output::{WiiControlIntent, WindowsPresenter};
 
 pub struct WindowOutput {
     presenter: Option<WindowsPresenter>,
@@ -13,10 +14,12 @@ pub struct WindowOutput {
     pacing: PresentationPacer,
     next_event_poll: Duration,
     submitted: u64,
+    controller: Option<DesktopRemote>,
+    remote_sample: Option<RemoteSample>,
 }
 
 impl WindowOutput {
-    pub fn new(fps: u16) -> Result<Self, Box<dyn Error>> {
+    pub fn new(fps: u16, route_input: bool) -> Result<Self, Box<dyn Error>> {
         let limit = if fps == 0 {
             PresentationLimit::UNCAPPED
         } else {
@@ -29,6 +32,8 @@ impl WindowOutput {
             pacing: PresentationPacer::new(limit, Duration::ZERO),
             next_event_poll: Duration::ZERO,
             submitted: 0,
+            controller: route_input.then(DesktopRemote::default),
+            remote_sample: None,
         })
     }
 
@@ -36,12 +41,16 @@ impl WindowOutput {
         self.pending = Some((width, height));
     }
 
+    pub fn take_remote_sample(&mut self) -> Option<RemoteSample> {
+        self.remote_sample.take()
+    }
+
     pub fn update(&mut self, rgba: &[u8]) -> Result<bool, Box<dyn Error>> {
         if self.presenter.is_none() && self.pending.is_none() {
             return Ok(true);
         }
         let elapsed = self.started.elapsed();
-        if let Some((width, height)) = self.pending
+        let updated = if let Some((width, height)) = self.pending
             && self.pacing.try_acquire(elapsed)?
         {
             if self.presenter.is_none() {
@@ -54,13 +63,109 @@ impl WindowOutput {
             self.pending = None;
             self.submitted += 1;
             self.next_event_poll = elapsed + Duration::from_millis(8);
+            true
         } else if elapsed >= self.next_event_poll
             && let Some(presenter) = &mut self.presenter
         {
             self.next_event_poll = elapsed + Duration::from_millis(8);
-            return Ok(presenter.poll_events()?);
+            if !presenter.poll_events()? {
+                return Ok(false);
+            }
+            true
+        } else {
+            false
+        };
+        if updated
+            && let (Some(controller), Some(presenter)) = (&mut self.controller, &mut self.presenter)
+        {
+            self.remote_sample = Some(controller.sample(presenter.sample_wii_input(), elapsed));
         }
         Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct DesktopRemote {
+    shake_started: Option<Duration>,
+}
+
+impl DesktopRemote {
+    fn sample(&mut self, intent: WiiControlIntent, now: Duration) -> RemoteSample {
+        let mut remote = RemoteSample {
+            buttons: intent.buttons.bits(),
+            ..RemoteSample::default()
+        };
+        if intent.shake {
+            self.shake_started = Some(now);
+        }
+        if let Some(started) = self.shake_started {
+            let phase = now.saturating_sub(started).as_millis() / 20;
+            match phase {
+                0 | 2 => remote.acceleration[0] = 812,
+                1 | 3 => remote.acceleration[0] = 212,
+                _ => self.shake_started = None,
+            }
+        }
+        if let Some(pointer) = intent.pointer {
+            // Two dots for the default below-screen sensor bar. Moving right
+            // moves both dots left in the camera image.
+            let x = 512.0 - pointer.x * 250.0;
+            let y = 252.0 + pointer.y * 226.0;
+            for (dot, offset) in remote.infrared.iter_mut().zip([-65.0, 65.0]) {
+                if (0.0..1024.0).contains(&(x + offset)) && (0.0..768.0).contains(&y) {
+                    *dot = Some(InfraredDot {
+                        x: (x + offset) as u16,
+                        y: y as u16,
+                        size: 3,
+                    });
+                }
+            }
+        }
+        remote
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mp8_graphics_output::{Pointer, WiiButtons};
+
+    #[test]
+    fn centered_pointer_produces_two_dots_and_shake_returns_to_rest() {
+        let mut controller = DesktopRemote::default();
+        let intent = WiiControlIntent {
+            buttons: WiiButtons::A,
+            pointer: Some(Pointer { x: 0.0, y: 0.0 }),
+            shake: true,
+        };
+        let first = controller.sample(intent, Duration::ZERO);
+        assert_eq!(first.buttons, 8);
+        assert_eq!(first.acceleration, [812, 512, 616]);
+        assert_eq!(
+            first.infrared,
+            [
+                Some(InfraredDot {
+                    x: 447,
+                    y: 252,
+                    size: 3
+                }),
+                Some(InfraredDot {
+                    x: 577,
+                    y: 252,
+                    size: 3
+                }),
+                None,
+                None,
+            ]
+        );
+        let neutral = WiiControlIntent::default();
+        let second = controller.sample(neutral, Duration::from_millis(20));
+        assert_eq!(second.acceleration, [212, 512, 616]);
+        assert_eq!(second.infrared, [None; 4]);
+        assert_eq!(
+            controller.sample(neutral, Duration::from_millis(80)),
+            RemoteSample::default()
+        );
     }
 }
 

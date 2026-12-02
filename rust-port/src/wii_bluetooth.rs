@@ -13,10 +13,13 @@ use std::collections::VecDeque;
 
 use crate::wii_bluetooth_acl::{AclError, AclPacket, Boundary};
 use crate::wii_remote_identity::{BT_DINF_LEN, REMOTE_SLOTS, WiiRemoteIdentities};
+use crate::wii_remote_reports::RemoteSample;
 
+mod hid;
 mod l2cap;
 
-use l2cap::{HidChannels, OutgoingSignal};
+use hid::{HidFrame, HidRemote};
+use l2cap::{CONTROL_CID, HidChannels, INTERRUPT_CID, OutgoingSignal, SIGNALING_CID};
 
 const RESET: u16 = 0x0c03;
 const ACCEPT_CONNECTION: u16 = 0x0409;
@@ -49,6 +52,7 @@ const PAGE_SCAN: u8 = 2;
 const ACL_LINK: u8 = 1;
 const FIRST_REMOTE_HANDLE: u16 = 0x100;
 const LINK_POLICY_MASK: u16 = 0x000f;
+const MAX_HID_REPLIES: usize = 16;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
 const LOCAL_VERSION: [u8; 8] = [
@@ -158,11 +162,55 @@ pub(crate) struct WiiBluetooth {
     link_data: [LinkData; REMOTE_SLOTS],
     // Each link can have an initiating signal and one peer response queued.
     acl_outgoing: VecDeque<(usize, OutgoingSignal)>,
+    remote_samples: [Option<RemoteSample>; REMOTE_SLOTS],
+    hid: [HidRemote; REMOTE_SLOTS],
+    active_hid: u8,
+    hid_replies: VecDeque<(usize, HidFrame)>,
+    next_stream_slot: usize,
+    next_hid_poll: u64,
 }
 
 impl WiiBluetooth {
     pub(crate) fn bt_dinf(&self) -> [u8; BT_DINF_LEN] {
         self.remotes.bt_dinf()
+    }
+
+    pub(crate) fn set_remote_sample(&mut self, slot: usize, sample: RemoteSample) -> bool {
+        if self.remotes.identity(slot).is_none() {
+            return false;
+        }
+        self.remote_samples[slot] = Some(sample);
+        true
+    }
+
+    pub(crate) fn has_active_remotes(&self) -> bool {
+        self.active_hid != 0
+    }
+
+    pub(crate) fn poll_remotes(&mut self, now: u64) -> bool {
+        if !self.has_active_remotes() || now < self.next_hid_poll {
+            return false;
+        }
+        let mut next_poll = u64::MAX;
+        let mut data_ready = false;
+        for slot in 0..REMOTE_SLOTS {
+            if self.active_hid & (1 << slot) == 0 {
+                continue;
+            }
+            let room = self.hid_replies.len() < MAX_HID_REPLIES;
+            if let Some(report) = self.hid[slot].poll(now, self.remote_samples[slot], room) {
+                let peer = self
+                    .interrupt_peer(slot)
+                    .expect("active HID has an interrupt peer");
+                self.hid_replies
+                    .push_back((slot, HidFrame::input(peer, report)));
+                data_ready = true;
+            }
+            next_poll = next_poll.min(self.hid[slot].next_report_at());
+            data_ready |= self.hid[slot].stream.is_some();
+        }
+        self.next_hid_poll = next_poll;
+        data_ready
     }
 
     pub(crate) fn set_remote_enabled(&mut self, slot: usize, enabled: bool) -> bool {
@@ -189,6 +237,10 @@ impl WiiBluetooth {
             }
             self.link_data[slot] = LinkData::default();
             self.acl_outgoing.retain(|(owner, _)| *owner != slot);
+            self.active_hid &= !(1 << slot);
+            self.hid[slot] = HidRemote::default();
+            self.hid_replies.retain(|(owner, _)| *owner != slot);
+            self.remote_samples[slot] = None;
         }
         self.offer_remote();
         true
@@ -200,6 +252,11 @@ impl WiiBluetooth {
         self.links.fill(RemoteLink::Idle);
         self.link_data.fill(LinkData::default());
         self.acl_outgoing.clear();
+        self.active_hid = 0;
+        self.hid = Default::default();
+        self.hid_replies.clear();
+        self.next_stream_slot = 0;
+        self.next_hid_poll = 0;
         self.command_pending = false;
         self.scan_enable = 0;
     }
@@ -311,24 +368,50 @@ impl WiiBluetooth {
 
     /// Deliver one queued ACL packet. A short destination retains it.
     pub(crate) fn read_acl(&mut self, output: &mut [u8]) -> Result<Option<usize>, AclError> {
-        let Some((slot, signal)) = self.acl_outgoing.front() else {
-            return Ok(None);
-        };
-        let slot = *slot;
-        let size = AclPacket {
-            handle: remote_handle(slot),
-            boundary: Boundary::Start,
-            payload: signal.payload(),
+        if let Some((slot, signal)) = self.acl_outgoing.front() {
+            let slot = *slot;
+            let size = encode_acl(slot, signal.payload(), output)?;
+            let (_, sent) = self
+                .acl_outgoing
+                .pop_front()
+                .expect("the front signal was encoded");
+            if let Some(signal) = self.link_data[slot].hid_channels.mark_sent(sent) {
+                self.acl_outgoing.push_back((slot, signal));
+            }
+            self.refresh_hid(slot);
+            return Ok(Some(size));
         }
-        .encode(output)?;
-        let (_, sent) = self
-            .acl_outgoing
-            .pop_front()
-            .expect("the front signal was encoded");
-        if let Some(signal) = self.link_data[slot].hid_channels.mark_sent(sent) {
-            self.acl_outgoing.push_back((slot, signal));
+        self.read_hid(output)
+    }
+
+    fn read_hid(&mut self, output: &mut [u8]) -> Result<Option<usize>, AclError> {
+        if let Some(slot) = self.hid.iter().position(|slot| slot.initial_status) {
+            let peer = self
+                .interrupt_peer(slot)
+                .expect("initial status requires an open HID channel");
+            let report = self.hid[slot].status(self.remote_samples[slot]);
+            let size = encode_acl(slot, HidFrame::input(peer, report).payload(), output)?;
+            self.hid[slot].initial_status = false;
+            return Ok(Some(size));
         }
-        Ok(Some(size))
+        if let Some((slot, reply)) = self.hid_replies.front() {
+            let size = encode_acl(*slot, reply.payload(), output)?;
+            self.hid_replies.pop_front();
+            return Ok(Some(size));
+        }
+        for offset in 0..REMOTE_SLOTS {
+            let slot = (self.next_stream_slot + offset) % REMOTE_SLOTS;
+            if let Some(report) = self.hid[slot].stream {
+                let peer = self
+                    .interrupt_peer(slot)
+                    .expect("a pending sample requires an open HID channel");
+                let size = encode_acl(slot, HidFrame::input(peer, report).payload(), output)?;
+                self.hid[slot].stream = None;
+                self.next_stream_slot = (slot + 1) % REMOTE_SLOTS;
+                return Ok(Some(size));
+            }
+        }
+        Ok(None)
     }
 
     /// Consume supported guest signaling on a live ACL link.
@@ -343,12 +426,26 @@ impl WiiBluetooth {
         if self.events.len() >= MAX_EVENTS {
             return Err(AclSubmitError::EventQueueFull);
         }
-        let channels = &mut self.link_data[slot].hid_channels;
-        if let Some(signal) = channels
-            .receive(packet.payload)
-            .map_err(|_| AclSubmitError::InvalidPacket)?
-        {
-            self.acl_outgoing.push_back((slot, signal));
+        let Some((&[low, high, cid_low, cid_high], body)) = packet.payload.split_first_chunk::<4>()
+        else {
+            return Err(AclSubmitError::InvalidPacket);
+        };
+        if usize::from(u16::from_le_bytes([low, high])) != body.len() {
+            return Err(AclSubmitError::InvalidPacket);
+        }
+        match u16::from_le_bytes([cid_low, cid_high]) {
+            SIGNALING_CID => {
+                if let Some(signal) = self.link_data[slot]
+                    .hid_channels
+                    .receive(packet.payload)
+                    .map_err(|_| AclSubmitError::InvalidPacket)?
+                {
+                    self.acl_outgoing.push_back((slot, signal));
+                }
+                self.refresh_hid(slot);
+            }
+            cid @ (CONTROL_CID | INTERRUPT_CID) => self.submit_hid(slot, cid, body)?,
+            _ => return Err(AclSubmitError::InvalidPacket),
         }
         let [low, high] = packet.handle.to_le_bytes();
         self.events.push_back(HciEvent::from_payload(
@@ -356,6 +453,45 @@ impl WiiBluetooth {
             &[1, low, high, 1, 0],
             EventKind::Other,
         ));
+        Ok(())
+    }
+
+    fn interrupt_peer(&self, slot: usize) -> Option<u16> {
+        self.link_data[slot].hid_channels.peer_cid(INTERRUPT_CID)
+    }
+
+    fn refresh_hid(&mut self, slot: usize) {
+        let bit = 1 << slot;
+        if self.active_hid & bit == 0 && self.interrupt_peer(slot).is_some() {
+            self.active_hid |= bit;
+            self.hid[slot].initial_status = true;
+            self.next_hid_poll = 0;
+        }
+    }
+
+    fn submit_hid(&mut self, slot: usize, cid: u16, data: &[u8]) -> Result<(), AclSubmitError> {
+        let interrupt = self
+            .interrupt_peer(slot)
+            .ok_or(AclSubmitError::InvalidPacket)?;
+        let control = if cid == CONTROL_CID {
+            Some(
+                self.link_data[slot]
+                    .hid_channels
+                    .peer_cid(CONTROL_CID)
+                    .ok_or(AclSubmitError::InvalidPacket)?,
+            )
+        } else {
+            None
+        };
+        let maximum_replies = if control.is_some() { 2 } else { 1 };
+        if self.hid_replies.len() + maximum_replies > MAX_HID_REPLIES {
+            return Err(AclSubmitError::EventQueueFull);
+        }
+        let frames = self.hid[slot]
+            .receive(data, control, interrupt, self.remote_samples[slot])
+            .map_err(|()| AclSubmitError::InvalidPacket)?;
+        self.hid_replies
+            .extend(frames.into_iter().flatten().map(|frame| (slot, frame)));
         Ok(())
     }
 
@@ -457,6 +593,15 @@ impl WiiBluetooth {
 
 fn remote_handle(slot: usize) -> u16 {
     FIRST_REMOTE_HANDLE + slot as u16
+}
+
+fn encode_acl(slot: usize, payload: &[u8], output: &mut [u8]) -> Result<usize, AclError> {
+    AclPacket {
+        handle: remote_handle(slot),
+        boundary: Boundary::Start,
+        payload,
+    }
+    .encode(output)
 }
 
 #[cfg(test)]

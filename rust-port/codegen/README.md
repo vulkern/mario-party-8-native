@@ -28,6 +28,8 @@ Use `-SoftwareGx` to try the software drawing path during a boot test.
 Use `-MeasureFrames` to report wall-clock intervals between captured GX display
 copies. Headless captures measure the probe and its readback work. On-screen
 presentation needs its own timing source.
+Use `-TraceDspDma` to record a bounded set of DSP writes to Wii RAM and
+compare their addresses with the latest latched audio buffer.
 On Windows pass `-Present` to open a resizable output window once the probe
 captures a GX display copy. `-PresentationFps` accepts 30–240 or 0 for
 uncapped new-image submissions. The cap does not change guest timing.
@@ -49,8 +51,9 @@ With `-DiscPath`, pass `-SaveDirectory` to enable persistent virtual NAND for
 the mounted title. Use an existing directory dedicated to the Rust probe.
 A boot replay with this option reads and writes the same per-title snapshot.
 Pass `-VirtualRemoteSlot @(1)` to exercise the virtual Wii Remote identity
-and Bluetooth connection for slot 1. Slots 1–4 are available. Button, motion
-and pointer reports still need the HID transport.
+and Bluetooth connection for slot 1. Slots 1–4 are available. With `-Present`,
+the first selected slot uses the focused window's buttons, pointer and shake key
+once the guest establishes the Bluetooth HID transport.
 The probe translates, compiles and executes a bounded number of single-step
 calls, then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.

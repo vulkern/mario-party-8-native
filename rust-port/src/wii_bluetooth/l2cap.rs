@@ -3,11 +3,13 @@
 
 use crate::wii_bluetooth_acl::MAX_PAYLOAD_LEN;
 
-const SIGNALING_CID: u16 = 1;
+pub(super) const SIGNALING_CID: u16 = 1;
+pub(super) const CONTROL_CID: u16 = 0x40;
+pub(super) const INTERRUPT_CID: u16 = 0x41;
 const CONTROL: usize = 0;
 const INTERRUPT: usize = 1;
 const PSMS: [u16; 2] = [0x11, 0x13];
-const LOCAL_CIDS: [u16; 2] = [0x40, 0x41];
+const LOCAL_CIDS: [u16; 2] = [CONTROL_CID, INTERRUPT_CID];
 const CONNECTION_REQUEST: u8 = 2;
 const CONNECTION_RESPONSE: u8 = 3;
 const CONFIGURATION_REQUEST: u8 = 4;
@@ -105,6 +107,14 @@ pub(super) struct HidChannels {
 }
 
 impl HidChannels {
+    pub(super) fn peer_cid(&self, local_cid: u16) -> Option<u16> {
+        let index = channel_for(local_cid).ok()?;
+        match self.channels[index] {
+            Channel::Configuring(config) if config.is_open() => Some(config.peer_cid),
+            _ => None,
+        }
+    }
+
     fn allocate_id(&mut self) -> u8 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.next_id

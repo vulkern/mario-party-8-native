@@ -10,6 +10,7 @@ use crate::nand_save::{NandSave, SaveAttributes, SaveError, SaveMetadata};
 use crate::sysconf;
 use crate::wii_bluetooth::{AclSubmitError, CommandError, MAX_COMMAND_LEN, WiiBluetooth};
 use crate::wii_bluetooth_acl::MAX_FRAME_LEN;
+use crate::wii_remote_reports::RemoteSample;
 
 const OPEN: u32 = 1;
 const CLOSE: u32 = 2;
@@ -112,6 +113,20 @@ pub(crate) struct Ios {
 }
 
 impl Ios {
+    pub(crate) fn set_wii_remote_sample(&mut self, slot: usize, sample: RemoteSample) -> bool {
+        self.bluetooth.set_remote_sample(slot, sample)
+    }
+
+    pub(crate) fn has_active_wii_remotes(&self) -> bool {
+        self.bluetooth.has_active_remotes()
+    }
+
+    pub(crate) fn poll_wii_remotes(&mut self, now: u64, ipc: &mut Ipc, ram: &mut WiiRam) {
+        if self.bluetooth.poll_remotes(now) && self.bluetooth_acl_in.is_some() {
+            self.finish_bluetooth_reads(ipc, ram, None);
+        }
+    }
+
     pub(crate) fn set_wii_remote_enabled(
         &mut self,
         slot: usize,
@@ -1278,7 +1293,7 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_acl_configures_both_hid_channels_after_matching_responses() {
+    fn bluetooth_acl_configures_both_hid_channels_and_delivers_remote_reports() {
         let mut machine = BootMachine::default();
         assert!(machine.set_wii_remote_enabled(0, true));
         let fd = open_bluetooth(&mut machine);
@@ -1473,6 +1488,49 @@ mod tests {
         );
         let interrupt_configuration_ok = [10, 0, 1, 0, 5, 4, 6, 0, 0x41, 0, 0, 0, 0, 0];
         submit_signal(&mut machine, &interrupt_configuration_ok, 18);
+        assert_signal(
+            &mut machine,
+            &[8, 0, 0x51, 0, 0xa1, 0x20, 0, 0, 0, 0, 0, 0xc8],
+        );
+
+        let control_status = [3, 0, 0x40, 0, 0x52, 0x15, 0];
+        submit_signal(&mut machine, &control_status, 11);
+        assert_signal(&mut machine, &[1, 0, 0x50, 0, 0]);
+        assert_signal(
+            &mut machine,
+            &[8, 0, 0x51, 0, 0xa1, 0x20, 0, 0, 0, 0, 0, 0xc8],
+        );
+        let unsupported_report = [3, 0, 0x40, 0, 0x52, 0x14, 0];
+        submit_signal(&mut machine, &unsupported_report, 11);
+        assert_signal(&mut machine, &[1, 0, 0x50, 0, 2]);
+        let wrong_channel = [3, 0, 0x41, 0, 0x52, 0x15, 0];
+        submit_signal(&mut machine, &wrong_channel, INVALID);
+        let configure_report = [4, 0, 0x41, 0, 0xa2, 0x12, 4, 0x30];
+        submit_signal(&mut machine, &configure_report, 12);
+        assert_signal(&mut machine, &[6, 0, 0x51, 0, 0xa1, 0x22, 0, 0, 0x12, 0]);
+
+        assert!(!machine.set_wii_remote_sample(1, RemoteSample::default()));
+        let mut sample = RemoteSample {
+            buttons: 0x0800,
+            ..Default::default()
+        };
+        assert!(machine.set_wii_remote_sample(0, sample));
+        send_ipc(&mut machine, bulk_in_request, &bulk_in);
+        machine.poll_wii_remotes_at(0);
+        assert_eq!(read_ipc_reply(&mut machine, bulk_in_request, IOCTLV), 12);
+        assert_eq!(
+            machine.ram.read_bytes(0x1c00, 12).unwrap(),
+            &[0, 0x21, 8, 0, 4, 0, 0x51, 0, 0xa1, 0x30, 8, 0]
+        );
+
+        sample.buttons = 0x0400;
+        assert!(machine.set_wii_remote_sample(0, sample));
+        machine.poll_wii_remotes_at(607_499);
+        machine.poll_wii_remotes_at(607_500);
+        sample.buttons = 0x0080;
+        assert!(machine.set_wii_remote_sample(0, sample));
+        machine.poll_wii_remotes_at(1_215_000);
+        assert_signal(&mut machine, &[4, 0, 0x51, 0, 0xa1, 0x30, 0, 0x80]);
         send_ipc(&mut machine, bulk_in_request, &bulk_in);
         assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
 
@@ -1483,6 +1541,8 @@ mod tests {
             submit_ipc(&mut machine, bulk_out_request, &accepted),
             INVALID
         );
+        machine.poll_wii_remotes_at(1_822_500);
+        assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
     }
 
     #[test]

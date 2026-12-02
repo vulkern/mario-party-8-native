@@ -78,6 +78,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut measure_frames = false;
     #[cfg(feature = "present")]
     let mut window_fps = None;
+    #[cfg(feature = "present")]
+    let mut desktop_slot = None;
     #[cfg(feature = "audio-output")]
     let mut play_audio = false;
     for option in extra.chunks(2) {
@@ -101,12 +103,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !(1..=4).contains(&slot) || !bus.0.set_wii_remote_enabled(slot - 1, true) {
                     return Err("virtual Wii Remote slot must be between 1 and 4".into());
                 }
+                #[cfg(feature = "present")]
+                desktop_slot.get_or_insert(slot - 1);
             }
             [flag, mode] if flag == "--graphics" && mode == "software" => {
                 software_graphics = true;
             }
             [flag, mode] if flag == "--timing" && mode == "gx-capture" => {
                 measure_frames = true;
+            }
+            [flag, mode] if flag == "--dsp-dma-trace" && mode == "writes" => {
+                bus.0.enable_dsp_dma_writeback_report();
             }
             #[cfg(feature = "present")]
             [flag, fps] if flag == "--window-fps" => {
@@ -163,7 +170,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut timing = measure_frames.then(|| TimingRecorder::new(TimingSource::HeadlessCapture));
     #[cfg(feature = "present")]
-    let mut window = window_fps.map(probe_window::WindowOutput::new).transpose()?;
+    let mut window = window_fps
+        .map(|fps| probe_window::WindowOutput::new(fps, desktop_slot.is_some()))
+        .transpose()?;
     #[cfg(feature = "present")]
     let capture_requested = measure_frames || window.is_some();
     #[cfg(not(feature = "present"))]
@@ -176,6 +185,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for count in 0..limit {
         if count % 64 == 0 {
             bus.0.advance_dsp(8);
+            bus.0.poll_wii_remotes();
         }
         let start_pc = state.pc;
         if stop == Some(start_pc) {
@@ -222,11 +232,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         #[cfg(feature = "present")]
         if count % 256 == 0
             && let Some(window) = &mut window
-            && !window.update(&capture)?
         {
-            println!("Windows output closed after {} step calls", count + 1);
-            report_devices(&mut bus, started, timing.as_ref());
-            return Ok(());
+            if !window.update(&capture)? {
+                println!("Windows output closed after {} step calls", count + 1);
+                report_devices(&mut bus, started, timing.as_ref());
+                return Ok(());
+            }
+            if let (Some(slot), Some(sample)) = (desktop_slot, window.take_remote_sample()) {
+                bus.0.set_wii_remote_sample(slot, sample);
+            }
         }
         if let Some(error) = bus.0.gx_decode_error() {
             println!(
@@ -304,6 +318,7 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
         println!("Rust boot execution wall time {:.3} s", elapsed.as_secs_f64());
     }
     report_audio(bus);
+    report_dsp_dma(&bus.0);
     let mut rgba = Vec::new();
     if let Some((width, height)) = bus.0.capture_vi_rgba(&mut rgba) {
         report_image("VI-selected scanout", width, height, &rgba);
@@ -336,6 +351,38 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     let output = bus.0.take_debug_uart_output();
     if !output.is_empty() {
         println!("Guest UART: {:?}", String::from_utf8_lossy(&output));
+    }
+}
+
+fn report_dsp_dma(machine: &BootMachine) {
+    let Some(report) = machine.dsp_dma_writeback_report() else {
+        return;
+    };
+    println!(
+        "DSP DMA writebacks in current program: {} transfers, {} bytes, {} nonzero 16-bit words",
+        report.total_transfers, report.total_bytes, report.total_nonzero_words,
+    );
+    let audio = machine.audio_dma_source_snapshot();
+    let overlap = if let Some(buffer) = audio.latched {
+        println!(
+            "Audio DMA latched source {:#010x}, {} bytes, enabled {}, next {:?}, remaining blocks {}",
+            buffer.physical_address, buffer.bytes(), audio.enabled, audio.next_physical_address,
+            audio.remaining_blocks,
+        );
+        report.recent().filter(|record| record.overlaps(buffer.physical_address, buffer.bytes())).count()
+    } else {
+        println!("Audio DMA has no latched source");
+        0
+    };
+    println!(
+        "Audio DMA programmed source {:#010x}, {} blocks. Recent writebacks overlapping the latched buffer: {overlap}/{}",
+        audio.programmed.physical_address, audio.programmed.block_count, report.recent().len(),
+    );
+    for record in report.recent().rev().take(12).rev() {
+        println!(
+            "DSP {:#06x}, DMEM {:#06x} -> Wii {:#010x}, {} bytes, {} nonzero words",
+            record.pc, record.dsp_word, record.physical_address, record.bytes, record.nonzero_words,
+        );
     }
 }
 
