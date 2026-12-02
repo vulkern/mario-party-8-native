@@ -263,10 +263,14 @@ impl DspCore {
                 let value = self.read_register(0x1c + usize::from((op >> 8) & 3));
                 self.write_data(pc, self.short_address(op), value, mail, ram)?;
             }
-            0x4c00..=0x4dff => {
+            0x4800..=0x4dff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let left = self.accumulators[acc];
-                let right = self.accumulators[1 - acc];
+                let right = if op & 0x0400 == 0 {
+                    self.secondary_accumulator(usize::from((op >> 9) & 1))
+                } else {
+                    self.accumulators[1 - acc]
+                };
                 let result = sign_40(left + right);
                 self.accumulators[acc] = result;
                 self.result_flags(
@@ -276,6 +280,19 @@ impl DspCore {
                     result != i64::from(result as i32),
                     result >> 30,
                 );
+                self.apply_extension(writes);
+            }
+            0x6800..=0x6bff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let value = self.secondary_accumulator(usize::from((op >> 9) & 1));
+                self.store_arithmetic_result(acc, value);
+                self.apply_extension(writes);
+            }
+            0x7c00..=0x7dff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let value = self.accumulators[acc];
+                self.accumulators[acc] = sign_40(-value);
+                self.compare(0, value);
                 self.apply_extension(writes);
             }
             0x8000..=0x80ff | 0x8800..=0x88ff => {
@@ -313,6 +330,12 @@ impl DspCore {
                     _ => (SR_40_BIT, op >> 8 == 0x8f),
                 };
                 self.set_flag(flag, enabled);
+            }
+            0x9100..=0x91ff | 0x9900..=0x99ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let index = usize::from((op >> 11) & 1);
+                self.store_arithmetic_result(index, self.accumulators[index] >> 16);
+                self.apply_extension(writes);
             }
             _ if op & 0xffe0 == 0x0080 => {
                 let value = self.fetch()?;
@@ -421,6 +444,32 @@ impl DspCore {
         };
         match extension {
             0..=3 => Ok([None; 4]),
+            4..=15 => {
+                let address_step = match extension >> 2 {
+                    1 => AddressStep::Decrement,
+                    2 => AddressStep::Increment,
+                    _ => AddressStep::Index,
+                };
+                Ok([
+                    Some((
+                        address_register,
+                        self.advance_address(address_register, address_step),
+                    )),
+                    None,
+                    None,
+                    None,
+                ])
+            }
+            0x10..=0x1f => {
+                let source = 0x1c + usize::from(extension & 3);
+                let destination = 0x18 + usize::from((extension >> 2) & 3);
+                Ok([
+                    Some((destination, self.read_register(source))),
+                    None,
+                    None,
+                    None,
+                ])
+            }
             0x20..=0x3f => {
                 let next = advance();
                 let value = self.read_register(0x1c + usize::from((extension >> 3) & 3));
@@ -432,6 +481,31 @@ impl DspCore {
                 let destination = 0x18 + usize::from((extension >> 3) & 7);
                 let value = self.read_data(pc, address, mail)?;
                 Ok([Some((destination, value)), next, None, None])
+            }
+            0x80..=0xbf => {
+                let ar0 = self.registers[0];
+                let ar3 = self.registers[3];
+                let (load_address, store_address) = if extension & 2 == 0 {
+                    (ar0, ar3)
+                } else {
+                    (ar3, ar0)
+                };
+                let source = ACM + usize::from(extension & 1);
+                let destination = 0x18 + usize::from((extension >> 4) & 3);
+                let stored = self.read_register(source);
+                self.write_data(pc, store_address, stored, mail, ram)?;
+                let loaded = self.read_data(pc, load_address, mail)?;
+                let ar3_step = if extension & 8 == 0 {
+                    AddressStep::Increment
+                } else {
+                    AddressStep::Index
+                };
+                Ok([
+                    Some((destination, loaded)),
+                    Some((0, self.advance_address(0, step))),
+                    Some((3, self.advance_address(3, ar3_step))),
+                    None,
+                ])
             }
             0xc0..=0xff => {
                 let select = usize::from((extension >> 4) & 1);
@@ -470,7 +544,6 @@ impl DspCore {
                     Some((3, self.advance_address(3, next_ar3))),
                 ])
             }
-            _ => Err(DspFault::Opcode { pc, opcode }),
         }
     }
 
@@ -486,6 +559,23 @@ impl DspCore {
             result,
             (left as u64) >= (result as u64),
             ((left ^ result) & (-right ^ result)) < 0,
+            result != i64::from(result as i32),
+            result >> 30,
+        );
+    }
+
+    fn secondary_accumulator(&self, index: usize) -> i64 {
+        let high = u32::from(self.registers[0x1a + index]);
+        let low = u32::from(self.registers[0x18 + index]);
+        i64::from(((high << 16) | low) as i32)
+    }
+
+    fn store_arithmetic_result(&mut self, index: usize, result: i64) {
+        self.accumulators[index] = result;
+        self.result_flags(
+            result,
+            false,
+            false,
             result != i64::from(result as i32),
             result >> 30,
         );
@@ -764,6 +854,49 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_mixing_uses_old_register_values_during_paired_transfers() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x6984_4b2a));
+        assert!(ram.write(0x104, 4, 0x7d00_9900));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        core.registers[0] = 0x110;
+        core.registers[2] = 0x310;
+        core.registers[3] = 0x210;
+        core.registers[4] = 3;
+        core.registers[0x18..0x1c].copy_from_slice(&[0xfff9, 8, 0xffff, 1]);
+        core.accumulators[0] = 0x1234_0000;
+        core.data[0x110] = 0x0020;
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], -7);
+        assert_eq!(core.registers[0x18], 0x0020);
+        assert_eq!(core.data[0x210], 0x1234);
+        assert_eq!(core.registers[0], 0x113);
+        assert_eq!(core.registers[3], 0x211);
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], 0x1_0001);
+        assert_eq!(core.data[0x310], 0xfff9);
+        assert_eq!(core.registers[2], 0x311);
+
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], -0x1_0001);
+        core.step(&mut mail, &mut ram).unwrap();
+        assert_eq!(core.accumulators[1], -2);
+        assert_ne!(core.registers[SR] & SR_SIGN, 0);
+    }
 
     #[test]
     fn paired_dsp_reads_use_two_banks_and_step_both_addresses() {
