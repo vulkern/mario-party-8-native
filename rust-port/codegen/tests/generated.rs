@@ -164,11 +164,28 @@ fn linked_code_runs_only_if_it_matches_guest_instruction_memory() {
             Err(expected)
         );
     }
-    assert_eq!(
-        translate_dol_linked_text(&dol, &[], &[(base + 4, &section), (base, &section)]),
-        Err(Error::OverlappingLinkedText(base + 4))
-    );
-    let generated = translate_dol_linked_text(&dol, &[], &[(base, &section)]).unwrap();
+    let alternate = encode(&[d(14, 3, 0, 73), 0x4bff_f008]);
+    let generated = translate_dol_linked_text(
+        &dol,
+        &[],
+        &[
+            (base, &section),
+            (base, &alternate),
+            (base + 4, &section[4..]),
+        ],
+    )
+    .unwrap();
+    let reordered = translate_dol_linked_text(
+        &dol,
+        &[],
+        &[
+            (base + 4, &section[4..]),
+            (base, &alternate),
+            (base, &section),
+        ],
+    )
+    .unwrap();
+    assert_eq!(generated, reordered);
     fs::write(fixture.0.join("generated.rs"), generated).unwrap();
     let harness = fixture.0.join("harness.rs");
     fs::write(
@@ -193,6 +210,13 @@ fn main() {
     assert_eq!(run_with_bus_remaining(&mut state, &mut memory, &mut budget),
         Exit::Unsupported { pc: 0x8000_5008, word: 0x4400_0000 });
     assert_eq!((state.r[3], budget), (42, 1));
+
+    let mut state = initial();
+    memory.0[0] = 0x3860_0049;
+    budget = 7;
+    assert_eq!(run_with_bus_remaining(&mut state, &mut memory, &mut budget),
+        Exit::Unsupported { pc: 0x8000_5008, word: 0x4400_0000 });
+    assert_eq!((state.r[3], budget), (74, 1));
 
     let mut state = initial();
     memory.0[0] = 0x3860_0028;

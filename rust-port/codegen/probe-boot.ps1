@@ -40,9 +40,11 @@ $linkedArgs = @()
 if ($LinkedText.Count) {
     if ($TranslateAllText) { throw '-LinkedText currently uses reachable DOL translation.' }
     foreach ($entry in $LinkedText.GetEnumerator()) {
-        $section = Get-Item -LiteralPath ([string] $entry.Value)
-        if ($section.PSIsContainer) { throw 'A linked text snapshot must be a binary file.' }
-        $linkedArgs += '--section', ([string] $entry.Key), $section.FullName
+        foreach ($path in @($entry.Value)) {
+            $section = Get-Item -LiteralPath ([string] $path)
+            if ($section.PSIsContainer) { throw 'A linked text snapshot must be a binary file.' }
+            $linkedArgs += '--section', ([string] $entry.Key), $section.FullName
+        }
     }
 }
 $probeArgs = @()

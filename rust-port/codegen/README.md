@@ -40,7 +40,9 @@ guest address. Pass those relocated sections to a later build with
 `-LinkedText @{ '80778600' = './captures/path-to-section.bin' }`, using the
 addresses recorded in your own run. The game's OSLink code still loads and
 relocates the module. The generated Rust checks each linked instruction against
-guest RAM and stops if the bytes differ. Keep these game-code captures local.
+guest RAM and stops if the current instruction has no compiled version. If
+modules from different runs reuse the same address, pass both snapshot paths as
+an array in the value for that address. Keep these game-code captures local.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
 The GX summary counts complete draw packets, packets accepted by the renderer,
 and display copies. An accepted packet can still be culled or masked.
