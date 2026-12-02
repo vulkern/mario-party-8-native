@@ -2,6 +2,7 @@
 //! Services for the Wii IOS shared-memory request protocol.
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::disc_interface::DiscInterface;
 use crate::ipc::Ipc;
@@ -51,6 +52,8 @@ const MODE_READ: u32 = 1;
 const MODE_WRITE: u32 = 2;
 const SYSCONF_PATH: &[u8] = b"/shared2/sys/SYSCONF";
 const CONSOLE_SETTINGS_PATH: &[u8] = b"/title/00000001/00000002/data/setting.txt";
+const RFL_DATABASE_PATH: &[u8] = b"/shared2/menu/FaceLib/RFL_DB.dat";
+const RFL_DATABASE_SIZE: usize = 0xbe6c0;
 const ES_INVALID: i32 = -1017;
 const ALREADY_WAITING: i32 = -2;
 const FIRST_FD: i32 = 3;
@@ -80,6 +83,7 @@ enum Device {
 enum SystemFile {
     Sysconf,
     ConsoleSettings(u8),
+    RflDatabase,
 }
 
 impl SystemFile {
@@ -87,6 +91,7 @@ impl SystemFile {
         match self {
             Self::Sysconf => sysconf::SIZE,
             Self::ConsoleSettings(_) => sysconf::CONSOLE_SETTINGS_SIZE,
+            Self::RflDatabase => RFL_DATABASE_SIZE,
         }
     }
 }
@@ -296,7 +301,12 @@ impl Ios {
                         disc.read_data(true, 3, &mut region);
                         Device::SystemFile(SystemFile::ConsoleSettings(region[0]), 0)
                     }
-                    SYSCONF_PATH | CONSOLE_SETTINGS_PATH => return FS_ACCESS_DENIED,
+                    RFL_DATABASE_PATH if mode == MODE_READ => {
+                        Device::SystemFile(SystemFile::RflDatabase, 0)
+                    }
+                    SYSCONF_PATH | CONSOLE_SETTINGS_PATH | RFL_DATABASE_PATH => {
+                        return FS_ACCESS_DENIED;
+                    }
                     _ => {
                         let path = &name[..index];
                         let Some(save) = self
@@ -393,6 +403,9 @@ impl Ios {
                     }
                     SystemFile::ConsoleSettings(region) => {
                         output.copy_from_slice(&sysconf::console_settings(region)[range]);
+                    }
+                    SystemFile::RflDatabase => {
+                        output.copy_from_slice(&empty_rfl_database()[range]);
                     }
                 }
                 position + size
@@ -823,6 +836,9 @@ const NAND_SYSTEM_ENTRIES: &[(&[u8], Option<usize>)] = &[
     (b"/shared2", None),
     (b"/shared2/sys", None),
     (SYSCONF_PATH, Some(sysconf::SIZE)),
+    (b"/shared2/menu", None),
+    (b"/shared2/menu/FaceLib", None),
+    (RFL_DATABASE_PATH, Some(RFL_DATABASE_SIZE)),
     (b"/title", None),
     (b"/title/00000001", None),
     (b"/title/00000001/00000002", None),
@@ -830,6 +846,36 @@ const NAND_SYSTEM_ENTRIES: &[(&[u8], Option<usize>)] = &[
     (CONSOLE_SETTINGS_PATH, Some(sysconf::CONSOLE_SETTINGS_SIZE)),
     (b"/tmp", None),
 ];
+
+fn empty_rfl_database() -> &'static [u8] {
+    const PARADE: usize = 0x1d00;
+    const SLOTS: usize = PARADE + 16;
+    const SLOT_SIZE: usize = 12;
+    const SLOT_COUNT: usize = 10_000;
+    const CHECKSUM: usize = 0x1f1e0 - 2;
+    static IMAGE: OnceLock<Box<[u8]>> = OnceLock::new();
+
+    IMAGE.get_or_init(|| {
+        // Same empty Mii Channel layout as system_files.c in the other runtime.
+        let mut image = vec![0; RFL_DATABASE_SIZE].into_boxed_slice();
+        image[..4].copy_from_slice(b"RNOD");
+        image[0x1cec] = 0x80;
+        image[PARADE..PARADE + 4].copy_from_slice(b"RNHD");
+        image[PARADE + 4..PARADE + 8].fill(0xff);
+        for slot in image[SLOTS..SLOTS + SLOT_COUNT * SLOT_SIZE].chunks_exact_mut(SLOT_SIZE) {
+            slot[..4].copy_from_slice(&[0x7f, 0xff, 0x7f, 0xff]);
+        }
+        let mut crc = 0u16;
+        for &byte in &image[..CHECKSUM] {
+            crc ^= u16::from(byte) << 8;
+            for _ in 0..8 {
+                crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 };
+            }
+        }
+        image[CHECKSUM..CHECKSUM + 2].copy_from_slice(&crc.to_be_bytes());
+        image
+    })
+}
 
 fn title_paths(id: u64) -> [String; 4] {
     let group = format!("/title/{:08x}", id >> 32);
@@ -2884,16 +2930,77 @@ mod tests {
         write_words(&mut ram, request + 12, &[FS_GET_USAGE, 1, 2]);
         write_words(&mut ram, list, &[path, 64, size, 4, count, 4]);
         assert_eq!(fs_request(&mut ram, IOCTLV, request, title, None, &[]), 0);
-        assert_eq!(ram.read(size, 4), Some(1)); // One 16 KiB SYSCONF cluster.
-        assert_eq!(ram.read(count, 4), Some(3)); // Two directories and one file.
+        assert_eq!(ram.read(size, 4), Some(49)); // SYSCONF plus 48 clusters for the Mii database.
+        assert_eq!(ram.read(count, 4), Some(6)); // Four directories and two files.
 
         write_nand_path(&mut ram, path, SYSCONF_PATH);
         assert_eq!(
             fs_request(&mut ram, IOCTLV, request, title, None, &[]),
             FS_INVALID
         );
-        assert_eq!(ram.read(size, 4), Some(1));
-        assert_eq!(ram.read(count, 4), Some(3));
+        assert_eq!(ram.read(size, 4), Some(49));
+        assert_eq!(ram.read(count, 4), Some(6));
+    }
+
+    #[test]
+    fn ios_serves_a_read_only_empty_face_library_with_a_valid_checksum() {
+        let mut machine = BootMachine::default();
+        machine.enable_ios();
+        let request = 0x1000;
+        let path = 0x1100;
+        let buffer = 0x2000;
+        let submit = |machine: &mut BootMachine, words: &[u32]| submit_ipc(machine, request, words);
+
+        write_nand_path(&mut machine.ram, path, b"/dev/fs");
+        let fs = submit(&mut machine, &[OPEN, 0, 0, path, 0, 0, 0, 0]) as u32;
+        let getattr = [IOCTL, 0, fs, FS_GET_ATTRIBUTES, path, 64, buffer, 74];
+        for expected in [&b"/shared2/menu/FaceLib"[..], RFL_DATABASE_PATH] {
+            write_nand_path(&mut machine.ram, path, expected);
+            assert_eq!(submit(&mut machine, &getattr), 0);
+            assert_eq!(
+                machine.ram.read_bytes(buffer + 70, 4).unwrap(),
+                &[1, 1, 1, 0]
+            );
+        }
+
+        for mode in [MODE_WRITE, MODE_READ | MODE_WRITE] {
+            assert_eq!(
+                submit(&mut machine, &[OPEN, 0, 0, path, mode, 0, 0, 0]),
+                FS_ACCESS_DENIED
+            );
+        }
+        let fd = submit(&mut machine, &[OPEN, 0, 0, path, MODE_READ, 0, 0, 0]);
+        assert_eq!(fd, FIRST_FD + 1);
+        let fd = fd as u32;
+        let size = 0xbe6c0;
+        let read = [READ, 0, fd, buffer, size + 1, 0, 0, 0];
+        assert!(machine.ram.write(buffer + size, 1, 0xcc));
+        assert_eq!(submit(&mut machine, &read), size as i32);
+        let data = machine.ram.read_bytes(buffer, size as usize + 1).unwrap();
+        assert_eq!(&data[..4], b"RNOD");
+        assert_eq!(data[0x1cec], 0x80);
+        assert_eq!(&data[0x1d00..0x1d08], b"RNHD\xff\xff\xff\xff");
+        for slot in data[0x1d10..0x1f1d0].chunks_exact(12) {
+            assert_eq!(slot, &[0x7f, 0xff, 0x7f, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        // CRC-16/CCITT computed independently over the legacy empty layout.
+        assert_eq!(&data[0x1f1de..0x1f1e0], &[0x9a, 0xff]);
+        assert_eq!(data[size as usize], 0xcc);
+        assert_eq!(submit(&mut machine, &read), 0);
+
+        let seek = [SEEK, 0, fd, (-2_i32) as u32, 2, 0, 0, 0];
+        assert_eq!(submit(&mut machine, &seek), size as i32 - 2);
+        let stats = [IOCTL, 0, fd, FS_GET_FILE_STATS, 0, 0, buffer, 8];
+        assert_eq!(submit(&mut machine, &stats), 0);
+        assert_eq!(machine.ram.read(buffer, 4), Some(size));
+        assert_eq!(machine.ram.read(buffer + 4, 4), Some(size - 2));
+        assert_eq!(
+            submit(&mut machine, &[WRITE, 0, fd, buffer, 2, 0, 0, 0]),
+            FS_ACCESS_DENIED
+        );
+        assert_eq!(submit(&mut machine, &[READ, 0, fd, buffer, 2, 0, 0, 0]), 2);
+        assert_eq!(machine.ram.read(buffer, 2), Some(0));
+        assert_eq!(submit(&mut machine, &[CLOSE, 0, fd, 0, 0, 0, 0, 0]), 0);
     }
 
     #[test]
