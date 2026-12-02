@@ -1035,11 +1035,14 @@ impl DspCore {
             DMA_CPU_HIGH => Ok((self.dma.cpu_address >> 16) as u16),
             DMA_CPU_LOW => Ok(self.dma.cpu_address as u16),
             DMA_MASK => Ok(self.dma.mask),
-            ACCELERATOR_SAMPLE => self.accelerator.read_pcm(ram).ok_or(DspFault::Accelerator {
-                pc,
-                format: self.accelerator.format,
-                sample_address: self.accelerator.current,
-            }),
+            ACCELERATOR_SAMPLE => self
+                .accelerator
+                .read_sample(ram)
+                .ok_or(DspFault::Accelerator {
+                    pc,
+                    format: self.accelerator.format,
+                    sample_address: self.accelerator.current,
+                }),
             0xfffc..=0xffff => Ok(mail.dsp_read(address as u8)),
             _ => self
                 .data
@@ -1241,10 +1244,18 @@ impl DspAccelerator {
     const START_END_MASK: u32 = 0x3fff_ffff;
     const CURRENT_MASK: u32 = 0xbfff_ffff;
 
-    fn read_pcm(&mut self, ram: &WiiRam) -> Option<u16> {
+    fn read_sample(&mut self, ram: &WiiRam) -> Option<u16> {
         if self.reads_stopped {
             return Some(0);
         }
+        if self.format == 0 {
+            self.read_adpcm(ram)
+        } else {
+            self.read_pcm(ram)
+        }
+    }
+
+    fn read_pcm(&mut self, ram: &WiiRam) -> Option<u16> {
         let shift = match self.format & !3 {
             0x0008 => 11,
             0x0018 => 0,
@@ -1264,17 +1275,57 @@ impl DspAccelerator {
             + scaled(self.coefficients[predictor], self.yn1)
             + scaled(self.coefficients[predictor + 1], self.yn2)) as i16;
 
+        self.advance_sample(
+            decoded,
+            self.current.wrapping_add(1),
+            self.current == self.end,
+        );
+        Some(decoded as u16)
+    }
+
+    fn read_adpcm(&mut self, ram: &WiiRam) -> Option<u16> {
+        let packed = ram.read(Self::aram_address(self.current >> 1), 1)? as u8;
+        let nibble = if self.current & 1 == 0 {
+            packed >> 4
+        } else {
+            packed & 0x0f
+        };
+        let residual = i64::from(((nibble << 4) as i8) >> 4);
+        let predictor = usize::from(self.pred_scale >> 4) * 2;
+        let history = (0x400
+            + i64::from(self.coefficients[predictor]) * i64::from(self.yn1)
+            + i64::from(self.coefficients[predictor + 1]) * i64::from(self.yn2))
+            >> 11;
+        let decoded = ((residual << (self.pred_scale & 0x0f)) + history)
+            .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+
+        let next = self.current.wrapping_add(1);
+        // End markers in the header slot loop without raising sample overflow.
+        let aligned_end = self.end & !0x0f;
+        let ended = self.current == self.end;
+        let (next, ended) = match self.end & 0x0f {
+            0 | 1 if next == aligned_end => (self.start + u32::from(self.end & 1 == 0), false),
+            _ if next & 0x0f == 0 => {
+                let header = ram.read(Self::aram_address(next >> 1), 1)? as u16;
+                self.pred_scale = header & 0x7f;
+                (next.wrapping_add(2), ended)
+            }
+            _ => (next, ended),
+        };
+        self.advance_sample(decoded, next, ended);
+        Some(decoded as u16)
+    }
+
+    fn advance_sample(&mut self, decoded: i16, next: u32, ended: bool) {
         self.yn2 = self.yn1;
         self.yn1 = decoded;
-        let next = self.current.wrapping_add(1);
-        if next == self.end + 1 {
+        if ended {
             self.current = self.start;
             self.reads_stopped = true;
             self.sample_end_pending = true;
         } else {
             self.current = next & Self::CURRENT_MASK;
         }
-        Some(decoded as u16)
     }
 
     fn aram_address(byte_address: u32) -> u32 {
@@ -1579,16 +1630,16 @@ mod tests {
         accelerator.coefficients[4] = 1024;
         accelerator.coefficients[5] = -2048;
         // Each product is shifted independently: 6 - 3 - 3.
-        assert_eq!(accelerator.read_pcm(&ram), Some(0));
+        assert_eq!(accelerator.read_sample(&ram), Some(0));
         assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
         assert_eq!(accelerator.current, 0x8100_0121);
         accelerator.current = 0x00c0_0000; // Unbacked MEM1 above the real 24 MiB.
-        assert_eq!(accelerator.read_pcm(&ram), None);
+        assert_eq!(accelerator.read_sample(&ram), None);
         assert_eq!(accelerator.current, 0x00c0_0000);
         assert_eq!((accelerator.yn1, accelerator.yn2), (0, -5));
-        accelerator.format = 0x0000; // ADPCM remains unsupported.
+        accelerator.format = 0x0003; // Invalid accelerator sample width.
         accelerator.current = 0x0120;
-        assert_eq!(accelerator.read_pcm(&ram), None);
+        assert_eq!(accelerator.read_sample(&ram), None);
         assert_eq!(accelerator.current, 0x0120);
     }
 
@@ -1605,14 +1656,91 @@ mod tests {
             gain: 1,
             ..DspAccelerator::default()
         };
-        assert_eq!(accelerator.read_pcm(&ram), Some(0x00f3));
+        assert_eq!(accelerator.read_sample(&ram), Some(0x00f3));
         assert_eq!(accelerator.current, 0x1400_1236);
         accelerator.gain = 0x0100;
-        assert_eq!(accelerator.read_pcm(&ram), Some(0x8100));
+        assert_eq!(accelerator.read_sample(&ram), Some(0x8100));
         assert_eq!(accelerator.current, 0x1400_1235);
         assert_eq!((accelerator.yn1, accelerator.yn2), (-32_512, 0x00f3));
         assert!(accelerator.sample_end_pending);
-        assert_eq!(accelerator.read_pcm(&ram), Some(0));
+        assert_eq!(accelerator.read_sample(&ram), Some(0));
+    }
+
+    #[test]
+    fn adpcm_decodes_high_then_low_nibble_with_signed_prediction_and_history() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x1000_0101, 1, 0x3e));
+        let mut accelerator = DspAccelerator {
+            start: 0x2000_0202,
+            current: 0x2000_0202,
+            end: 0x2000_0203,
+            pred_scale: 0x21,
+            yn1: 3,
+            yn2: -2,
+            ..DspAccelerator::default()
+        };
+        accelerator.coefficients[4] = 1024;
+        accelerator.coefficients[5] = -2048;
+        assert_eq!(accelerator.read_sample(&ram), Some(10));
+        assert_eq!(accelerator.current, 0x2000_0203);
+        assert_eq!(accelerator.read_sample(&ram), Some(0xfffe));
+        assert_eq!((accelerator.yn1, accelerator.yn2), (-2, 10));
+        assert_eq!(accelerator.current, 0x2000_0202);
+        assert!(accelerator.sample_end_pending);
+        assert_eq!(accelerator.read_sample(&ram), Some(0));
+    }
+
+    #[test]
+    fn adpcm_reads_the_next_frame_header_and_saturates_both_extremes() {
+        let mut ram = WiiRam::default();
+        for (address, byte) in [(0x107, 0x07), (0x108, 0x3f), (0x109, 0x80)] {
+            assert!(ram.write(address, 1, byte));
+        }
+        let mut accelerator = DspAccelerator {
+            start: 0x0202,
+            current: 0x020f,
+            end: 0x023f,
+            pred_scale: 0x0f,
+            ..DspAccelerator::default()
+        };
+        assert_eq!(accelerator.read_sample(&ram), Some(0x7fff));
+        assert_eq!(accelerator.pred_scale, 0x3f);
+        assert_eq!(accelerator.current, 0x0212);
+        assert_eq!(accelerator.read_sample(&ram), Some(0x8000));
+        assert_eq!((accelerator.yn1, accelerator.yn2), (i16::MIN, i16::MAX));
+        assert_eq!(accelerator.current, 0x0213);
+        assert!(!accelerator.sample_end_pending);
+
+        accelerator.current = 0x020f;
+        accelerator.end = 0x020f;
+        accelerator.pred_scale = 0x0f;
+        assert_eq!(accelerator.read_sample(&ram), Some(0x7fff));
+        assert_eq!(accelerator.pred_scale, 0x3f);
+        assert_eq!(accelerator.current, 0x0202);
+        assert!(accelerator.sample_end_pending);
+    }
+
+    #[test]
+    fn adpcm_header_end_markers_loop_without_loading_a_header_or_raising_overflow() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x107, 1, 0x03));
+        assert!(ram.write(0x108, 1, 0x7f));
+        for (end, next) in [(0x0210, 0x0203), (0x0211, 0x0202)] {
+            let mut accelerator = DspAccelerator {
+                start: 0x0202,
+                current: 0x020f,
+                end,
+                pred_scale: 0x21,
+                yn1: 17,
+                ..DspAccelerator::default()
+            };
+            assert_eq!(accelerator.read_sample(&ram), Some(6));
+            assert_eq!(accelerator.current, next);
+            assert_eq!(accelerator.pred_scale, 0x21);
+            assert_eq!((accelerator.yn1, accelerator.yn2), (6, 17));
+            assert!(!accelerator.sample_end_pending);
+            assert!(!accelerator.reads_stopped);
+        }
     }
 
     #[test]
