@@ -8,7 +8,9 @@ use crate::ipc::Ipc;
 use crate::memory::{WiiRam, contains};
 use crate::nand_save::{NandSave, SaveAttributes, SaveError, SaveMetadata};
 use crate::sysconf;
-use crate::wii_bluetooth::{AclSubmitError, CommandError, MAX_COMMAND_LEN, WiiBluetooth};
+use crate::wii_bluetooth::{
+    AclSubmitError, CommandError, MAX_COMMAND_LEN, WiiBluetooth, WiiBluetoothDiagnostics,
+};
 use crate::wii_bluetooth_acl::MAX_FRAME_LEN;
 use crate::wii_remote_reports::RemoteSample;
 
@@ -113,6 +115,10 @@ pub(crate) struct Ios {
 }
 
 impl Ios {
+    pub(crate) fn wii_bluetooth_diagnostics(&self) -> WiiBluetoothDiagnostics {
+        self.bluetooth.diagnostics()
+    }
+
     pub(crate) fn set_wii_remote_sample(&mut self, slot: usize, sample: RemoteSample) -> bool {
         self.bluetooth.set_remote_sample(slot, sample)
     }
@@ -1655,6 +1661,26 @@ mod tests {
         );
         let interrupt_configuration_ok = [10, 0, 1, 0, 5, 4, 6, 0, 0x41, 0, 0, 0, 0, 0];
         submit_signal(&mut machine, &interrupt_configuration_ok, 18);
+        let ready = machine.wii_bluetooth_diagnostics();
+        assert_eq!(
+            (
+                ready.accepted_links,
+                ready.opened_links,
+                ready.connected_links
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!((ready.hid_ready_links, ready.hid_ready_transitions), (1, 1));
+        assert_eq!(ready.hid_input_reports_delivered, 0);
+        let short = bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 8);
+        assert_eq!(submit_ipc(&mut machine, bulk_in_request, &short), INVALID);
+        assert_eq!(
+            machine
+                .wii_bluetooth_diagnostics()
+                .hid_input_reports_delivered,
+            0
+        );
+        bluetooth_acl_in(&mut machine.ram, fd, 0x1c00, 32);
         assert_signal(
             &mut machine,
             &[8, 0, 0x51, 0, 0xa1, 0x20, 0, 0, 0, 0, 0, 0xc8],
@@ -1698,6 +1724,14 @@ mod tests {
         assert!(machine.set_wii_remote_sample(0, sample));
         machine.poll_wii_remotes_at(1_215_000);
         assert_signal(&mut machine, &[4, 0, 0x51, 0, 0xa1, 0x30, 0, 0x80]);
+        let live = machine.wii_bluetooth_diagnostics();
+        assert_eq!(live.hid_input_reports_delivered, 5);
+        assert_eq!(live.hid_sample_reports_delivered, 2);
+        assert_eq!(live.hid_output_reports_processed, 2);
+        assert_eq!(
+            live.recent_hci_opcodes(),
+            &[0x080d, 0x0c1a, 0x0409, 0x080d, 0x080d, 0x080d, 0x080c]
+        );
         send_ipc(&mut machine, bulk_in_request, &bulk_in);
         assert_eq!(machine.read(IPC_REGISTERS + 4, 4).unwrap() & 4, 0);
 
@@ -1710,6 +1744,14 @@ mod tests {
         );
         machine.poll_wii_remotes_at(1_822_500);
         assert_eq!(machine.ram.read(bulk_in_request, 4), Some(IOCTLV));
+        let reset = machine.wii_bluetooth_diagnostics();
+        assert_eq!((reset.connected_links, reset.hid_ready_links), (0, 0));
+        assert_eq!(
+            reset.hid_input_reports_delivered,
+            live.hid_input_reports_delivered
+        );
+        assert_eq!(reset.hci_commands_received, live.hci_commands_received + 1);
+        assert_eq!(reset.recent_hci_opcodes().last(), Some(&0x0c03));
     }
 
     #[test]
@@ -1809,6 +1851,8 @@ mod tests {
             &[0x09, 4, 7, 1, 0, 0x1f, 0x19, 0, 2, 0],
         );
         assert_eq!(submit_ipc(&mut machine, ctrl_request, &accept), 10);
+        let queued = machine.wii_bluetooth_diagnostics();
+        assert_eq!((queued.accepted_links, queued.opened_links), (1, 0));
         assert_eq!(submit_ipc(&mut machine, irq_request, &interrupt), 6);
         assert_eq!(
             machine.ram.read_bytes(event_buffer, 6).unwrap(),

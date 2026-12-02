@@ -29,6 +29,7 @@ use crate::pixel_engine::PixelEngine;
 use crate::processor_interface::ProcessorInterface;
 use crate::serial_interface::SerialInterface;
 use crate::video_interface::VideoInterface;
+use crate::wii_bluetooth::WiiBluetoothDiagnostics;
 
 const DEC: u16 = 22;
 const TBL_READ: u16 = 268;
@@ -660,6 +661,14 @@ impl BootMachine {
         if let Some(ios) = &mut self.ios {
             ios.poll_wii_remotes(now, &mut self.ipc, &mut self.ram);
         }
+    }
+
+    /// Returns a bounded snapshot of guest Bluetooth and HID activity.
+    pub fn wii_bluetooth_diagnostics(&self) -> WiiBluetoothDiagnostics {
+        self.ios
+            .as_ref()
+            .map(Ios::wii_bluetooth_diagnostics)
+            .unwrap_or_default()
     }
 
     /// Transfer ownership of a pending shared-memory request to the IOS host.

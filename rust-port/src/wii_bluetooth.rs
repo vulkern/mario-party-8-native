@@ -55,6 +55,7 @@ const FIRST_REMOTE_HANDLE: u16 = 0x100;
 const LINK_POLICY_MASK: u16 = 0x000f;
 const MAX_HID_REPLIES: usize = 16;
 const MAX_ACL_SIGNALS: usize = 16;
+const HCI_TRACE_CAPACITY: usize = 16;
 
 const BD_ADDR: [u8; 6] = [0x11, 0x02, 0x19, 0x79, 0x00, 0xff];
 const LOCAL_VERSION: [u8; 8] = [
@@ -71,6 +72,53 @@ const BUFFER_SIZE: [u8; 7] = [
     10, 0, // ACL packet count expected by the Wii host stack
     0, 0, // SCO packet count
 ];
+
+/// A bounded snapshot of the virtual Bluetooth adapter's guest traffic.
+///
+/// Totals are cumulative for this machine and survive guest Reset and USB close.
+/// The current link counts reflect live virtual links. Only HCI opcode numbers
+/// are kept in the recent trace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WiiBluetoothDiagnostics {
+    /// Valid Accept Connection commands that established a virtual link.
+    pub accepted_links: u64,
+    /// Successful Connection Complete events delivered to the guest.
+    pub opened_links: u64,
+    /// Times a remote reached open HID control and interrupt channels.
+    pub hid_ready_transitions: u64,
+    /// HID input, status, acknowledgement, and memory reports delivered over ACL.
+    pub hid_input_reports_delivered: u64,
+    /// Delivered HID reports generated from host button or sensor samples.
+    pub hid_sample_reports_delivered: u64,
+    /// Wii output reports accepted by the HID report codec.
+    pub hid_output_reports_processed: u64,
+    /// Fully framed HCI commands taken by the adapter, including unsupported ones.
+    pub hci_commands_received: u64,
+    /// Virtual links currently established in the adapter.
+    pub connected_links: u8,
+    /// Links that currently have usable HID channels.
+    pub hid_ready_links: u8,
+    recent: [u16; HCI_TRACE_CAPACITY],
+    recent_len: usize,
+}
+
+impl WiiBluetoothDiagnostics {
+    /// The most recent 16 accepted transport opcodes, oldest first.
+    pub fn recent_hci_opcodes(&self) -> &[u16] {
+        &self.recent[..self.recent_len]
+    }
+
+    fn record_command(&mut self, opcode: u16) {
+        self.hci_commands_received = self.hci_commands_received.saturating_add(1);
+        if let Some(slot) = self.recent.get_mut(self.recent_len) {
+            *slot = opcode;
+            self.recent_len += 1;
+        } else {
+            self.recent.copy_within(1.., 0);
+            self.recent[HCI_TRACE_CAPACITY - 1] = opcode;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandError {
@@ -94,6 +142,7 @@ pub(crate) struct EventBufferTooSmall {
 enum EventKind {
     CommandResponse,
     RemoteOffer(usize),
+    ConnectionOpened,
     Other,
 }
 
@@ -169,9 +218,22 @@ pub(crate) struct WiiBluetooth {
     hid_replies: VecDeque<(usize, HidFrame)>,
     next_stream_slot: usize,
     next_hid_poll: u64,
+    diagnostics: WiiBluetoothDiagnostics,
 }
 
 impl WiiBluetooth {
+    pub(crate) fn diagnostics(&self) -> WiiBluetoothDiagnostics {
+        WiiBluetoothDiagnostics {
+            connected_links: self
+                .links
+                .iter()
+                .filter(|&&link| link == RemoteLink::Connected)
+                .count() as u8,
+            hid_ready_links: self.active_hid.count_ones() as u8,
+            ..self.diagnostics
+        }
+    }
+
     pub(crate) fn bt_dinf(&self) -> [u8; BT_DINF_LEN] {
         self.remotes.bt_dinf()
     }
@@ -284,6 +346,7 @@ impl WiiBluetooth {
         }
 
         let opcode = u16::from_le_bytes([low, high]);
+        self.diagnostics.record_command(opcode);
         if matches!(
             opcode,
             ACCEPT_CONNECTION | READ_LINK_POLICY | WRITE_LINK_POLICY
@@ -396,11 +459,16 @@ impl WiiBluetooth {
             let report = self.hid[slot].status(self.remote_samples[slot]);
             let size = encode_acl(slot, HidFrame::input(peer, report).payload(), output)?;
             self.hid[slot].initial_status = false;
+            self.record_hid_input();
             return Ok(Some(size));
         }
         if let Some((slot, reply)) = self.hid_replies.front() {
             let size = encode_acl(*slot, reply.payload(), output)?;
+            let is_report = hid_transaction(reply) == Some(0xa1);
             self.hid_replies.pop_front();
+            if is_report {
+                self.record_hid_input();
+            }
             return Ok(Some(size));
         }
         for offset in 0..REMOTE_SLOTS {
@@ -412,10 +480,18 @@ impl WiiBluetooth {
                 let size = encode_acl(slot, HidFrame::input(peer, report).payload(), output)?;
                 self.hid[slot].stream = None;
                 self.next_stream_slot = (slot + 1) % REMOTE_SLOTS;
+                self.record_hid_input();
+                let count = &mut self.diagnostics.hid_sample_reports_delivered;
+                *count = count.saturating_add(1);
                 return Ok(Some(size));
             }
         }
         Ok(None)
+    }
+
+    fn record_hid_input(&mut self) {
+        let count = &mut self.diagnostics.hid_input_reports_delivered;
+        *count = count.saturating_add(1);
     }
 
     /// Consume supported guest signaling on a live ACL link.
@@ -474,6 +550,8 @@ impl WiiBluetooth {
             self.active_hid |= bit;
             self.hid[slot].initial_status = true;
             self.next_hid_poll = 0;
+            let count = &mut self.diagnostics.hid_ready_transitions;
+            *count = count.saturating_add(1);
         }
     }
 
@@ -498,6 +576,10 @@ impl WiiBluetooth {
         let frames = self.hid[slot]
             .receive(data, control, interrupt, self.remote_samples[slot])
             .map_err(|()| AclSubmitError::InvalidPacket)?;
+        if control.is_none() || frames[0].as_ref().and_then(hid_transaction) == Some(0) {
+            let count = &mut self.diagnostics.hid_output_reports_processed;
+            *count = count.saturating_add(1);
+        }
         self.hid_replies
             .extend(frames.into_iter().flatten().map(|frame| (slot, frame)));
         Ok(())
@@ -558,6 +640,7 @@ impl WiiBluetooth {
         };
 
         self.links[slot] = RemoteLink::Connected;
+        self.diagnostics.accepted_links = self.diagnostics.accepted_links.saturating_add(1);
         self.events
             .push_back(HciEvent::command_status(ACCEPT_CONNECTION, SUCCESS));
         let mut result = [0; 11];
@@ -567,7 +650,7 @@ impl WiiBluetooth {
         self.events.push_back(HciEvent::from_payload(
             CONNECTION_COMPLETE,
             &result,
-            EventKind::Other,
+            EventKind::ConnectionOpened,
         ));
     }
 
@@ -591,6 +674,9 @@ impl WiiBluetooth {
         match event.kind {
             EventKind::CommandResponse => self.command_pending = false,
             EventKind::RemoteOffer(slot) => self.links[slot] = RemoteLink::AwaitingAccept,
+            EventKind::ConnectionOpened => {
+                self.diagnostics.opened_links = self.diagnostics.opened_links.saturating_add(1);
+            }
             EventKind::Other => {}
         }
         self.events.pop_front();
@@ -601,6 +687,10 @@ impl WiiBluetooth {
 
 fn remote_handle(slot: usize) -> u16 {
     FIRST_REMOTE_HANDLE + slot as u16
+}
+
+fn hid_transaction(frame: &HidFrame) -> Option<u8> {
+    frame.payload().get(4).copied() // The HID transaction follows the basic L2CAP header.
 }
 
 fn encode_acl(slot: usize, payload: &[u8], output: &mut [u8]) -> Result<usize, AclError> {
@@ -646,6 +736,30 @@ mod tests {
         expect_next_event(adapter, bytes);
         let mut output = [0; MAX_COMPLETE_LEN];
         assert_eq!(adapter.read_event(&mut output), Ok(None));
+    }
+
+    #[test]
+    fn diagnostics_keep_only_recent_framed_hci_opcodes_across_close() {
+        let mut adapter = WiiBluetooth::default();
+        assert_eq!(adapter.diagnostics(), WiiBluetoothDiagnostics::default());
+        assert_eq!(
+            adapter.submit_command(&[3, 12]),
+            Err(CommandError::MissingHeader)
+        );
+        for low in 0..20 {
+            adapter.submit_command(&[low, 0xfc, 0]).unwrap();
+            assert_eq!(
+                adapter.submit_command(&[3, 12, 0]),
+                Err(CommandError::EventPending)
+            );
+            expect_event(&mut adapter, &[0x0e, 4, 1, low, 0xfc, UNKNOWN_COMMAND]);
+        }
+        let reported = adapter.diagnostics();
+        let expected: Vec<_> = (0xfc04..=0xfc13).collect();
+        assert_eq!(reported.hci_commands_received, 20);
+        assert_eq!(reported.recent_hci_opcodes(), expected);
+        adapter.close_transport();
+        assert_eq!(adapter.diagnostics(), reported);
     }
 
     #[test]

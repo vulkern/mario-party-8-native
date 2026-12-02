@@ -347,6 +347,16 @@ fn report_devices(bus: &mut System, started: Instant, timing: Option<&TimingReco
     }
     report_audio(bus);
     report_dsp_dma(&bus.0);
+    let bluetooth = bus.0.wii_bluetooth_diagnostics();
+    println!(
+        "Wii Bluetooth: {} HCI commands, {} accepted links, {} connection events delivered, {} ready HID links, {} HID input reports delivered ({} controller samples), {} HID output reports processed",
+        bluetooth.hci_commands_received, bluetooth.accepted_links, bluetooth.opened_links,
+        bluetooth.hid_ready_links, bluetooth.hid_input_reports_delivered,
+        bluetooth.hid_sample_reports_delivered, bluetooth.hid_output_reports_processed,
+    );
+    if !bluetooth.recent_hci_opcodes().is_empty() {
+        println!("Recent Wii HCI opcodes {:04x?}", bluetooth.recent_hci_opcodes());
+    }
     if let Some(activity) = bus.0.gx_activity() {
         println!(
             "GX activity: {} display copies, {} accepted draw packets out of {}, {} vertices submitted",

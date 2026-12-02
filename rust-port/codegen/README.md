@@ -59,6 +59,7 @@ Pass `-VirtualRemoteSlot @(1)` to exercise the virtual Wii Remote identity
 and Bluetooth connection for slot 1. Slots 1–4 are available. With `-Present`,
 the first selected slot uses the focused window's buttons, pointer and shake key
 once the guest establishes the Bluetooth HID transport.
+The probe reports connection and HID counts and up to 16 recent HCI opcodes.
 The probe translates, compiles and executes within a bounded PowerPC budget,
 then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.
