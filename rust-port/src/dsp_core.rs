@@ -476,6 +476,13 @@ impl DspCore {
                 self.store_arithmetic_result(index, self.accumulators[index] >> 16);
                 self.apply_extension(writes);
             }
+            0xa100..=0xa1ff | 0xa900..=0xa9ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let index = usize::from((op >> 11) & 1);
+                let result = sign_40(self.accumulators[index].abs());
+                self.store_arithmetic_result(index, result);
+                self.apply_extension(writes);
+            }
             0xe000..=0xe3ff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let left_index = 0x18 + 2 * usize::from((op >> 9) & 1);
@@ -1106,6 +1113,51 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pal_abs_wraps_at_the_signed_40_bit_limit_and_preserves_parallel_inputs() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xa100_a939));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let preserved = SR_STICKY | SR_LOGIC_ZERO | SR_40_BIT;
+
+        for (value, magnitude, flags) in [
+            (0, 0, SR_ZERO | SR_TOP_EQUAL),
+            (-0x1_2345, 0x1_2345, SR_TOP_EQUAL),
+            (0x8000_0001, 0x8000_0001, SR_WIDE),
+            (
+                -0x80_0000_0000,
+                -0x80_0000_0000,
+                SR_SIGN | SR_WIDE | SR_TOP_EQUAL,
+            ),
+        ] {
+            core.pc = 0;
+            core.registers[SR] = preserved | SR_CARRY | SR_OVERFLOW | SR_SIGN;
+            core.accumulators = [value, -0x1_2345];
+            core.step(&mut mail, &mut ram).unwrap(); // PAL ABS AC0, 0xa100.
+            assert_eq!(core.pc, 1);
+            assert_eq!(core.accumulators, [magnitude, -0x1_2345]);
+            assert_eq!(core.registers[SR], preserved | flags);
+        }
+
+        core.registers[1] = 0x200;
+        core.step(&mut mail, &mut ram).unwrap(); // ABS AC1 with a parallel store.
+        assert_eq!(core.pc, 2);
+        assert_eq!(core.accumulators, [-0x80_0000_0000, 0x1_2345]);
+        assert_eq!(core.data[0x200], 0xfffe);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(core.registers[SR], preserved | SR_TOP_EQUAL);
+    }
 
     #[test]
     fn dma_writeback_report_counts_only_completed_writes_and_keeps_the_latest_entries() {

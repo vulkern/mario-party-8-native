@@ -126,9 +126,9 @@ fn preserves_register(word: u32, register: u32) -> bool {
         ),
         20 | 21 | 23..=29 => ra != register,
         31 => match (word >> 1) & 0x3ff {
-            0 | 32 | 467 => true,                  // cmp, cmpl, mtspr
-            11 | 75 | 266 | 778 => rt != register, // mulhwu, mulhw, add, addo
-            444 => ra != register,                 // or, including mr
+            0 | 32 | 467 => true,                             // cmp, cmpl, mtspr
+            11 | 40 | 75 | 266 | 552 | 778 => rt != register, // mulhwu, subf, mulhw, add, subfo, addo
+            444 => ra != register,                            // or, including mr
             _ => false,
         },
         10 | 11 | 36 | 38 | 44 | 47 | 48 | 50 | 52 | 54 => true,
@@ -341,6 +341,28 @@ mod tests {
         image[0x124..0x128].copy_from_slice(b"NW4R");
         let dol = Dol::parse(&image).unwrap();
         assert!(targets(&dol, TEXT, 0x3c60_8023).is_empty());
+    }
+
+    #[test]
+    fn preserves_callback_high_half_across_an_unrelated_subtraction() {
+        let mut image = fixture(0, 0);
+        for (index, instruction) in [
+            0x3ce0_8000u32, // lis r7,0x8000
+            0x7ca0_2850,    // subf r5,r0,r5
+            0x38e7_4014,    // addi r7,r7,0x4014
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = 0x100 + index * 4;
+            image[offset..offset + 4].copy_from_slice(&instruction.to_be_bytes());
+        }
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(targets(&dol, TEXT, 0x3ce0_8000), [TEXT + 20]);
+
+        image[0x104..0x108].copy_from_slice(&0x7ce0_2850u32.to_be_bytes()); // subf r7,r0,r5
+        let dol = Dol::parse(&image).unwrap();
+        assert!(targets(&dol, TEXT, 0x3ce0_8000).is_empty());
     }
 
     #[test]
