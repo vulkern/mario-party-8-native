@@ -62,8 +62,74 @@ pub(crate) fn small_data_targets(
     if table & 3 != 0 || dol.data_range(table, 8).is_err() {
         return None;
     }
-    let methods = virtual_methods(dol, table).or_else(|| method_run(dol, table, 0, false))?;
-    stores_table_pointer(dol, address, destination, TablePlacement::Object).then_some(methods)
+    if let Some(methods) = virtual_methods(dol, table).or_else(|| method_run(dol, table, 0, false))
+        && stores_table_pointer(dol, address, destination, TablePlacement::Object)
+    {
+        return Some(methods);
+    }
+
+    let descriptor = dol.data_range(table, 8).ok()?;
+    let first = u32::from_be_bytes(descriptor[..4].try_into().ok()?);
+    let second = u32::from_be_bytes(descriptor[4..].try_into().ok()?);
+    let functions = [first, second];
+    if first == 0
+        || functions
+            .iter()
+            .any(|&pc| pc != 0 && (pc & 3 != 0 || dol.text_range(pc, 4).is_err()))
+        || !passes_to_indexed_registrar(dol, address, destination)
+    {
+        return None;
+    }
+    Some(functions.into_iter().filter(|&pc| pc != 0).collect())
+}
+
+fn passes_to_indexed_registrar(dol: &Dol<'_>, materialized: u32, argument: u32) -> bool {
+    if !(3..=10).contains(&argument) {
+        return false;
+    }
+    let Some((call, branch)) = materialized
+        .checked_add(4)
+        .and_then(|pc| text_word(dol, pc).map(|word| (pc, word)))
+        .filter(|(_, word)| word >> 26 == 18 && word & 1 != 0)
+    else {
+        return false;
+    };
+    let target = crate::branch_target(call, branch, 0x03ff_fffc, 26);
+    let [
+        Some(upper),
+        Some(scale),
+        Some(lower),
+        Some(store),
+        Some(0x4e80_0020),
+    ] = [0, 4, 8, 12, 16]
+        .map(|offset| target.checked_add(offset).and_then(|pc| text_word(dol, pc)))
+    else {
+        return false;
+    };
+    // A leaf can save the descriptor argument in a global table by scaling a
+    // separate argument to word offsets, forming the base, and doing stwx.
+    let base = (upper >> 21) & 31;
+    let index = (scale >> 16) & 31;
+    let index_argument = (scale >> 21) & 31;
+    base != 0
+        && base != argument
+        && upper >> 26 == 15
+        && (upper >> 16) & 31 == 0
+        && scale >> 26 == 21
+        && (scale >> 11) & 31 == 2
+        && (3..=10).contains(&index_argument)
+        && index_argument != argument
+        && index_argument != base
+        && index != argument
+        && index != base
+        && lower >> 26 == 14
+        && (lower >> 21) & 31 == base
+        && (lower >> 16) & 31 == base
+        && store >> 26 == 31
+        && (store >> 1) & 1023 == 151
+        && (store >> 21) & 31 == argument
+        && (store >> 16) & 31 == base
+        && (store >> 11) & 31 == index
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
@@ -363,6 +429,46 @@ mod tests {
         image[0x104..0x108].copy_from_slice(&0x7ce0_2850u32.to_be_bytes()); // subf r7,r0,r5
         let dol = Dol::parse(&image).unwrap();
         assert!(targets(&dol, TEXT, 0x3ce0_8000).is_empty());
+    }
+
+    #[test]
+    fn discovers_small_data_callbacks_passed_to_an_indexed_registrar() {
+        let code = [
+            0x3882_f000, // addi r4,r2,-4096
+            0x4800_0009, // bl to the registration leaf
+            RETURN,
+            0x3ca0_802e, // lis r5,0x802e
+            0x5460_15ba, // rlwinm r0,r3,2,22,29
+            0x38a5_8598, // addi r5,r5,-31336
+            0x7c85_012e, // stwx r4,r5,r0
+            RETURN,
+            RETURN,
+            RETURN,
+        ];
+        let callbacks = [TEXT + 32, TEXT + 36];
+        let mut image = vec![0; 0x100];
+        for (offset, value) in [
+            (0, 0x100),
+            (0x1c, 0x128),
+            (0x48, TEXT),
+            (0x64, TABLE),
+            (0x90, 40),
+            (0xac, 8),
+            (0xe0, TEXT),
+        ] {
+            image[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        image.extend(code.into_iter().chain(callbacks).flat_map(u32::to_be_bytes));
+        let anchors = [TABLE + 0x1000, 0x8030_4000];
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(
+            small_data_targets(&dol, TEXT, code[0], anchors).unwrap(),
+            callbacks
+        );
+
+        image[0x118..0x11c].copy_from_slice(&0x7cc5_012eu32.to_be_bytes()); // stwx r6,r5,r0
+        let dol = Dol::parse(&image).unwrap();
+        assert!(small_data_targets(&dol, TEXT, code[0], anchors).is_none());
     }
 
     #[test]
