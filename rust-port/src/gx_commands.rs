@@ -11,6 +11,9 @@ pub enum GxDecodeError {
     Opcode(u8),
     XfRange { address: u16, words: usize },
     XfSource { address: u32, words: usize },
+    DisplayListSource { address: u32, bytes: usize },
+    IncompleteDisplayList { address: u32, offset: usize },
+    NestedDisplayList,
     EfbCopy,
 }
 
@@ -30,6 +33,19 @@ impl std::fmt::Display for GxDecodeError {
                     "unmapped GX XF source at {address:#010x} ({words} words)"
                 )
             }
+            Self::DisplayListSource { address, bytes } => {
+                write!(
+                    formatter,
+                    "unmapped GX display list at {address:#010x} ({bytes} bytes)"
+                )
+            }
+            Self::IncompleteDisplayList { address, offset } => {
+                write!(
+                    formatter,
+                    "incomplete GX display list command at {address:#010x} + {offset:#x}"
+                )
+            }
+            Self::NestedDisplayList => write!(formatter, "nested GX display list"),
             Self::EfbCopy => write!(formatter, "GX framebuffer copy requires a renderer"),
         }
     }
@@ -67,19 +83,37 @@ impl GxCommands {
         if self.error.is_some() {
             return;
         }
-        self.pending.extend_from_slice(&burst);
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(&burst);
+        match self.decode(&pending, pixel, ram, false) {
+            Ok(consumed) => {
+                pending.drain(..consumed);
+            }
+            Err(error) => {
+                pending.clear();
+                self.error = Some(error);
+            }
+        }
+        self.pending = pending;
+    }
+
+    fn decode(
+        &mut self,
+        input: &[u8],
+        pixel: &mut PixelEngine,
+        ram: &WiiRam,
+        in_display_list: bool,
+    ) -> Result<usize, GxDecodeError> {
         let mut consumed = 0;
-        while let command @ [opcode, ..] = &self.pending[consumed..] {
+        while let command @ [opcode, ..] = &input[consumed..] {
             let size = match *opcode {
                 0x00 | 0x48 => 1,
                 0x08 => 6,
                 0x10 if command.len() < 5 => break,
                 0x10 => 5 + 4 * (usize::from(command[2] & 15) + 1),
                 0x20 | 0x28 | 0x30 | 0x38 | 0x61 => 5,
-                other => {
-                    self.error = Some(GxDecodeError::Opcode(other));
-                    break;
-                }
+                0x40 => 9,
+                other => return Err(GxDecodeError::Opcode(other)),
             };
             if command.len() < size {
                 break;
@@ -88,10 +122,7 @@ impl GxCommands {
                 0x08 => self.cp[usize::from(command[1])] = word(&command[2..6]),
                 0x10 => {
                     let address = u16::from_be_bytes([command[3], command[4]]);
-                    if let Err(error) = write_xf(&mut self.xf, address, &command[5..size]) {
-                        self.error = Some(error);
-                        break;
-                    }
+                    write_xf(&mut self.xf, address, &command[5..size])?;
                 }
                 0x20 | 0x28 | 0x30 | 0x38 => {
                     let array = 8 + usize::from(*opcode >> 3);
@@ -102,16 +133,28 @@ impl GxCommands {
                     let base = self.cp[0xa0 + array] & 0x1fff_ffff;
                     let stride = self.cp[0xb0 + array] & 0xff;
                     let source = base + stride * index;
-                    let result = ram
-                        .read_bytes(source, words * 4)
-                        .ok_or(GxDecodeError::XfSource {
-                            address: source,
-                            words,
-                        })
-                        .and_then(|bytes| write_xf(&mut self.xf, address, bytes));
-                    if let Err(error) = result {
-                        self.error = Some(error);
-                        break;
+                    let bytes =
+                        ram.read_bytes(source, words * 4)
+                            .ok_or(GxDecodeError::XfSource {
+                                address: source,
+                                words,
+                            })?;
+                    write_xf(&mut self.xf, address, bytes)?;
+                }
+                0x40 => {
+                    if in_display_list {
+                        return Err(GxDecodeError::NestedDisplayList);
+                    }
+                    let address = word(&command[1..5]) & 0x1fff_ffe0;
+                    let bytes = (word(&command[5..9]) & !31) as usize;
+                    if bytes != 0 {
+                        let list = ram
+                            .read_bytes(address, bytes)
+                            .ok_or(GxDecodeError::DisplayListSource { address, bytes })?;
+                        let offset = self.decode(list, pixel, ram, true)?;
+                        if offset != bytes {
+                            return Err(GxDecodeError::IncompleteDisplayList { address, offset });
+                        }
                     }
                 }
                 0x61 => {
@@ -125,10 +168,7 @@ impl GxCommands {
                     match register {
                         0x45 if value & 0xff == 2 => pixel.finish(),
                         0x47 | 0x48 => pixel.set_token(value as u16, register == 0x48),
-                        0x52 => {
-                            self.error = Some(GxDecodeError::EfbCopy);
-                            break;
-                        }
+                        0x52 => return Err(GxDecodeError::EfbCopy),
                         _ => {}
                     }
                 }
@@ -136,7 +176,7 @@ impl GxCommands {
             }
             consumed += size;
         }
-        self.pending.drain(..consumed);
+        Ok(consumed)
     }
 }
 
@@ -173,14 +213,55 @@ mod tests {
         let mut second = [0; 32];
         second[..27].copy_from_slice(&[
             0x34, 0x56, 0x78, 0x10, 0x00, 0x01, 0x10, 0x1a, 0x3f, 0x80, 0x00, 0x00, 0x40, 0x00,
-            0x00, 0x00, 0x61, 0xfe, 0x00, 0x00, 0xff, 0x61, 0x47, 0x00, 0x12, 0x34, 0x40,
+            0x00, 0x00, 0x61, 0xfe, 0x00, 0x00, 0xff, 0x61, 0x47, 0x00, 0x12, 0x34, 0x90,
         ]);
         gx.push_burst(second, &mut pixel, &ram);
         assert_eq!(gx.cp[0x50], 0x1234_5678);
         assert_eq!(gx.xf[0x101a..0x101c], [0x3f80_0000, 0x4000_0000]);
         assert_eq!(pixel.read(0x0e, 2), Some(0x34));
         assert_eq!(gx.bp[BP_MASK], ALL_BP_BITS);
-        assert_eq!(gx.error, Some(GxDecodeError::Opcode(0x40)));
+        assert_eq!(gx.error, Some(GxDecodeError::Opcode(0x90)));
+    }
+
+    #[test]
+    fn executes_a_split_display_list_call_before_following_fifo_commands() {
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        assert!(pixel.write(0x0a, 2, 1));
+        assert!(ram.write(0x1000_0100, 4, 0x6148_0012));
+        assert!(ram.write(0x1000_0104, 1, 0x34));
+
+        let mut first = [0; 32];
+        first[27..].copy_from_slice(&[0x40, 0x90, 0x00, 0x01, 0x0f]);
+        gx.push_burst(first, &mut pixel, &ram);
+        assert_eq!(pixel.read(0x0e, 2), Some(0));
+
+        let mut second = [0; 32];
+        second[..9].copy_from_slice(&[0, 0, 0, 0x3f, 0x61, 0x47, 0x00, 0x56, 0x78]);
+        gx.push_burst(second, &mut pixel, &ram);
+        assert_eq!(pixel.read(0x0e, 2), Some(0x5678));
+        assert_eq!(pixel.interrupt_sources(), 1 << 9);
+        assert_eq!(gx.error, None);
+    }
+
+    #[test]
+    fn does_not_finish_an_incomplete_display_list_command_from_the_fifo() {
+        let mut gx = GxCommands::default();
+        let mut pixel = PixelEngine::default();
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x11f, 1, 0x08));
+        let mut burst = [0; 32];
+        burst[..14].copy_from_slice(&[0x40, 0, 0, 1, 0, 0, 0, 0, 32, 0x61, 0x47, 0, 0x12, 0x34]);
+        gx.push_burst(burst, &mut pixel, &ram);
+        assert_eq!(
+            gx.error,
+            Some(GxDecodeError::IncompleteDisplayList {
+                address: 0x100,
+                offset: 31
+            })
+        );
+        assert_eq!(pixel.read(0x0e, 2), Some(0));
     }
 
     #[test]
