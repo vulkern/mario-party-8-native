@@ -484,36 +484,44 @@ impl<'a> GxTexture<'a> {
     }
 }
 
-/// The regular TEX0 generator, with a nonprojective ST result and optional Q-preserving post matrix.
-pub(crate) struct GxTexCoord0 {
+/// A regular TEX0 or TEX1 generator with a nonprojective ST result.
+pub(crate) struct GxTexCoord {
     post: Option<[[f64; 4]; 2]>,
     scale: [f64; 2],
 }
 
-impl GxTexCoord0 {
-    pub(crate) fn from_state(bp: &[u32; 256], xf: &[u32]) -> Result<Self, &'static str> {
-        if xf.len() <= 0x1050 {
+impl GxTexCoord {
+    pub(crate) fn from_state(
+        bp: &[u32; 256],
+        xf: &[u32],
+        slot: usize,
+    ) -> Result<Self, &'static str> {
+        if xf.len() <= 0x1050 + slot {
             return Err("incomplete GX texture transform state");
         }
-        if bp[0] & 15 != 1 || xf[0x103f] & 15 != 1 {
-            return Err("GX software requires one TEX0 coordinate generator");
+        let count = (bp[0] & 15) as usize;
+        if count != (xf[0x103f] & 15) as usize || slot >= count || count > 2 {
+            return Err(
+                "GX software requires matching BP and XF texture generators for TEX0 or TEX1",
+            );
         }
-        if xf[0x1040] & 0xff6 != (5 << 7) {
-            return Err("GX software requires a regular TEX0 ST/AB11 generator");
+        if xf[0x1040 + slot] & 0xff6 != ((5 + slot as u32) << 7) {
+            return Err("GX software requires a regular ST/AB11 generator with matching TEX input");
         }
-        if (bp[0x30] | bp[0x31]) & (3 << 16) != 0 {
-            return Err("GX software TEX0 range bias or cylindrical wrap");
+        let scale = [bp[0x30 + slot * 2], bp[0x31 + slot * 2]];
+        if (scale[0] | scale[1]) & (3 << 16) != 0 {
+            return Err("GX software texture range bias or cylindrical wrap");
         }
         let post = if xf[0x1012] & 1 != 0 {
-            let info = xf[0x1050];
+            let info = xf[0x1050 + slot];
             let row = (info & 63) as usize;
             if info & (1 << 8) != 0 || row > 61 {
-                return Err("GX software TEX0 post matrix normalization or range");
+                return Err("GX software texture post matrix normalization or range");
             }
             let first = 0x500 + row * 4;
             let [a, b, q] = matrix_rows(xf, first);
             if q[0] != 0.0 || q[1] != 0.0 || q[2] + q[3] != 1.0 {
-                return Err("GX software TEX0 post matrix must preserve Q=1");
+                return Err("GX software texture post matrix must preserve Q=1");
             }
             Some([a, b])
         } else {
@@ -521,7 +529,7 @@ impl GxTexCoord0 {
         };
         Ok(Self {
             post,
-            scale: [bp[0x30], bp[0x31]].map(|value| f64::from((value & 0xffff) + 1)),
+            scale: scale.map(|value| f64::from((value & 0xffff) + 1)),
         })
     }
 
@@ -532,7 +540,7 @@ impl GxTexCoord0 {
         xf: &[u32],
     ) -> Result<[f64; 2], &'static str> {
         if matrix > 62 {
-            return Err("GX software TEX0 matrix crosses XF position memory");
+            return Err("GX software texture matrix crosses XF position memory");
         }
         let first = usize::from(matrix) * 4;
         let coordinates = coordinates.map(f64::from);
@@ -546,7 +554,7 @@ impl GxTexCoord0 {
             .iter()
             .all(|coordinate| (-65536.0..65536.0).contains(coordinate))
         {
-            return Err("GX software TEX0 coordinate outside the signed 17.7 range");
+            return Err("GX software texture coordinate outside the signed 17.7 range");
         }
         Ok(uv)
     }

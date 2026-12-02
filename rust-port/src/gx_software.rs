@@ -4,7 +4,7 @@
 use crate::{
     gx_framebuffer::quantize_rgba6,
     gx_tev::{GxTevError, GxTevRegisters, GxTevStage},
-    gx_texture::{GxTexCoord0, GxTexture, GxTextureError},
+    gx_texture::{GxTexCoord, GxTexture, GxTextureError},
     gx_vertex::{GxDraw, GxDrawSink, GxRenderTarget, GxTopology, GxVertex},
 };
 
@@ -27,7 +27,7 @@ pub struct GxSoftwareRenderer {
 struct ClipVertex {
     position: [f64; 4],
     color: [f64; 4],
-    uv: [f64; 2],
+    uv: [[f64; 2]; 2],
 }
 
 // The GX clip volume is -w <= x,y <= w and -w <= z <= 0.
@@ -72,7 +72,9 @@ impl ClipVertex {
         Self {
             position: std::array::from_fn(|i| lerp(self.position[i], other.position[i])),
             color: std::array::from_fn(|i| lerp(self.color[i], other.color[i])),
-            uv: std::array::from_fn(|i| lerp(self.uv[i], other.uv[i])),
+            uv: std::array::from_fn(|slot| {
+                std::array::from_fn(|axis| lerp(self.uv[slot][axis], other.uv[slot][axis]))
+            }),
         }
     }
 }
@@ -84,7 +86,7 @@ struct ScreenVertex {
     depth: f64,
     reciprocal_w: f64,
     color: [f64; 4],
-    uv: [f64; 2],
+    uv: [[f64; 2]; 2],
 }
 
 struct RasterSource {
@@ -95,7 +97,8 @@ struct RasterSource {
 }
 
 struct RasterTexture<'a> {
-    layout: GxTexCoord0,
+    coordinate: usize,
+    layout: GxTexCoord,
     image: GxTexture<'a>,
 }
 
@@ -253,13 +256,14 @@ impl<'a> DrawState<'a> {
             return Err("incomplete GX transform state");
         }
         let tev = GxTevStage::from_bp(bp).map_err(GxTevError::message)?;
-        let texture = if tev.samples_texture() {
+        let texture = if let Some((map, coordinate)) = tev.texture_source() {
             let ram = draw
                 .guest_ram
                 .ok_or("GX software texture requires guest RAM")?;
             Some(RasterTexture {
-                layout: GxTexCoord0::from_state(bp, xf)?,
-                image: GxTexture::from_bp_with_tlut(bp, 0, ram, draw.tlut)
+                coordinate,
+                layout: GxTexCoord::from_state(bp, xf, coordinate)?,
+                image: GxTexture::from_bp_with_tlut(bp, map, ram, draw.tlut)
                     .map_err(GxTextureError::message)?,
             })
         } else {
@@ -403,19 +407,23 @@ impl<'a> DrawState<'a> {
                 }
             }
         }
+        let mut uv = [[0.0; 2]; 2];
+        if let Some(texture) = &self.texture {
+            let (coordinates, matrix) = if texture.coordinate == 0 {
+                (vertex.texture_coordinate, vertex.texture_matrix)
+            } else {
+                (vertex.texture_coordinate_1, vertex.texture_matrix_1)
+            };
+            uv[texture.coordinate] = texture.layout.transform(
+                coordinates.ok_or("GX software missing vertex texture coordinate")?,
+                matrix,
+                xf,
+            )?;
+        }
         Ok(ClipVertex {
             position,
             color: color.map(f64::from),
-            uv: match &self.texture {
-                Some(texture) => texture.layout.transform(
-                    vertex
-                        .texture_coordinate
-                        .ok_or("GX software missing TEX0 vertex coordinate")?,
-                    vertex.texture_matrix,
-                    xf,
-                )?,
-                None => [0.0; 2],
-            },
+            uv,
         })
     }
 
@@ -597,7 +605,9 @@ impl<'a> DrawState<'a> {
                             let coord = vertices
                                 .iter()
                                 .zip(perspective_weights)
-                                .map(|(vertex, weight)| vertex.uv[axis] * weight)
+                                .map(|(vertex, weight)| {
+                                    vertex.uv[texture.coordinate][axis] * weight
+                                })
                                 .sum::<f64>()
                                 / divisor;
                             (coord * 128.0) as i32
@@ -838,6 +848,67 @@ mod tests {
             texture_only_signature(&color, &depth),
             0x46b0_8435_6298_6965
         );
+    }
+
+    #[test]
+    fn samples_the_selected_texcoord_after_clipping_and_perspective_correction() {
+        let mut fixture = TexturedFixture::new();
+        fixture.bp[0] = 2;
+        fixture.bp[0x28] = (1 << 6) | (1 << 3) | 1; // TEX1 coordinate and map 1.
+        fixture.bp[0x32] = 7; // TEX1 normalizes S using 8 instead of TEX0's 4.
+        fixture.bp[0x33] = 3;
+        fixture.xf[0x1024] = 0.0_f32.to_bits();
+        fixture.xf[0x1025] = (-0.5_f32).to_bits();
+        fixture.xf[0x1026] = 0; // Perspective W is -Z.
+        fixture.xf[0x103f] = 2;
+        fixture.xf[0x1041] = 6 << 7;
+        fixture.xf[0x1012] = 1;
+        fixture.xf[0x1051] = 3;
+        fixture.xf[24..32]
+            .copy_from_slice(&[0.5_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits));
+        fixture.xf[0x500..0x50c].copy_from_slice(
+            &[
+                1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+            .map(f32::to_bits),
+        );
+        fixture.xf.copy_within(0x500..0x50c, 0x50c);
+        fixture.xf[0x50f] = 0.25_f32.to_bits(); // TEX1 post matrix shifts S.
+        fixture.bp[0x89] = (3 << 10) | 7; // An 8x4 I4 image in one 8x8 tile.
+        let address = 0x2040;
+        fixture.bp[0x95] = address >> 5;
+        let image = fixture.ram.dma_bytes(address, 32).unwrap();
+        for (row, texels) in image.chunks_exact_mut(4).enumerate() {
+            for (pair, packed) in texels.iter_mut().enumerate() {
+                let intensity = ((row * 4 + pair * 2) & 15) as u8;
+                *packed = intensity << 4 | (intensity + 1);
+            }
+        }
+        for (vertex, (position, uv)) in fixture.vertices.iter_mut().zip([
+            ([-2.0, 1.0, -1.0], [0.0, 0.0]),
+            ([2.0, 2.0, -2.0], [1.0, 0.0]),
+            ([-1.0, -1.0, -1.0], [0.0, 1.0]),
+        ]) {
+            vertex.position = Some(position);
+            vertex.texture_coordinate = Some([1.0, 0.0]);
+            vertex.texture_coordinate_1 = Some(uv);
+            vertex.texture_matrix_1 = 6;
+        }
+
+        let mut renderer = GxSoftwareRenderer::default();
+        let mut color = vec![[0; 4]; TEXTURED_WIDTH * TEXTURED_HEIGHT];
+        let mut depth = vec![MAX_DEPTH; color.len()];
+        fixture.render(&mut renderer, &mut color, &mut depth);
+        let pixel = 80 * TEXTURED_WIDTH + 130;
+        // The first vertex clips at the left edge. With perspective correction
+        // this pixel reads I4 texel (3, 1), whereas affine ST reaches (4, 1).
+        assert_eq!(color[pixel], [119, 119, 119, 255]);
+        assert_ne!(depth[pixel], MAX_DEPTH);
+
+        // Keep map 1 and select the separate TEX0 coordinate and matrix.
+        fixture.bp[0x28] &= !(1 << 3);
+        fixture.render(&mut renderer, &mut color, &mut depth);
+        assert_eq!(color[pixel], [68, 68, 68, 255]);
     }
 
     #[test]
@@ -1403,12 +1474,12 @@ mod tests {
         let inside = ClipVertex {
             position: [0.0, 0.0, -0.5, 1.0],
             color: [0.0; 4],
-            uv: [0.0; 2],
+            uv: [[0.0; 2]; 2],
         };
         let other_inside = ClipVertex {
             position: [0.25, 0.25, -0.5, 1.0],
             color: [0.0; 4],
-            uv: [0.0; 2],
+            uv: [[0.0; 2]; 2],
         };
         for (index, (plane, position)) in CLIP_PLANES
             .into_iter()
@@ -1425,7 +1496,7 @@ mod tests {
             let outside = ClipVertex {
                 position,
                 color: [1.0; 4],
-                uv: [0.0; 2],
+                uv: [[0.0; 2]; 2],
             };
             assert_eq!(outside.outcode(), 1 << index);
             let mut clipped = [inside; MAX_CLIPPED_VERTICES];
@@ -1454,7 +1525,7 @@ mod tests {
                         let vertex = ClipVertex {
                             position: [x, y, z, w],
                             color: [0.0; 4],
-                            uv: [0.0; 2],
+                            uv: [[0.0; 2]; 2],
                         };
                         let equations =
                             CLIP_PLANES
@@ -1512,7 +1583,7 @@ mod tests {
         .map(|(position, color)| ClipVertex {
             position,
             color,
-            uv: [0.0; 2],
+            uv: [[0.0; 2]; 2],
         });
         assert_eq!(
             triangle.into_iter().fold(0, |mask, v| mask | v.outcode()),
@@ -1593,7 +1664,7 @@ mod tests {
         bp[0xc0] = (bp[0xc0] & !15) | 8;
         assert_eq!(
             draw(&bp),
-            Err("GX software TEV requires enabled map 0 and coordinate 0")
+            Err("GX software TEV requires an enabled texture map and coordinate 0 or 1")
         );
         assert_eq!(color, [[0; 4]; 64]);
         assert_eq!(depth, [MAX_DEPTH; 64]);

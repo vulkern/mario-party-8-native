@@ -77,7 +77,9 @@ impl GxTevError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::MultipleStages => "GX software requires one TEV stage",
-            Self::TextureSampling => "GX software TEV requires enabled map 0 and coordinate 0",
+            Self::TextureSampling => {
+                "GX software TEV requires an enabled texture map and coordinate 0 or 1"
+            }
             Self::IndirectStage => "GX software TEV indirect stage",
             Self::CompareCombiner => "GX software TEV compare combiner",
             Self::RasterChannel => "GX software TEV raster channel",
@@ -158,7 +160,8 @@ pub struct GxTevStage {
     alpha: Combiner,
     raster_channel: Option<usize>,
     raster_swap: [usize; 4],
-    texture_swap: Option<[usize; 4]>,
+    texture_order: Option<u8>,
+    texture_swap: [usize; 4],
     konst_rgb: usize,
     konst_alpha: usize,
 }
@@ -176,7 +179,7 @@ impl GxTevStage {
         let order = bp[0x28];
         let reads_texture =
             color.inputs.iter().any(|input| matches!(input, 8 | 9)) || alpha.inputs.contains(&4);
-        if reads_texture && order & 0x7f != 1 << 6 {
+        if reads_texture && (order & (1 << 6) == 0 || (order >> 3) & 7 > 1) {
             return Err(GxTevError::TextureSampling);
         }
         let reads_raster =
@@ -201,7 +204,8 @@ impl GxTevStage {
             alpha,
             raster_channel,
             raster_swap: swap_table(bp[0xc1] & 3),
-            texture_swap: reads_texture.then(|| swap_table((bp[0xc1] >> 2) & 3)),
+            texture_order: reads_texture.then_some(order as u8),
+            texture_swap: swap_table((bp[0xc1] >> 2) & 3),
             konst_rgb: ((bp[0xf6] >> 4) & 31) as usize,
             konst_alpha: ((bp[0xf6] >> 9) & 31) as usize,
         })
@@ -212,9 +216,15 @@ impl GxTevStage {
         self.raster_channel
     }
 
-    /// Whether the stage needs a sample from texture map 0.
+    /// Whether the stage needs a texture sample.
     pub fn samples_texture(self) -> bool {
-        self.texture_swap.is_some()
+        self.texture_order.is_some()
+    }
+
+    /// The BP texture map and generated texture coordinate, in that order.
+    pub fn texture_source(self) -> Option<(u8, usize)> {
+        self.texture_order
+            .map(|order| (order & 7, usize::from((order >> 3) & 7)))
     }
 
     /// Evaluate the final stage using the selected, interpolated raster channel.
@@ -232,9 +242,11 @@ impl GxTevStage {
         } else {
             [0; 4]
         };
-        let texture = self
-            .texture_swap
-            .map_or([0; 4], |swap| swap.map(|channel| i32::from(texel[channel])));
+        let texture = if self.samples_texture() {
+            self.texture_swap.map(|channel| i32::from(texel[channel]))
+        } else {
+            [0; 4]
+        };
         let konst_rgb = registers.konst_rgb(self.konst_rgb);
         let color_input = |input: u8, channel: usize| match input {
             0..=7 => {
