@@ -10,13 +10,14 @@ The script writes the launcher, local artwork extractor, DLLs, and dependency li
 `build/launcher-native/package`. Copy those files into the project root to run
 them. `Launcher.bat` opens the standalone game launcher. `Launcher.bat --library`
 opens the Wii Recomp library. Both use the same saved Mario Party 8 settings.
-Play in the library starts the game directly. If a build is needed, the library
-shows setup progress and launches the game when setup succeeds. The library
-currently supports Mario Party 8.
+Play in the library starts the selected game directly. If a build is needed, the
+library shows setup progress and launches the game when setup succeeds. Mario
+Party 8 is supported. Wii Sports Resort is listed as planned and has no launch
+action.
 
-Use **Appearance** at the right of the top toolbar to choose System, Light, or
-Dark. Both windows read this preference on startup. System follows the Windows
-theme while the launcher is open.
+Use **Appearance** in the library sidebar or the standalone toolbar to choose
+System, Light, or Dark. Both windows read this preference on startup. System
+follows the Windows theme while the launcher is open.
 
 The launcher extracts the original wordmark from the local PAL Rev 1 disc
 banner after setup and caches it under `build/launcher-art`. The package contains
