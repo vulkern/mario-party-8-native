@@ -12,6 +12,8 @@ An unofficial PC recompilation of **Mario Party 8**. Setup translates Wii PowerP
 
 The pure-Rust PAL boot reached its 150 million PowerPC step test budget. The game requested `bootdll.rel`, but had not started linking it. The Wii Remote callback rejected the connection because the guest HID table had no matching device. The game submitted zero GX draw packets and the 640 × 527 display copy was black. The DSP finished the run without a reported fault, with zero sample accelerator reads and 4,096 silent stereo frames. Automated tests cover linked Wii modules, Wii Remote input reports, and virtual NAND saves across a remount. The separate Lua host supports mod lifecycle hooks and execution limits. The percentage is a manual estimate of the work toward a playable Rust build. [Rust boot test and implementation status](rust-port/codegen/README.md) · [Lua mod host](rust-port/mods/README.md)
 
+The same Rust boot probe also ran the PAL combo disc's Wii Sports Resort executable (`SP2P01`, `WiiSports2P.dol`). The first test executed 7,439,689 PowerPC steps and stopped at `fmadds` before submitting any GX draws.
+
 ![Windows launcher home screen](docs/launcher.png)
 
 ## Install on Windows
