@@ -1641,6 +1641,116 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the local free DSP ROM pair in WII_RECOMP_DSP_ROM_DIR"]
+    fn local_dsp_irom_mixes_fixed_volume_mono_and_stereo() {
+        let directory = std::path::PathBuf::from(
+            std::env::var_os("WII_RECOMP_DSP_ROM_DIR").expect("set WII_RECOMP_DSP_ROM_DIR"),
+        );
+        let roms = Arc::new(
+            DspRoms::open(
+                &directory.join("dsp_rom.bin"),
+                &directory.join("dsp_coef.bin"),
+            )
+            .unwrap(),
+        );
+        let mut ram = WiiRam::default();
+        let inputs = [0x0100_u16, 0x0180];
+        let accumulation = [0x0300_u16, 0x0600];
+        let outputs = [0x0500_u16, accumulation[1]];
+        let gains = [0x4000_u16, 0xc000];
+        let samples = [[-32_768_i16, -1, 1, 32_767], [32_767, 1, -1, -32_768]];
+        let existing = |channel, index| {
+            if channel == 0 {
+                31 + index
+            } else {
+                -71 + 2 * index
+            }
+        };
+        // Unsigned Q16 volume times signed input, rounded toward negative infinity.
+        let contribution = |channel: usize, index: usize| {
+            (i32::from(samples[channel][index % 4]) * i32::from(gains[channel])).div_euclid(65_536)
+        };
+
+        for (routine, channels) in [(0x81f9, 1), (0x80e7, 2)] {
+            assert!(ram.write(0x0100, 4, 0x02bf_0000 | routine)); // CALL actual IROM.
+            assert!(ram.write(0x0104, 2, 0x0021)); // HALT after return to IRAM.
+            let mut core = DspCore::load(
+                DspProgramUpload {
+                    source: 0x0100,
+                    length: 6,
+                    destination: 0,
+                    entry: 0,
+                },
+                &ram,
+            )
+            .unwrap();
+            core.map_roms(Arc::clone(&roms));
+            core.registers[SR] = SR_40_BIT | SR_MUL_MODIFY | SR_MUL_UNSIGNED;
+            core.registers[..6].copy_from_slice(&[
+                inputs[0],
+                0x0200,
+                accumulation[0],
+                outputs[0],
+                inputs[1],
+                accumulation[1],
+            ]);
+            // Fixed-gain IROM routines skip these deliberately nonzero deltas.
+            core.data[0x0200..0x0204].copy_from_slice(&[gains[0], 0x0123, gains[1], 0xfedc]);
+            for channel in 0..2 {
+                for index in 0..32 {
+                    core.data[usize::from(inputs[channel]) + index] =
+                        samples[channel][index % 4] as u16;
+                    let offset = usize::from(accumulation[channel]) + index * 2;
+                    let value = existing(channel, index as i32);
+                    core.data[offset] = (value >> 16) as u16;
+                    core.data[offset + 1] = value as u16;
+                }
+                core.data[usize::from(outputs[channel]) + 64] = 0x4567;
+            }
+
+            let mut mail = DspMailbox::default();
+            for _ in 0..640 {
+                core.step(&mut mail, &mut ram).unwrap();
+                if core.halted {
+                    break;
+                }
+            }
+            assert!(core.halted, "IROM routine {routine:#06x} did not return");
+            assert_eq!(core.pc, 2);
+            for (channel, output) in outputs.into_iter().take(channels).enumerate() {
+                for index in 0..32 {
+                    let offset = usize::from(output) + index * 2;
+                    let actual = (i32::from(core.data[offset] as i16) << 16)
+                        | i32::from(core.data[offset + 1]);
+                    let expected = existing(channel, index as i32) + contribution(channel, index);
+                    assert_eq!(
+                        actual, expected,
+                        "IROM {routine:#06x}, channel {channel}, sample {index}"
+                    );
+                }
+                assert_eq!(core.data[usize::from(output) + 64], 0x4567);
+            }
+            let last = channels - 1;
+            assert_eq!(
+                core.registers[..4],
+                [
+                    inputs[last] + 32,
+                    0x0200 + 2 * channels as u16,
+                    accumulation[last] + 64,
+                    outputs[last] + 64
+                ]
+            );
+            assert_eq!(core.registers[0x18], contribution(0, 31) as u16);
+            let ax1_high = if channels == 1 {
+                outputs[0] + 64
+            } else {
+                contribution(1, 31) as u16
+            };
+            assert_eq!(core.registers[0x1b], ax1_high);
+        }
+    }
+
+    #[test]
     fn dsp_rom_address_spaces_stay_read_only_and_require_mapped_images() {
         let mut ram = WiiRam::default();
         let mut core = DspCore::load(
