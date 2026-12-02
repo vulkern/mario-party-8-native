@@ -65,7 +65,7 @@ pub(crate) fn small_data_targets(
     {
         return None;
     }
-    virtual_methods(dol, table).or_else(|| method_run(dol, table, 0, false))
+    virtual_methods(dol, table).or_else(|| method_run(dol, table, 0))
 }
 
 pub(crate) fn targets(dol: &Dol<'_>, address: u32, high: u32) -> Vec<u32> {
@@ -151,23 +151,23 @@ fn stored_as_object_table(dol: &Dol<'_>, materialized: u32, register: u32) -> bo
 
 fn virtual_methods(dol: &Dol<'_>, address: u32) -> Option<Vec<u32>> {
     // Look for a zero offset-to-top and null RTTI, then a bounded run of
-    // aligned text pointers. The initialized table must end in a null word.
+    // aligned text pointers. Some linkers lay out initialized globals
+    // immediately after the table, so the next word may be nonzero data.
     if address & 3 != 0 || dol.data_range(address, 8).ok()? != [0; 8] {
         return None;
     }
-    method_run(dol, address, 8, true)
+    method_run(dol, address, 8)
 }
 
-fn method_run(dol: &Dol<'_>, address: u32, prefix: usize, require_null: bool) -> Option<Vec<u32>> {
+fn method_run(dol: &Dol<'_>, address: u32, prefix: usize) -> Option<Vec<u32>> {
     let mut methods = Vec::new();
     for index in 0..=128 {
         let offset = prefix + 4 * index;
         let entry = dol.data_range(address, offset + 4).ok()?;
         let pointer = u32::from_be_bytes(entry[offset..].try_into().ok()?);
-        if pointer == 0 || !require_null && dol.text_range(pointer, 4).is_err() {
+        if pointer & 3 != 0 || dol.text_range(pointer, 4).is_err() {
             return (methods.len() >= 2).then_some(methods);
         }
-        dol.text_range(pointer, 4).ok()?;
         methods.push(pointer);
     }
     None
@@ -265,5 +265,14 @@ mod tests {
             let dol = Dol::parse(&image).unwrap();
             assert!(targets(&dol, TEXT, 0x3c60_8023).is_empty());
         }
+    }
+
+    #[test]
+    fn discovers_methods_before_nonzero_initialized_data() {
+        let mut image = fixture(0x901f_0000, TEXT + 16);
+        let last = image.len() - 4;
+        image[last..].copy_from_slice(b"NW4R");
+        let dol = Dol::parse(&image).unwrap();
+        assert_eq!(targets(&dol, TEXT, 0x3c60_8023), [TEXT + 16, TEXT + 20]);
     }
 }

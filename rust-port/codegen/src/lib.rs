@@ -129,7 +129,8 @@ pub fn translate_dol(dol: &Dol<'_>, roots: &[u32]) -> Result<String, Error> {
                     }
                     14 => {
                         if let Some(anchors) = small_data_anchors
-                            && let Some(targets) = code_pointer::small_data_targets(dol, address, word, anchors)
+                            && let Some(targets) =
+                                code_pointer::small_data_targets(dol, address, word, anchors)
                         {
                             pending.extend(targets);
                         }

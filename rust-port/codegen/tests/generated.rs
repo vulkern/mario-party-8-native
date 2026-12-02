@@ -275,7 +275,7 @@ fn generated_rust_executes_a_synthetic_region() {
         translate(
             &encode(&[
                 63 << 26 | 2 << 21 | 1 << 11 | 12 << 1 | 1, // frsp. f2,f1
-                0xfc00_0818,                               // frsp f0,f1
+                0xfc00_0818,                                // frsp f0,f1
             ]),
             BASE,
         )
@@ -318,14 +318,14 @@ fn generated_rust_executes_a_synthetic_region() {
         d(15, 4, 0, 0x8000u16 as i16),
         d(36, 31, 1, 12),
         d(15, 31, 0, 0x8029u16 as i16),
-        x(11, 11, 0, 5),                   // mulhwu r11,r0,r5
-        x(266, 10, 10, 5),                 // add r10,r10,r5
+        x(11, 11, 0, 5),   // mulhwu r11,r0,r5
+        x(266, 10, 10, 5), // add r10,r10,r5
         d(36, 30, 1, 8),
         d(14, 31, 31, -0xf60),
         d(15, 30, 0, 0x8023u16 as i16),
         d(36, 0, 1, 0x14),
-        d(14, 7, 7, 0x6004),               // materialize the callback pointer
-        0x4e80_0020,                       // blr
+        d(14, 7, 7, 0x6004), // materialize the callback pointer
+        0x4e80_0020,         // blr
     ]));
     fs::write(&linked_dol, image).unwrap();
     let compiler = env!("CARGO_BIN_EXE_wii-ppc-rust");
