@@ -973,6 +973,90 @@ mod tests {
     }
 
     #[test]
+    fn dsp_computed_stereo_reaches_audio_dma_through_wii_ram() {
+        let mut machine = BootMachine::default();
+        let to_dsp = 0xcc00_5000;
+        let program_source = 0x8000_4000;
+        let entry = 0x0100;
+        let audio_source = 0x1000_2000; // An aligned block in MEM2.
+        let mut program = vec![
+            0x0080, 0x02e0, // LRI AR0, DSP stereo buffer.
+            0x8a00, 0x8c00, 0x8e00, // M2, CLR15, SET16.
+            0x0099, 0x4000, // LRI AX1.L, +0x4000.
+            0x009a, 0x4000, // LRI AX0.H, +0x4000.
+            0xb000, 0x6e00, // MULX AX0.H, AX1.L; MOVP AC0. AC0.M is +8192.
+            0x009a, 0xc000, // LRI AX0.H, -0x4000.
+            0xb000, 0x6f00, // MULX AX0.H, AX1.L; MOVP AC1. AC1.M is -8192.
+        ];
+        for _ in 0..8 {
+            program.extend([0x1b1e, 0x1b1f]); // Store AC0.M then AC1.M (right, left).
+        }
+        program.extend([
+            0x16cd,
+            0x02e0, // DSP DMA source in data RAM.
+            0x16ce,
+            (audio_source >> 16) as u16,
+            0x16cf,
+            audio_source as u16,
+            0x16c9,
+            1, // DSP data RAM to Wii RAM.
+            0x16cb,
+            32,     // Start transfer of one stereo block.
+            0x0021, // HALT.
+        ]);
+
+        assert!(machine.write(to_dsp + 0xa, 2, 0x0900));
+        for (index, word) in program.iter().enumerate() {
+            assert!(machine.write(program_source + index as u32 * 2, 2, u32::from(*word)));
+        }
+        for mail in [
+            0x80f3_a001,
+            program_source,
+            0x80f3_a002,
+            program.len() as u32 * 2,
+            0x80f3_c002,
+            u32::from(entry),
+            0x80f3_d001,
+            u32::from(entry),
+        ] {
+            assert!(machine.write(to_dsp, 4, mail));
+        }
+        assert_eq!(machine.ram.read(audio_source, 4), Some(0));
+        machine.advance_dsp(64);
+        assert_eq!(machine.dsp_fault(), None);
+        assert_eq!(
+            machine.dsp_program_counter(),
+            Some(entry + program.len() as u16 - 1)
+        );
+        for index in 0..8 {
+            assert_eq!(
+                machine.ram.read(audio_source + index * 4, 4),
+                Some(0x2000_e000)
+            );
+        }
+
+        for (control, blocks_per_second, sample_rate_hz) in
+            [(0x40, 4_000, 32_000), (0, 6_000, 48_000)]
+        {
+            let start = 100_000;
+            let block_ticks = TIME_BASE_HZ.div_ceil(blocks_per_second);
+            // Inject ticks using the existing device seams so the test never
+            // waits on host time. The public audio_handoff test covers MMIO routing.
+            machine.audio_dma.reset();
+            machine.audio.write(0x0c00_6c00, control, start);
+            assert!(machine.audio_dma.write(0x0c00_5030, 4, audio_source, start));
+            assert!(machine.audio_dma.write(0x0c00_5036, 2, 0x8001, start));
+            machine.advance_audio_dma_at(Some(start + block_ticks - 1));
+            assert_eq!(machine.take_buffered_audio_pcm(), None);
+            machine.advance_audio_dma_at(Some(start + block_ticks));
+            let block = machine.take_buffered_audio_pcm().unwrap();
+            assert_eq!(block.sample_rate_hz, sample_rate_hz);
+            assert_eq!(block.frames, [[-8192, 8192]; 8]);
+            assert_eq!(machine.take_buffered_audio_pcm(), None);
+        }
+    }
+
+    #[test]
     fn aram_dma_copies_between_memory_banks_and_signals_completion() {
         let mut machine = BootMachine::default();
         let dsp = 0xcc00_5000;
