@@ -342,6 +342,12 @@ impl DspCore {
         let unsupported = DspFault::Opcode { pc, opcode: op };
         match op {
             0 => {}
+            0x0010..=0x001f => {
+                let address = usize::from(op & 3);
+                let index = usize::from((op >> 2) & 3);
+                self.registers[address] =
+                    self.advance_indexed_address(address, self.registers[4 + index] as i16);
+            }
             0x0021 => {
                 self.halted = true;
                 self.pc = pc;
@@ -463,6 +469,13 @@ impl DspCore {
                     _ => self.secondary_accumulator(usize::from((op >> 9) & 1)),
                 };
                 self.add_to_accumulator(acc, right);
+                self.apply_extension(writes);
+            }
+            0x5000..=0x57ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let source = 0x18 + usize::from((op >> 9) & 3);
+                let operand = i64::from(self.registers[source] as i16) << 16;
+                self.accumulators[acc] = self.subtract_with_flags(self.accumulators[acc], operand);
                 self.apply_extension(writes);
             }
             0x5c00..=0x5dff => {
@@ -939,26 +952,33 @@ impl DspCore {
         let wrap = u32::from(self.registers[register + 8]);
         let limit = (wrap | 1) << 1;
         match step {
-            AddressStep::Hold => return address as u16,
+            AddressStep::Hold => address as u16,
             AddressStep::Decrement => {
                 let next = address + wrap;
-                return if ((next ^ address) & limit) > wrap {
+                (if ((next ^ address) & limit) > wrap {
                     next.wrapping_sub(wrap + 1)
                 } else {
                     next
-                } as u16;
+                }) as u16
             }
             AddressStep::Increment => {
                 let next = address + 1;
-                return if (next ^ address) > limit {
+                (if (next ^ address) > limit {
                     next.wrapping_sub(wrap + 1)
                 } else {
                     next
-                } as u16;
+                }) as u16
             }
-            AddressStep::Index => {}
+            AddressStep::Index => {
+                self.advance_indexed_address(register, self.registers[register + 4] as i16)
+            }
         }
-        let step = self.registers[register + 4] as i16;
+    }
+
+    fn advance_indexed_address(&self, register: usize, step: i16) -> u16 {
+        let address = u32::from(self.registers[register]);
+        let wrap = u32::from(self.registers[register + 8]);
+        let limit = (wrap | 1) << 1;
         let offset = i32::from(step) as u32;
         let next = address.wrapping_add(offset);
         let changed = (next ^ address ^ offset) & limit;
@@ -1244,6 +1264,62 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_voice_subr_sign_extends_the_register_and_addarn_uses_selected_signed_indices() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x5000_001f));
+        assert!(ram.write(0x104, 4, 0x5758_0016));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 8,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let modes = SR_40_BIT | SR_STICKY | SR_LOGIC_ZERO;
+        core.registers[SR] = modes | SR_CARRY | SR_OVERFLOW;
+        core.registers[0x18] = 0x8000;
+        core.registers[3] = 0x0203;
+        core.registers[7] = 2;
+        core.registers[11] = 3;
+
+        core.step(&mut mail, &mut ram).unwrap(); // 0825 SUBR AC0, AX0.L (0x5000).
+        assert_eq!(core.accumulators[0], 0x8000_0000);
+        assert_eq!(core.registers[SR], modes | SR_WIDE);
+        core.step(&mut mail, &mut ram).unwrap(); // 082b ADDARN AR3, IX3 (0x001f).
+        assert_eq!(core.registers[3], 0x0201);
+        assert_eq!(core.registers[7], 2);
+        assert_eq!(core.registers[SR], modes | SR_WIDE);
+
+        core.registers[0] = 0x200;
+        core.registers[0x1b] = 1;
+        core.accumulators[1] = 0x1_0000;
+        core.data[0x200] = 0x8000;
+        core.step(&mut mail, &mut ram).unwrap(); // SUBR AC1, AX1.H with AX1.H reloaded in parallel.
+        assert_eq!(core.accumulators[1], 0);
+        assert_eq!(core.registers[0x1b], 0x8000);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_ZERO | SR_TOP_EQUAL
+        );
+
+        core.registers[2] = 0x0300;
+        core.registers[5] = 0xffff;
+        core.registers[6] = 7;
+        core.registers[10] = 3;
+        core.step(&mut mail, &mut ram).unwrap(); // ADDARN AR2, IX1, not IX2.
+        assert_eq!(core.pc, 4);
+        assert_eq!(core.registers[2], 0x0303);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_ZERO | SR_TOP_EQUAL
+        );
+    }
 
     #[test]
     fn dma_read_trace_counts_aux_input_and_bounds_recent_data_and_instruction_reads() {
