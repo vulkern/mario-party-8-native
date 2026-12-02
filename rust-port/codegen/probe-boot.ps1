@@ -6,12 +6,14 @@ param(
     [string[]] $Root = @(),
     [string] $FontDirectory,
     [string] $DiscPath,
+    [string] $SaveDirectory,
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
     [string] $StopAtPc,
     [ValidateRange(0, 32)]
     [int] $DiscoveryPasses = 0,
     [switch] $ReuseBuild,
-    [switch] $SoftwareGx
+    [switch] $SoftwareGx,
+    [switch] $MeasureFrames
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,8 +21,10 @@ $dol = (Get-Item -LiteralPath $DolPath).FullName
 $probeArgs = @()
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
+if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 if ($SoftwareGx) { $probeArgs += '--graphics', 'software' }
+if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $probeRoot = Join-Path $repo 'build/rust-boot-probe'
 $runId = [Guid]::NewGuid().ToString('N')

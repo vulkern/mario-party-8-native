@@ -22,6 +22,8 @@ pub mod loader;
 pub mod machine;
 pub mod memory;
 mod memory_interface;
+mod nand_save;
+pub mod performance_report;
 mod pixel_engine;
 mod processor_interface;
 pub mod recipes;
@@ -30,6 +32,8 @@ pub mod settings;
 mod sysconf;
 pub mod video;
 mod video_interface;
+
+pub use nand_save::SaveError;
 
 pub(crate) const TIME_BASE_HZ: u64 = 60_750_000;
 

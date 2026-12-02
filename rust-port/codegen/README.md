@@ -23,6 +23,9 @@ the recent PCs, link register, argument registers, and device state.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
 Use `-SoftwareGx` to try the software drawing path during a boot test.
+Use `-MeasureFrames` to report wall-clock intervals between captured GX display
+copies. Headless captures measure the probe and its readback work. On-screen
+presentation needs its own timing source.
 Use `-DiscoveryPasses 2` to replay the boot with up to two observed indirect
 targets. The probe accepts a target only when a link-register or count-register
 branch reaches an untranslated instruction in the same DOL's text. Each replay
@@ -33,6 +36,9 @@ resources for firmware font reads over EXI.
 Pass `-DiscPath` with a local WIIRDISC image to supply the disc drive and
 initialize firmware memory from the title's boot header, file table, region,
 and requested IOS. The standalone probe has no installed IOS revision database.
+With `-DiscPath`, pass `-SaveDirectory` to enable persistent virtual NAND for
+the mounted title. Use an existing directory dedicated to the Rust probe.
+A boot replay with this option reads and writes the same per-title snapshot.
 The probe translates, compiles and executes a bounded number of single-step
 calls, then prints the stop reason and guest PC. Its generated title code and
 executable stay under the ignored `build/rust-boot-probe` directory.

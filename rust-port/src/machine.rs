@@ -472,6 +472,13 @@ impl BootMachine {
         self.gx_commands.as_ref()?.framebuffer.latest_display
     }
 
+    /// Number of successful GX copies to a display buffer in this machine.
+    pub fn gx_display_copies(&self) -> u64 {
+        self.gx_commands
+            .as_ref()
+            .map_or(0, |commands| commands.framebuffer.display_copies)
+    }
+
     /// Capture the current VI-selected display as tightly packed RGBA8.
     ///
     /// Returns the output dimensions and reuses the caller's allocation. This
@@ -538,7 +545,21 @@ impl BootMachine {
     /// Attach a local read-only WIIRDISC image to the disc interface.
     pub fn mount_disc(&mut self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         self.disc.mount(crate::Disc::open(path)?);
+        if let Some(ios) = &mut self.ios {
+            ios.clear_save_directory();
+        }
         Ok(())
+    }
+
+    /// Use an existing host directory for this mounted title's virtual NAND data.
+    pub fn set_save_directory(
+        &mut self,
+        directory: impl AsRef<std::path::Path>,
+    ) -> Result<(), crate::SaveError> {
+        let title_id = self.disc.title_id().ok_or(crate::SaveError::NotFound)?;
+        self.ios
+            .get_or_insert_with(Ios::default)
+            .set_save_directory(directory.as_ref(), title_id)
     }
 
     /// Initialize the Wii firmware state for the currently mounted title.

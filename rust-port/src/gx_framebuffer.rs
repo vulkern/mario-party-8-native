@@ -95,6 +95,7 @@ pub(crate) struct Framebuffer {
     color: Box<[[u8; 4]]>,
     depth: Box<[u32]>,
     pub(crate) latest_display: Option<DisplayBuffer>,
+    pub(crate) display_copies: u64,
 }
 
 impl Default for Framebuffer {
@@ -103,6 +104,7 @@ impl Default for Framebuffer {
             color: vec![[0; 4]; WIDTH * HEIGHT].into_boxed_slice(),
             depth: vec![0; WIDTH * HEIGHT].into_boxed_slice(),
             latest_display: None,
+            display_copies: 0,
         }
     }
 }
@@ -209,6 +211,7 @@ impl Framebuffer {
                 height: display_height,
                 stride,
             });
+            self.display_copies = self.display_copies.wrapping_add(1);
         }
 
         if control & COPY_CLEAR != 0 {
@@ -352,6 +355,7 @@ mod tests {
             stride: 32,
         };
         assert_eq!(framebuffer.latest_display, Some(expected));
+        assert_eq!(framebuffer.display_copies, 1);
         assert_eq!(
             ram.read_bytes(0x2000, 4),
             Some([16, 128, 16, 128].as_slice())
