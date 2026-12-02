@@ -302,13 +302,13 @@ impl DspCore {
                 self.set_middle_logic_result(acc, result);
                 self.apply_extension(writes);
             }
-            0x4800..=0x4dff => {
+            0x4800..=0x4fff => {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let left = self.accumulators[acc];
-                let right = if op & 0x0400 == 0 {
-                    self.secondary_accumulator(usize::from((op >> 9) & 1))
-                } else {
-                    self.accumulators[1 - acc]
+                let right = match op & 0x0600 {
+                    0x0400 => self.accumulators[1 - acc],
+                    0x0600 => self.product(),
+                    _ => self.secondary_accumulator(usize::from((op >> 9) & 1)),
                 };
                 let result = sign_40(left + right);
                 self.accumulators[acc] = result;
@@ -325,6 +325,19 @@ impl DspCore {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let value = self.secondary_accumulator(usize::from((op >> 9) & 1));
                 self.store_arithmetic_result(acc, value);
+                self.apply_extension(writes);
+            }
+            0x6e00..=0x6fff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let product = self.product();
+                self.accumulators[acc] = sign_40(product);
+                self.result_flags(
+                    product,
+                    false,
+                    false,
+                    product != i64::from(product as i32),
+                    product >> 30,
+                );
                 self.apply_extension(writes);
             }
             0x7c00..=0x7dff => {
@@ -393,6 +406,20 @@ impl DspCore {
                 let writes = self.memory_extension(pc, op, mail, ram)?;
                 let index = usize::from((op >> 11) & 1);
                 self.store_arithmetic_result(index, self.accumulators[index] >> 16);
+                self.apply_extension(writes);
+            }
+            0xe000..=0xe3ff => {
+                let writes = self.memory_extension(pc, op, mail, ram)?;
+                let left_index = 0x18 + 2 * usize::from((op >> 9) & 1);
+                let right_index = 0x19 + 2 * usize::from((op >> 8) & 1);
+                let left = i64::from(self.registers[left_index] as i16);
+                let right = i64::from(self.registers[right_index] as i16);
+                let scale = if self.registers[SR] & SR_MUL_MODIFY == 0 {
+                    2
+                } else {
+                    1
+                };
+                self.write_product(self.product() + left * right * scale);
                 self.apply_extension(writes);
             }
             0xf800..=0xfbff => {
@@ -983,6 +1010,103 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ax_maddx_keeps_both_operands_signed_before_the_parallel_load() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0xe2e1_e200));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let accumulators = [0x1234_5678, -0x7654_3210];
+        core.accumulators = accumulators;
+        let flags = SR_MUL_UNSIGNED | SR_40_BIT | SR_STICKY | SR_CARRY | SR_OVERFLOW;
+        core.registers[SR] = flags;
+        core.registers[PRODL..=PRODM2].copy_from_slice(&[1, 0xfff0, 0xff, 0x10]);
+        core.registers[0x1a] = 0xfffe;
+        core.registers[0x19] = 0x8001;
+        core.registers[1] = 0x200;
+        core.registers[3] = 0x620;
+        core.data[0x200] = 5;
+        core.data[0x620] = 4;
+
+        core.step(&mut mail, &mut ram).unwrap(); // PAL MADDX with dual load.
+        assert_eq!(core.pc, 1);
+        assert_eq!(core.product(), 1 + 2 * (-2 * -32_767));
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[0xfffd, 1, 0, 0]);
+        assert_eq!(core.registers[SR], flags);
+        assert_eq!(core.registers[0x1a], 5);
+        assert_eq!(core.registers[0x19], 4);
+        assert_eq!(core.registers[1], 0x201);
+        assert_eq!(core.registers[3], 0x621);
+
+        let unscaled = flags | SR_MUL_MODIFY;
+        core.registers[SR] = unscaled;
+        core.write_product(0x7f_ffff_ffff);
+        core.step(&mut mail, &mut ram).unwrap(); // M0 scale, wrap signed 40 bits.
+        assert_eq!(core.product(), -0x80_0000_0000 + 19);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &[19, 0, 0x80, 0]);
+        assert_eq!(core.registers[SR], unscaled);
+        assert_eq!(core.accumulators, accumulators);
+    }
+
+    #[test]
+    fn moves_and_adds_raw_product_partials_using_the_pal_opcodes() {
+        let mut ram = WiiRam::default();
+        assert!(ram.write(0x100, 4, 0x6f33_4f00));
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 4,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let raw_product = [1, 0xfff0, 0xff, 0x10]; // +1 via both middle words.
+        core.registers[PRODL..=PRODM2].copy_from_slice(&raw_product);
+        core.accumulators = [0x1234_5678, -1];
+        core.registers[3] = 0x200;
+        let modes = SR_MUL_MODIFY | SR_40_BIT | SR_LOGIC_ZERO;
+        core.registers[SR] = modes | SR_CARRY | SR_OVERFLOW | SR_SIGN;
+
+        core.step(&mut mail, &mut ram).unwrap(); // MOVP AC1, with a parallel store.
+        assert_eq!(core.pc, 1);
+        assert_eq!(core.accumulators, [0x1234_5678, 1]);
+        assert_eq!(core.registers[SR], modes | SR_TOP_EQUAL);
+        assert_eq!(core.data[0x200], 0x1234);
+        assert_eq!(core.registers[3], 0x201);
+
+        core.accumulators[1] = -1;
+        core.step(&mut mail, &mut ram).unwrap(); // ADDP AC1, no signed overflow.
+        assert_eq!(core.pc, 2);
+        assert_eq!(core.accumulators[1], 0);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_CARRY | SR_ZERO | SR_TOP_EQUAL
+        );
+
+        core.pc = 1;
+        core.accumulators[1] = 0x7f_ffff_ffff;
+        core.step(&mut mail, &mut ram).unwrap(); // ADDP wraps the signed 40-bit sum.
+        assert_eq!(core.accumulators[1], -0x80_0000_0000);
+        assert_eq!(
+            core.registers[SR],
+            modes | SR_OVERFLOW | SR_STICKY | SR_SIGN | SR_WIDE | SR_TOP_EQUAL
+        );
+        assert_eq!(core.accumulators[0], 0x1234_5678);
+        assert_eq!(&core.registers[PRODL..=PRODM2], &raw_product);
+    }
 
     #[test]
     fn ax_mulx_accumulates_or_moves_the_previous_product_before_parallel_loads() {
