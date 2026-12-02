@@ -1,0 +1,13 @@
+[package]
+name = "wii-recomp-audio-output"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+description = "Host audio output for Rust Wii recompilation"
+
+[dependencies]
+rtrb = "0.4.1"
+
+[target.'cfg(windows)'.dependencies]
+cpal = { version = "0.18.2", default-features = false }

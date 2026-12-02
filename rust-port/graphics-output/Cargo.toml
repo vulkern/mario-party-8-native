@@ -1,0 +1,10 @@
+[package]
+name = "mp8-graphics-output"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "GPL-3.0-or-later"
+description = "Windows presentation prototype for tightly packed Wii RGBA frames"
+
+[target.'cfg(windows)'.dependencies]
+minifb = { version = "0.29.0", default-features = false }
