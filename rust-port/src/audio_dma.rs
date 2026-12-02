@@ -23,10 +23,35 @@ pub struct AudioDmaBlock {
     pub frames: [[i16; 2]; FRAMES_PER_BLOCK],
 }
 
+/// A programmed or latched audio buffer in Wii physical memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioDmaBuffer {
+    pub physical_address: u32,
+    pub block_count: u16,
+}
+
+impl AudioDmaBuffer {
+    /// Even a zero block count causes a single-block read on each reload.
+    pub fn bytes(self) -> u32 {
+        u32::from(self.block_count.max(1)) * BLOCK_BYTES
+    }
+}
+
+/// The current audio DMA read cursor and the register values for the next reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioDmaSourceSnapshot {
+    pub enabled: bool,
+    pub latched: Option<AudioDmaBuffer>,
+    pub next_physical_address: Option<u32>,
+    pub remaining_blocks: u16,
+    pub programmed: AudioDmaBuffer,
+}
+
 #[derive(Default)]
 pub(crate) struct AudioDma {
     source: u32,
     current_source: u32,
+    latched: Option<AudioDmaBuffer>,
     control: u16,
     remaining: u16,
     enabled_at: Option<u64>,
@@ -48,7 +73,25 @@ impl AudioDma {
         self.control = 0;
         self.remaining = 0;
         self.enabled_at = None;
+        self.latched = None;
         self.pcm.clear();
+    }
+
+    fn programmed_buffer(&self) -> AudioDmaBuffer {
+        AudioDmaBuffer {
+            physical_address: self.source,
+            block_count: self.control & BLOCK_COUNT,
+        }
+    }
+
+    pub(crate) fn source_snapshot(&self) -> AudioDmaSourceSnapshot {
+        AudioDmaSourceSnapshot {
+            enabled: self.enabled(),
+            latched: self.latched,
+            next_physical_address: self.latched.map(|_| self.current_source),
+            remaining_blocks: self.remaining,
+            programmed: self.programmed_buffer(),
+        }
     }
 
     pub(crate) fn pop_pcm(&mut self) -> Option<AudioDmaBlock> {
@@ -116,6 +159,7 @@ impl AudioDma {
             let consumed_after_reload = ((blocks - until_reload) % next_period) as u16;
             self.remaining = next_count - consumed_after_reload;
             self.current_source = self.source + u32::from(consumed_after_reload) * BLOCK_BYTES;
+            self.latched = Some(self.programmed_buffer());
         }
         interrupt
     }
@@ -143,6 +187,7 @@ impl AudioDma {
                     self.enabled_at = Some(now);
                     self.remaining = self.control & BLOCK_COUNT;
                     self.current_source = self.source;
+                    self.latched = Some(self.programmed_buffer());
                     self.tick = now;
                     self.phase = 0;
                 }
@@ -156,6 +201,54 @@ impl AudioDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_snapshot_distinguishes_the_latched_buffer_from_the_next_programmed_buffer() {
+        let mut dma = AudioDma::default();
+        let ram = WiiRam::default();
+        let initial = dma.source_snapshot();
+        assert!(!initial.enabled);
+        assert_eq!(initial.latched, None);
+        assert_eq!(initial.next_physical_address, None);
+
+        let rate = 6_000;
+        let period = TIME_BASE_HZ / rate;
+        let old_buffer = AudioDmaBuffer {
+            physical_address: 0x1000_2000,
+            block_count: 3,
+        };
+        let next_buffer = AudioDmaBuffer {
+            physical_address: 0x3000,
+            block_count: 2,
+        };
+        assert!(dma.write(START_HIGH, 4, 0x9000_2007, 0));
+        assert!(dma.write(CONTROL, 2, 0x8003, 0));
+        assert!(dma.advance(period, rate, &ram)); // Delayed startup IRQ, one block consumed.
+        assert!(dma.write(START_HIGH, 4, next_buffer.physical_address, period));
+        assert!(dma.write(CONTROL, 2, 0x8002, period));
+        assert_eq!(
+            dma.source_snapshot(),
+            AudioDmaSourceSnapshot {
+                enabled: true,
+                latched: Some(old_buffer),
+                next_physical_address: Some(old_buffer.physical_address + BLOCK_BYTES),
+                remaining_blocks: 2,
+                programmed: next_buffer,
+            }
+        );
+        assert_eq!(old_buffer.bytes(), 96);
+
+        assert!(dma.advance(3 * period, rate, &ram));
+        assert_eq!(dma.source_snapshot().latched, Some(next_buffer));
+        assert_eq!(dma.source_snapshot().next_physical_address, Some(0x3000));
+        assert!(dma.write(CONTROL, 2, 0, 3 * period));
+        let disabled = dma.source_snapshot();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.latched, Some(next_buffer));
+        assert_eq!(disabled.programmed.bytes(), BLOCK_BYTES);
+        dma.reset();
+        assert_eq!(dma.source_snapshot().latched, None);
+    }
 
     #[test]
     fn irq_is_delayed_and_the_new_length_latches_on_reload() {

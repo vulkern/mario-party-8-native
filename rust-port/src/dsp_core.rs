@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Instruction execution for programs uploaded to the Wii audio DSP.
 
+use std::collections::VecDeque;
+
 use crate::{
     dsp_mailbox::{DspMailbox, DspProgramUpload},
     memory::WiiRam,
@@ -35,6 +37,64 @@ const DMA_DSP_ADDRESS: u16 = 0xffcd;
 const DMA_CPU_HIGH: u16 = 0xffce;
 const DMA_CPU_LOW: u16 = 0xffcf;
 const DMA_MASK: u16 = 0xffef;
+const RECENT_WRITEBACKS: usize = 64;
+
+/// A completed DSP data RAM writeback to Wii physical memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DspDmaWriteback {
+    pub pc: u16,
+    pub dsp_word: u16,
+    pub physical_address: u32,
+    pub bytes: u16,
+    /// Number of nonzero 16-bit words in this entire transfer.
+    pub nonzero_words: u16,
+}
+
+impl DspDmaWriteback {
+    pub fn overlaps(&self, physical_address: u32, bytes: u32) -> bool {
+        let start = u64::from(self.physical_address);
+        let other_start = u64::from(physical_address);
+        self.bytes != 0
+            && bytes != 0
+            && start < other_start + u64::from(bytes)
+            && other_start < start + u64::from(self.bytes)
+    }
+}
+
+/// Cumulative diagnostics since tracing was enabled for this DSP core.
+#[derive(Debug)]
+pub struct DspDmaWritebackReport {
+    pub total_transfers: u64,
+    pub total_bytes: u64,
+    pub total_nonzero_words: u64,
+    recent: VecDeque<DspDmaWriteback>,
+}
+
+impl DspDmaWritebackReport {
+    fn new() -> Self {
+        Self {
+            total_transfers: 0,
+            total_bytes: 0,
+            total_nonzero_words: 0,
+            recent: VecDeque::with_capacity(RECENT_WRITEBACKS),
+        }
+    }
+
+    /// The most recent 64 transfers, oldest first. Totals include evicted entries.
+    pub fn recent(&self) -> impl DoubleEndedIterator<Item = &DspDmaWriteback> + ExactSizeIterator {
+        self.recent.iter()
+    }
+
+    fn record(&mut self, entry: DspDmaWriteback) {
+        self.total_transfers += 1;
+        self.total_bytes += u64::from(entry.bytes);
+        self.total_nonzero_words += u64::from(entry.nonzero_words);
+        if self.recent.len() == RECENT_WRITEBACKS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(entry);
+    }
+}
 type ExtensionWrites = [Option<(usize, u16)>; 4];
 
 #[derive(Clone, Copy)]
@@ -119,6 +179,16 @@ pub(crate) struct DspCore {
 }
 
 impl DspCore {
+    pub(crate) fn enable_dma_writeback_report(&mut self) {
+        self.dma
+            .writebacks
+            .get_or_insert_with(DspDmaWritebackReport::new);
+    }
+
+    pub(crate) fn dma_writeback_report(&self) -> Option<&DspDmaWritebackReport> {
+        self.dma.writebacks.as_ref()
+    }
+
     pub(crate) fn load(upload: DspProgramUpload, ram: &WiiRam) -> Result<Self, DspFault> {
         let length = usize::from(upload.length);
         let start = usize::from(upload.destination);
@@ -975,11 +1045,12 @@ struct DspDma {
     cpu_address: u32,
     dsp_address: u16,
     mask: u16,
+    writebacks: Option<DspDmaWritebackReport>,
 }
 
 impl DspDma {
     fn transfer(
-        &self,
+        &mut self,
         pc: u16,
         bytes: u16,
         ram: &mut WiiRam,
@@ -1010,8 +1081,17 @@ impl DspDma {
         let words = memory.get_mut(start..start + bytes / 2).ok_or(fault)?;
         if data_to_cpu {
             let target = ram.dma_bytes(self.cpu_address, bytes).ok_or(fault)?;
-            for (out, word) in target.chunks_exact_mut(2).zip(words) {
+            for (out, word) in target.chunks_exact_mut(2).zip(words.iter()) {
                 out.copy_from_slice(&word.to_be_bytes());
+            }
+            if let Some(report) = &mut self.writebacks {
+                report.record(DspDmaWriteback {
+                    pc,
+                    dsp_word: self.dsp_address,
+                    physical_address: self.cpu_address & 0x3fff_ffff,
+                    bytes: bytes as u16,
+                    nonzero_words: words.iter().filter(|&&word| word != 0).count() as u16,
+                });
             }
         } else {
             let input = ram.read_bytes(self.cpu_address, bytes).ok_or(fault)?;
@@ -1026,6 +1106,71 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dma_writeback_report_counts_only_completed_writes_and_keeps_the_latest_entries() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        let dsp_word = 0x0200;
+        core.data[0x200..0x204].copy_from_slice(&[0, 0xffff, 0, 1]);
+        core.dma.control = 1;
+        core.dma.dsp_address = dsp_word;
+        core.dma.cpu_address = 0x9000_1000;
+        core.write_data(0x1000, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        assert!(core.dma_writeback_report().is_none());
+
+        core.enable_dma_writeback_report();
+        for index in 0..(RECENT_WRITEBACKS + 2) as u16 {
+            core.dma.cpu_address = 0x9000_1000 + u32::from(index) * 32;
+            core.write_data(index, DMA_LENGTH, 8, &mut mail, &mut ram)
+                .unwrap();
+            assert_eq!(ram.read(core.dma.cpu_address + 4, 4), Some(1));
+        }
+        assert!(
+            core.write_data(0x1700, DMA_LENGTH, 3, &mut mail, &mut ram)
+                .is_err()
+        );
+        core.dma.mask = 1;
+        core.write_data(0x1702, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        core.dma.mask = 0;
+        core.dma.control = 0;
+        core.write_data(0x1704, DMA_LENGTH, 8, &mut mail, &mut ram)
+            .unwrap();
+        core.enable_dma_writeback_report();
+
+        let report = core.dma_writeback_report().unwrap();
+        assert_eq!(report.total_transfers, 66);
+        assert_eq!(report.total_bytes, 66 * 8);
+        assert_eq!(report.total_nonzero_words, 66 * 2);
+        assert_eq!(report.recent().len(), 64);
+        assert_eq!(report.recent().next().unwrap().pc, 2);
+        let last = report.recent().next_back().unwrap();
+        assert_eq!(
+            *last,
+            DspDmaWriteback {
+                pc: 65,
+                dsp_word,
+                physical_address: 0x1000_1000 + 65 * 32,
+                bytes: 8,
+                nonzero_words: 2,
+            }
+        );
+        assert!(last.overlaps(last.physical_address + 7, 1));
+        assert!(!last.overlaps(last.physical_address + 8, 1));
+        assert!(!last.overlaps(last.physical_address + 4, 0));
+    }
 
     #[test]
     fn pal_decm_keeps_low_bits_and_stores_the_previous_middle_word_in_parallel() {

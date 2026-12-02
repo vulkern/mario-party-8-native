@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::{
-    dsp_core::{DspCore, DspFault},
+    dsp_core::{DspCore, DspDmaWritebackReport, DspFault},
     dsp_mailbox::DspMailbox,
     memory::WiiRam,
 };
@@ -27,6 +27,7 @@ pub enum DspInterrupt {
 pub(crate) struct DspControl {
     pub(crate) mailbox: DspMailbox,
     core: Option<DspCore>,
+    report_dma_writebacks: bool,
     pub(crate) fault: Option<DspFault>,
     configuration: u16,
     flags: u16,
@@ -38,6 +39,7 @@ impl Default for DspControl {
         Self {
             mailbox: DspMailbox::default(),
             core: None,
+            report_dma_writebacks: false,
             fault: None,
             configuration: HALT | INIT,
             flags: 0,
@@ -82,7 +84,10 @@ impl DspControl {
         }
         if let Some(upload) = self.mailbox.pending_upload() {
             match DspCore::load(upload, ram) {
-                Ok(core) => {
+                Ok(mut core) => {
+                    if self.report_dma_writebacks {
+                        core.enable_dma_writeback_report();
+                    }
                     self.core = Some(core);
                     self.mailbox.start_program();
                 }
@@ -112,6 +117,17 @@ impl DspControl {
 
     pub(crate) fn program_counter(&self) -> Option<u16> {
         self.core.as_ref().map(|core| core.pc)
+    }
+
+    pub(crate) fn enable_dma_writeback_report(&mut self) {
+        self.report_dma_writebacks = true;
+        if let Some(core) = &mut self.core {
+            core.enable_dma_writeback_report();
+        }
+    }
+
+    pub(crate) fn dma_writeback_report(&self) -> Option<&DspDmaWritebackReport> {
+        self.core.as_ref()?.dma_writeback_report()
     }
 
     pub(crate) fn signal(&mut self, source: DspInterrupt) {
