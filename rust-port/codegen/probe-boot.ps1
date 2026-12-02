@@ -30,6 +30,7 @@ param(
     [switch] $TranslateAllText,
     [switch] $SoftwareGx,
     [switch] $MeasureFrames,
+    [switch] $InstructionClock,
     [switch] $TraceDspDma,
     [switch] $Present,
     [switch] $PlayAudio,
@@ -74,6 +75,7 @@ foreach ($address in $WatchWord) { $probeArgs += '--watch-word', $address }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }
+if ($InstructionClock) { $probeArgs += '--clock', 'instruction' }
 if ($TraceDspDma) { $probeArgs += '--dsp-dma-trace', 'transfers' }
 if ($Present) {
     if ($env:OS -ne 'Windows_NT') { throw 'The Rust output window is available on Windows.' }

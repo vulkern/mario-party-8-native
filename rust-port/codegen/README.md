@@ -30,6 +30,10 @@ address and continue booting. Each line includes the step count, display copies,
 Bluetooth signaling and input counters, and the current argument registers.
 `-WatchWord @('800030c8')` also prints up to eight aligned guest RAM words at
 each watched address.
+Use `-InstructionClock` for a repeatable diagnostic run with one Wii time-base
+tick per twelve PowerPC instructions. This nominal schedule isolates game and
+device timing from host load. Frame timing reports still measure host elapsed
+time. Use the default clock for real-time output.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
 For headless performance comparisons, `-PpcQuantum 64` runs up to 64 PPC

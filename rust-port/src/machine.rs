@@ -110,6 +110,7 @@ fn bat_slot(number: u16) -> Option<usize> {
 struct TimeBase {
     started: Instant,
     guest_offset: u64,
+    stepped_ticks: Option<u64>,
 }
 
 struct Decrementer {
@@ -166,6 +167,7 @@ impl Default for TimeBase {
         Self {
             started: Instant::now(),
             guest_offset: 0,
+            stepped_ticks: None,
         }
     }
 }
@@ -738,8 +740,18 @@ impl BootMachine {
     }
 
     /// Monotonic Wii ticks for device timing, independent of guest writes.
+    /// A probe can drive this clock from its instruction count.
     pub fn host_time_base(&self) -> u64 {
-        TimeBase::ticks(self.clock.started.elapsed())
+        self.clock
+            .stepped_ticks
+            .unwrap_or_else(|| TimeBase::ticks(self.clock.started.elapsed()))
+    }
+
+    /// Use an explicit device clock, in Wii time-base ticks, for a repeatable probe.
+    /// Set zero before initializing the machine, then advance it between instructions.
+    pub fn set_probe_time_base(&mut self, ticks: u64) {
+        let previous = self.clock.stepped_ticks.get_or_insert(ticks);
+        *previous = (*previous).max(ticks);
     }
 
     /// Values without a model return None so the CPU can stop at that instruction.
@@ -1694,6 +1706,26 @@ mod tests {
         receive(&mut machine, 0x1120, 6, 0);
         assert_eq!(machine.ram.read(0x1200, 4), Some(0));
         receive(&mut machine, 0x1140, 6, 0);
+    }
+
+    #[test]
+    fn probe_clock_drives_devices_without_using_the_guest_time_base_offset() {
+        let mut machine = BootMachine::default();
+        machine.set_probe_time_base(0);
+        assert_eq!(machine.host_time_base(), 0);
+        machine.set_probe_time_base(100);
+        assert!(machine.write_spr(TBL_WRITE, 900));
+        assert!(machine.write_spr(DEC, 3));
+        machine.set_probe_time_base(103);
+        machine.set_probe_time_base(102);
+        assert_eq!(machine.host_time_base(), 103);
+        assert_eq!(machine.read_spr(TBL_READ), Some(903));
+        assert_eq!(machine.read_spr(DEC), Some(0));
+        assert!(!machine.take_decrementer_interrupt());
+        machine.set_probe_time_base(104);
+        assert_eq!(machine.pending_interrupt_vector(), Some(0x900));
+        assert_eq!(machine.read_spr(TBL_READ), Some(904));
+        assert_eq!(machine.pending_interrupt_vector(), None);
     }
 
     #[test]

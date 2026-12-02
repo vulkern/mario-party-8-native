@@ -102,6 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut save_directory = None;
     let mut software_graphics = false;
     let mut measure_frames = false;
+    let mut instruction_clock = false;
     let mut output = CapturePaths::default();
     #[cfg(feature = "present")]
     let mut window_fps = None;
@@ -145,6 +146,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             [flag, mode] if flag == "--timing" && mode == "gx-capture" => {
                 measure_frames = true;
+            }
+            [flag, mode] if flag == "--clock" && mode == "instruction" => {
+                instruction_clock = true;
             }
             [flag, path] if flag == "--frame-bmp" => output.frame_bmp = Some(path.as_os_str()),
             [flag, path] if flag == "--linked-text-dump" => output.linked_text = Some(path.as_ref()),
@@ -199,6 +203,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if !boot_from_disc && !boot_arguments.is_empty() {
         return Err("--boot-argument requires --disc".into());
     }
+    if instruction_clock {
+        bus.0.set_probe_time_base(0);
+        println!("Using instruction clock (12 PowerPC instructions per Wii time-base tick)");
+    }
     #[cfg(feature = "audio-output")]
     let mut audio = play_audio.then(probe_audio::ProbeAudio::open_default).transpose()?;
     if let Some(directory) = save_directory {
@@ -235,7 +243,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut capture = Vec::new();
     let trace_limit = trace_limit.or(stop.map(|_| 24)).unwrap_or(0);
     let mut recent = VecDeque::with_capacity(trace_limit);
-    let precise_observation = capture_requested || discovery.is_some() || trace_limit != 0
+    let precise_observation = instruction_clock || capture_requested || discovery.is_some() || trace_limit != 0
         || !watch.is_empty();
     #[cfg(feature = "audio-output")]
     let precise_observation = precise_observation || audio.is_some();
@@ -246,6 +254,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut count = 0;
     while count < limit {
+        if instruction_clock {
+            // The Broadway CPU runs at twelve times the hardware time-base frequency.
+            // A nominal cycle per instruction gives a repeatable device schedule.
+            bus.0.set_probe_time_base(count / 12);
+        }
         if count % 64 == 0 {
             bus.0.advance_dsp(8);
             bus.0.poll_wii_remotes();
@@ -383,6 +396,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         report_devices(&mut bus, started, timing.as_ref(), &output)?;
         return Ok(());
+    }
+    if instruction_clock {
+        bus.0.set_probe_time_base(count / 12);
     }
     println!(
         "Completed {limit} step calls; budget reached at PC {:#010x}",
