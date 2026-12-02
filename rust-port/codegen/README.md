@@ -89,6 +89,7 @@ code, hardware revision and aligned graphics FIFO pointer registers through
 its bus methods. Graphics FIFO consumption and reset are pending.
 The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
+models the PowerPC-visible Hollywood GPIO pins and disc presence, and
 enables the Rust IOS dispatcher for STM, title ID and save-directory queries,
 and drive inquiry, status, partition metadata and game data reads. Other IOS
 devices and filesystem services are pending.

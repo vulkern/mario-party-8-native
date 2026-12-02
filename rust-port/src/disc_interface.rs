@@ -64,6 +64,13 @@ impl DiscInterface {
         self.disc.is_some()
     }
 
+    pub(crate) fn eject(&mut self) {
+        if self.disc.take().is_some() {
+            self.cover |= COVER_CHANGED;
+            self.last_error = 0;
+        }
+    }
+
     pub(crate) fn is_data_partition(&self, offset: u64) -> bool {
         let mut entry = [0; 8];
         self.disc.as_ref().is_some_and(|disc| {

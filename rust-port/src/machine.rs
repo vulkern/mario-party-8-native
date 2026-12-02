@@ -165,7 +165,7 @@ impl BootMachine {
         };
         let Some(value) = word else {
             if bytes == 4
-                && let Some(value) = self.ipc.read(physical)
+                && let Some(value) = self.ipc.read(physical, self.disc.is_mounted())
             {
                 return Some(value);
             }
@@ -242,7 +242,7 @@ impl BootMachine {
                 }
                 self.dsp.write(value as u16, self.host_time_base());
             }
-            (4, physical) if self.ipc.write(physical, value) => {
+            (4, physical) if self.ipc.write(physical, value, &mut self.disc) => {
                 if let Some(ios) = &mut self.ios {
                     ios.service(&mut self.ipc, &mut self.ram, &mut self.disc);
                 }
