@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Subsystems of the Rust Wii boot machine.
 
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use crate::TIME_BASE_HZ;
 use crate::aram::Aram;
@@ -12,6 +16,7 @@ use crate::command_processor::CommandProcessor;
 use crate::disc_interface::DiscInterface;
 pub use crate::dsp_control::DspInterrupt;
 use crate::dsp_control::{ADDRESS as DSP_CONTROL, DspControl, RESET as DSP_RESET};
+use crate::dsp_core::DspRoms;
 pub use crate::dsp_core::{DspDmaWritebackReport, DspFault};
 pub use crate::dsp_mailbox::DspProgramUpload;
 use crate::exi::Exi;
@@ -551,6 +556,19 @@ impl BootMachine {
         self.dsp.mailbox.pending_upload()
     }
 
+    /// Load external big-endian DSP instruction and coefficient ROM images.
+    /// Both files must validate before either image is replaced. The loaded pair
+    /// is retained across DSP resets and uploads.
+    pub fn load_dsp_roms(
+        &mut self,
+        irom: impl AsRef<Path>,
+        coefficients: impl AsRef<Path>,
+    ) -> io::Result<()> {
+        let roms = DspRoms::open(irom.as_ref(), coefficients.as_ref())?;
+        self.dsp.map_roms(roms);
+        Ok(())
+    }
+
     pub fn advance_dsp(&mut self, cycles: u8) {
         let monitor = if self.dsp.monitors_dma_writebacks() {
             let source = self.audio_dma.source_snapshot();
@@ -1029,6 +1047,74 @@ mod tests {
         assert!(machine.external_interrupt_pending());
         assert_eq!(machine.dsp_program_counter(), Some(0x10d));
         assert_eq!(machine.dsp_fault(), None);
+    }
+
+    #[test]
+    fn dsp_rom_pair_feeds_guest_code_and_survives_reset_and_failed_replacement() {
+        let directory = crate::nand_save::tests::TestDirectory::new();
+        let instructions_path = directory.path().join("dsp_rom.bin");
+        let coefficients_path = directory.path().join("dsp_coef.bin");
+        let mut instructions = [0_u8; 0x2000];
+        let mut coefficients = [0_u8; 0x1000];
+        let rom_function = [
+            0x0092_u16, 0x00ff, // LRI CR, 0xff.
+            0x00de, 0x1801, // LR AC0.M, mirrored DROM word 1.
+            0x16fc, 0x5321, // SI DMBH, 0x5321.
+            0x2efd, // SRS DMBL, AC0.M.
+            0x02df, // RET to IRAM.
+        ];
+        for (slot, word) in instructions[0x03f2..].chunks_exact_mut(2).zip(rom_function) {
+            slot.copy_from_slice(&word.to_be_bytes());
+        }
+        coefficients[2..4].copy_from_slice(&0xbeef_u16.to_be_bytes());
+        std::fs::write(&instructions_path, instructions).unwrap();
+        std::fs::write(&coefficients_path, coefficients).unwrap();
+        let mut machine = BootMachine::default();
+        machine
+            .load_dsp_roms(&instructions_path, &coefficients_path)
+            .unwrap();
+
+        let source = 0x8000_4000;
+        assert!(machine.ram.write(source, 4, 0x02bf_81f9)); // CALL IROM.
+        assert!(machine.ram.write(source + 4, 2, 0x0021)); // HALT after return.
+        let to_dsp = 0xcc00_5000;
+        let control = to_dsp + 0xa;
+        let run_upload = |machine: &mut BootMachine| {
+            assert!(machine.write(control, 2, 0x0801));
+            assert_eq!(machine.read(to_dsp + 4, 4), Some(0x8071_feed));
+            for mail in [
+                0x80f3_a001,
+                source,
+                0x80f3_a002,
+                6,
+                0x80f3_c002,
+                0x0100,
+                0x80f3_d001,
+                0x0100,
+            ] {
+                assert!(machine.write(to_dsp, 4, mail));
+            }
+            machine.advance_dsp(16);
+            assert_eq!(machine.dsp_fault(), None);
+            assert_eq!(machine.dsp_program_counter(), Some(0x0102));
+            assert_eq!(machine.read(to_dsp + 4, 4), Some(0xd321_beef));
+        };
+        run_upload(&mut machine);
+
+        std::fs::write(&instructions_path, [0_u8; 0x2001]).unwrap();
+        let oversize = machine
+            .load_dsp_roms(&instructions_path, &coefficients_path)
+            .unwrap_err();
+        assert_eq!(oversize.kind(), io::ErrorKind::InvalidData);
+        assert!(oversize.to_string().contains("8192 bytes"));
+        std::fs::write(&instructions_path, [0_u8; 0x2000]).unwrap();
+        std::fs::write(&coefficients_path, [0_u8; 0x0fff]).unwrap();
+        let short = machine
+            .load_dsp_roms(&instructions_path, &coefficients_path)
+            .unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::InvalidData);
+        assert!(short.to_string().contains("4096 bytes"));
+        run_upload(&mut machine);
     }
 
     #[test]

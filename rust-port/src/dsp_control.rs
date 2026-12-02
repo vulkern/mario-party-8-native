@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use crate::{
-    dsp_core::{DspCore, DspDmaWritebackReport, DspFault},
+    dsp_core::{DspCore, DspDmaWritebackReport, DspFault, DspRoms},
     dsp_mailbox::DspMailbox,
     memory::WiiRam,
 };
@@ -29,6 +29,7 @@ pub enum DspInterrupt {
 pub(crate) struct DspControl {
     pub(crate) mailbox: DspMailbox,
     core: Option<DspCore>,
+    roms: Option<Arc<DspRoms>>,
     report_dma_writebacks: bool,
     pub(crate) fault: Option<DspFault>,
     configuration: u16,
@@ -41,6 +42,7 @@ impl Default for DspControl {
         Self {
             mailbox: DspMailbox::default(),
             core: None,
+            roms: None,
             report_dma_writebacks: false,
             fault: None,
             configuration: HALT | INIT,
@@ -51,6 +53,14 @@ impl Default for DspControl {
 }
 
 impl DspControl {
+    pub(crate) fn map_roms(&mut self, roms: DspRoms) {
+        let roms = Arc::new(roms);
+        if let Some(core) = &mut self.core {
+            core.map_roms(Arc::clone(&roms));
+        }
+        self.roms = Some(roms);
+    }
+
     pub(crate) fn read(&self, now: u64) -> u16 {
         let busy = self
             .init_started
@@ -92,6 +102,9 @@ impl DspControl {
         if let Some(upload) = self.mailbox.pending_upload() {
             match DspCore::load(upload, ram) {
                 Ok(mut core) => {
+                    if let Some(roms) = &self.roms {
+                        core.map_roms(Arc::clone(roms));
+                    }
                     if self.report_dma_writebacks {
                         core.enable_dma_writeback_report();
                     }

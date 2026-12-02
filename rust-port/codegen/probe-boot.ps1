@@ -8,6 +8,7 @@ param(
     [string[]] $Root = @(),
     [System.Collections.IDictionary] $LinkedText,
     [string] $FontDirectory,
+    [string] $DspRomDirectory,
     [string] $DiscPath,
     [string] $SaveDirectory,
     [string] $FrameDumpDirectory,
@@ -18,6 +19,8 @@ param(
     [string] $StopAtPc,
     [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
     [string[]] $WatchPc = @(),
+    [ValidatePattern('^(0x)?[0-9a-fA-F]{1,8}$')]
+    [string[]] $WatchWord = @(),
     [ValidateRange(1, 256)]
     [int] $TraceInstructions,
     [ValidateRange(0, 32)]
@@ -50,6 +53,11 @@ if ($LinkedText.Count) {
 $probeArgs = @()
 if ($PpcQuantum -ne 1) { $probeArgs += '--ppc-quantum', $PpcQuantum.ToString() }
 if ($FontDirectory) { $probeArgs += '--fonts', (Resolve-Path -LiteralPath $FontDirectory).Path }
+if ($DspRomDirectory) {
+    $directory = Get-Item -LiteralPath $DspRomDirectory
+    if (!$directory.PSIsContainer) { throw 'The DSP ROM source must be a directory.' }
+    $probeArgs += '--dsp-rom-directory', $directory.FullName
+}
 if ($DiscPath) { $probeArgs += '--disc', (Resolve-Path -LiteralPath $DiscPath).Path }
 if ($SaveDirectory) { $probeArgs += '--save-directory', (Resolve-Path -LiteralPath $SaveDirectory).Path }
 $frameDump = if ($FrameDumpDirectory) {
@@ -60,6 +68,7 @@ $frameDump = if ($FrameDumpDirectory) {
 foreach ($slot in $VirtualRemoteSlot) { $probeArgs += '--virtual-remote', $slot.ToString() }
 if ($StopAtPc) { $probeArgs += '--stop-at-pc', $StopAtPc }
 foreach ($address in $WatchPc) { $probeArgs += '--watch-pc', $address }
+foreach ($address in $WatchWord) { $probeArgs += '--watch-word', $address }
 if ($TraceInstructions) { $probeArgs += '--trace-instructions', $TraceInstructions.ToString() }
 if ($SoftwareGx -or $Present) { $probeArgs += '--graphics', 'software' }
 if ($MeasureFrames) { $probeArgs += '--timing', 'gx-capture' }

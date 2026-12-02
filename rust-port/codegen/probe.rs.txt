@@ -67,13 +67,13 @@ impl Bus for System {
     }
 }
 
-fn parse_instruction_address(address: &OsStr) -> Result<u32, Box<dyn Error>> {
+fn parse_word_address(address: &OsStr) -> Result<u32, Box<dyn Error>> {
     let address = address.to_str().ok_or("expected a hexadecimal PowerPC address")?;
     let digits = address.strip_prefix("0x").or_else(|| address.strip_prefix("0X"))
         .unwrap_or(address);
     let address = u32::from_str_radix(digits, 16)?;
     if address & 3 != 0 {
-        return Err("address must be aligned to a PowerPC instruction".into());
+        return Err("PowerPC address must be word-aligned".into());
     }
     Ok(address)
 }
@@ -94,6 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut discovery = None;
     let mut stop = None;
     let mut watch = BTreeSet::new();
+    let mut watch_words = BTreeSet::new();
     let mut trace_limit = None;
     let mut ppc_quantum = 1;
     let mut boot_from_disc = false;
@@ -116,6 +117,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !bus.0.install_exi_fonts(japanese, western) {
                     return Err("the EXI font data does not fit the firmware address ranges".into());
                 }
+            }
+            [flag, directory] if flag == "--dsp-rom-directory" => {
+                let directory = std::path::Path::new(directory);
+                bus.0.load_dsp_roms(directory.join("dsp_rom.bin"), directory.join("dsp_coef.bin"))?;
             }
             [flag, path] if flag == "--disc" => {
                 bus.0.mount_disc(path)?;
@@ -149,12 +154,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "audio-output")]
             [flag, mode] if flag == "--audio-output" && mode == "wasapi" => play_audio = true,
             [flag, address] if flag == "--stop-at-pc" => {
-                stop = Some(parse_instruction_address(address)?);
+                stop = Some(parse_word_address(address)?);
             }
             [flag, address] if flag == "--watch-pc" => {
-                watch.insert(parse_instruction_address(address)?);
+                watch.insert(parse_word_address(address)?);
                 if watch.len() > 64 {
                     return Err("at most 64 PowerPC addresses can be watched".into());
+                }
+            }
+            [flag, address] if flag == "--watch-word" => {
+                watch_words.insert(parse_word_address(address)?);
+                if watch_words.len() > 8 {
+                    return Err("at most eight RAM words can be watched".into());
                 }
             }
             [flag, count] if flag == "--trace-instructions" => {
@@ -177,6 +188,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
+    }
+    if !watch_words.is_empty() && watch.is_empty() {
+        return Err("--watch-word requires --watch-pc".into());
     }
     #[cfg(feature = "audio-output")]
     let mut audio = play_audio.then(probe_audio::ProbeAudio::open_default).transpose()?;
@@ -232,13 +246,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !watch.is_empty() && watch.remove(&start_pc) {
             let bluetooth = bus.0.wii_bluetooth_diagnostics();
             println!(
-                "PowerPC PC {start_pc:#010x} reached after {count} step calls ({:.3} s), GX copies {}, Bluetooth L2CAP sent {}, received {}, HID samples {}",
+                "PowerPC PC {start_pc:#010x} reached after {count} step calls ({:.3} s), GX copies {}, Bluetooth L2CAP sent {}, received {}, HID samples {}, LR {:#010x}, r3-r7 {:08x?}",
                 started.elapsed().as_secs_f64(),
                 bus.0.gx_display_copies(),
                 bluetooth.l2cap_signals_delivered,
                 bluetooth.l2cap_signals_received,
                 bluetooth.hid_sample_reports_delivered,
+                state.lr,
+                &state.r[3..8],
             );
+            for &address in &watch_words {
+                println!("  Guest RAM {address:#010x}: {:08x?}", bus.0.ram.read(address, 4));
+            }
         }
         if stop == Some(start_pc) {
             println!("Stopped after {count} step calls at PowerPC PC {start_pc:#010x}");

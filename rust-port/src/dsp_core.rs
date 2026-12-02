@@ -2,7 +2,11 @@
 //! Instruction execution for programs uploaded to the Wii audio DSP.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read};
 use std::ops::Range;
+use std::path::Path;
+use std::sync::Arc;
 
 use crate::{
     dsp_mailbox::{DspMailbox, DspProgramUpload},
@@ -10,6 +14,8 @@ use crate::{
 };
 
 const RAM_WORDS: usize = 0x1000;
+const IROM_WORDS: usize = 0x1000;
+const COEFFICIENT_ROM_WORDS: usize = 0x0800;
 const CR: usize = 0x12;
 const SR: usize = 0x13;
 const PRODL: usize = 0x14;
@@ -320,9 +326,50 @@ impl std::fmt::Display for DspFault {
     }
 }
 
+pub(crate) struct DspRoms {
+    instructions: Box<[u16]>,
+    coefficients: Box<[u16]>,
+}
+
+impl DspRoms {
+    pub(crate) fn open(irom: &Path, coefficients: &Path) -> io::Result<Self> {
+        Ok(Self {
+            instructions: Self::read_image(irom, IROM_WORDS)?,
+            coefficients: Self::read_image(coefficients, COEFFICIENT_ROM_WORDS)?,
+        })
+    }
+
+    fn read_image(path: &Path, words: usize) -> io::Result<Box<[u16]>> {
+        let expected = words * 2;
+        let mut bytes = Vec::with_capacity(expected + 1);
+        let context = |error: io::Error| {
+            io::Error::new(error.kind(), format!("DSP ROM {}: {error}", path.display()))
+        };
+        File::open(path)
+            .map_err(context)?
+            .take((expected + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(context)?;
+        if bytes.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "DSP ROM {} must contain exactly {expected} bytes",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(bytes
+            .chunks_exact(2)
+            .map(|word| u16::from_be_bytes([word[0], word[1]]))
+            .collect())
+    }
+}
+
 pub(crate) struct DspCore {
     instructions: Box<[u16]>,
     data: Box<[u16]>,
+    roms: Option<Arc<DspRoms>>,
     registers: [u16; 32],
     stacks: [DspStack; 4],
     accumulators: [i64; 2],
@@ -334,6 +381,10 @@ pub(crate) struct DspCore {
 }
 
 impl DspCore {
+    pub(crate) fn map_roms(&mut self, roms: Arc<DspRoms>) {
+        self.roms = Some(roms);
+    }
+
     pub(crate) fn enable_dma_writeback_report(&mut self) {
         self.dma
             .writebacks
@@ -379,6 +430,7 @@ impl DspCore {
         Ok(Self {
             instructions,
             data: vec![0; RAM_WORDS].into_boxed_slice(),
+            roms: None,
             registers,
             stacks: std::array::from_fn(|_| DspStack::default()),
             accumulators: [0; 2],
@@ -417,10 +469,15 @@ impl DspCore {
     }
 
     fn read_instruction(&self, address: u16) -> Result<u16, DspFault> {
-        self.instructions
-            .get(usize::from(address))
-            .copied()
-            .ok_or(DspFault::InstructionAddress(address))
+        let word = match address {
+            0x0000..=0x0fff => Some(self.instructions[usize::from(address)]),
+            0x8000..=0x8fff => self
+                .roms
+                .as_ref()
+                .map(|roms| roms.instructions[usize::from(address & 0x0fff)]),
+            _ => None,
+        };
+        word.ok_or(DspFault::InstructionAddress(address))
     }
 
     fn execute(
@@ -1122,6 +1179,11 @@ impl DspCore {
         ram: &WiiRam,
     ) -> Result<u16, DspFault> {
         match address {
+            0x1000..=0x1fff => self
+                .roms
+                .as_ref()
+                .map(|roms| roms.coefficients[usize::from(address & 0x07ff)])
+                .ok_or(DspFault::Data { pc, address }),
             DMA_CONTROL => Ok(self.dma.control),
             DMA_LENGTH => Ok(0), // Transfers complete synchronously.
             DMA_DSP_ADDRESS => Ok(self.dma.dsp_address),
@@ -1577,6 +1639,57 @@ impl DspDma {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsp_rom_address_spaces_stay_read_only_and_require_mapped_images() {
+        let mut ram = WiiRam::default();
+        let mut core = DspCore::load(
+            DspProgramUpload {
+                source: 0x100,
+                length: 2,
+                destination: 0,
+                entry: 0,
+            },
+            &ram,
+        )
+        .unwrap();
+        let mut mail = DspMailbox::default();
+        assert_eq!(
+            core.read_instruction(0x8000),
+            Err(DspFault::InstructionAddress(0x8000))
+        );
+        let coefficient_write_fault = DspFault::Data {
+            pc: 0,
+            address: 0x17ff,
+        };
+        assert_eq!(
+            core.read_data(0, 0x17ff, &mut mail, &ram),
+            Err(coefficient_write_fault)
+        );
+
+        core.map_roms(Arc::new(DspRoms {
+            instructions: vec![0x0021; IROM_WORDS].into_boxed_slice(),
+            coefficients: vec![0xcdef; COEFFICIENT_ROM_WORDS].into_boxed_slice(),
+        }));
+        assert_eq!(core.read_instruction(0x8fff), Ok(0x0021));
+        assert_eq!(
+            core.read_instruction(0x9000),
+            Err(DspFault::InstructionAddress(0x9000))
+        );
+        assert_eq!(
+            core.write_data(0, 0x17ff, 0xffff, &mut mail, &mut ram),
+            Err(coefficient_write_fault)
+        );
+        assert_eq!(core.read_data(0, 0x17ff, &mut mail, &ram), Ok(0xcdef));
+        assert_eq!(core.read_data(0, 0x1fff, &mut mail, &ram), Ok(0xcdef));
+        core.dma.control = 2;
+        core.dma.dsp_address = 0x8000;
+        assert!(matches!(
+            core.write_data(0, DMA_LENGTH, 2, &mut mail, &mut ram),
+            Err(DspFault::Dma { .. })
+        ));
+        assert_eq!(core.read_instruction(0x8000), Ok(0x0021));
+    }
 
     #[test]
     fn accelerator_trace_counts_stopped_reads_and_faults_without_recording_samples() {

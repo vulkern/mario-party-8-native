@@ -22,7 +22,9 @@ Use `-StopAtPc 80004000` to stop before that PowerPC instruction and print
 the recent PCs, link register, argument registers, and device state.
 Use `-WatchPc @('80004000', '80005000')` to log the first visit to each
 address and continue booting. Each line includes the step count, display copies,
-and Bluetooth signaling and input counters at that point.
+Bluetooth signaling and input counters, and the current argument registers.
+`-WatchWord @('800030c8')` also prints up to eight aligned guest RAM words at
+each watched address.
 Use `-TraceInstructions 24` to retain a bounded trace and print it at a fault
 or at the instruction budget. A trace includes guest addresses and registers.
 For headless performance comparisons, `-PpcQuantum 64` runs up to 64 PPC
@@ -30,6 +32,9 @@ instructions per dispatch while preserving the device service schedule.
 Detailed tracing, frame capture and host audio keep single-instruction dispatch.
 Use `-ReuseBuild` to keep observed roots and reuse the compiled probe for the
 same DOL. The script recompiles when the generated Rust or runtime changes.
+Use `-DspRomDirectory` with a local directory containing `dsp_rom.bin` and
+`dsp_coef.bin` to enable the DSP's internal instruction and coefficient ROMs.
+The probe uses the files from that directory for the current run.
 Use `-TranslateAllText` to compile every aligned instruction in initialized
 DOL text when an indirect call has no statically discovered target. This can
 increase build time and uses a separate reusable cache. Unsupported opcodes
