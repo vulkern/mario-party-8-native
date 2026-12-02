@@ -581,9 +581,14 @@ impl<'a> DrawState<'a> {
                     let perspective_weights =
                         std::array::from_fn(|i| weights[i] * vertices[i].reciprocal_w);
                     let divisor = perspective_weights.iter().sum::<f64>();
-                    let color = std::array::from_fn(|channel| {
-                        interpolate_color(vertices, perspective_weights, divisor, channel)
-                    });
+                    let color = if self.raster.is_some() {
+                        std::array::from_fn(|channel| {
+                            interpolate_color(vertices, perspective_weights, divisor, channel)
+                        })
+                    } else {
+                        // This draw has no resolved XF color source. Every raster channel is zero.
+                        [0; 4]
+                    };
                     let texel = if let Some(texture) = &self.texture {
                         let [s, t] = std::array::from_fn(|axis| {
                             let coord = vertices
@@ -681,10 +686,155 @@ impl GxDrawSink for GxSoftwareRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::WiiRam;
 
     // An add stage with A, B, C zero and D set to raster RGB and alpha.
     const TEV_RASTER_RGB: u32 = (1 << 19) | 0xfffa;
     const TEV_RASTER_ALPHA: u32 = (1 << 19) | 0xffd0;
+
+    const TEXTURED_WIDTH: usize = 320;
+    const TEXTURED_HEIGHT: usize = 264;
+
+    struct TexturedFixture {
+        bp: [u32; 256],
+        xf: Vec<u32>,
+        ram: WiiRam,
+        registers: GxTevRegisters,
+        vertices: [GxVertex; 3],
+    }
+
+    impl TexturedFixture {
+        fn new() -> Self {
+            let (mut bp, mut xf) = state();
+            bp[0] = 1; // TEX0, no XF raster channel.
+            bp[0x20] = (342 << 12) | 342;
+            bp[0x21] =
+                ((342 + TEXTURED_WIDTH as u32 - 1) << 12) | (342 + TEXTURED_HEIGHT as u32 - 1);
+            bp[0x28] = 1 << 6;
+            bp[0x30] = 3;
+            bp[0x31] = 3;
+            bp[0x40] = 1 | (7 << 1) | (1 << 4); // Always update depth.
+            bp[0x88] = (6 << 20) | (3 << 10) | 3;
+            let address = 0x2000;
+            bp[0x94] = address >> 5;
+            bp[0xc0] = (1 << 19) | 0xfff8; // D = TEXC.
+            bp[0xc1] = (1 << 19) | 0xffc0; // D = TEXA.
+
+            xf.resize(0x1058, 0);
+            xf[0x1009] = 0;
+            xf[0x101a..0x1020]
+                .copy_from_slice(&[160.0_f32, -132.0, 8.0, 502.0, 474.0, 8.0].map(f32::to_bits));
+            xf[0x103f] = 1;
+            xf[0x1040] = 5 << 7;
+            xf[..12].copy_from_slice(
+                &[
+                    1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ]
+                .map(f32::to_bits),
+            );
+            xf[12..20]
+                .copy_from_slice(&[1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits));
+
+            let mut ram = WiiRam::default();
+            let texture = ram.dma_bytes(address, 64).unwrap();
+            for i in 0..16 {
+                texture[2 * i] = 128 + i as u8;
+                texture[2 * i + 1] = 17 + 13 * i as u8;
+                texture[32 + 2 * i] = 5 + 9 * i as u8;
+                texture[33 + 2 * i] = 37 + 3 * i as u8;
+            }
+            let mut vertices = triangle();
+            for (vertex, (position, uv)) in vertices.iter_mut().zip([
+                ([-1.0, 1.0, -0.5], [0.0, 0.0]),
+                ([1.0, 1.0, -0.5], [1.0, 0.0]),
+                ([-1.0, -1.0, -0.5], [0.0, 1.0]),
+            ]) {
+                vertex.position = Some(position);
+                vertex.position_matrix = 0;
+                vertex.texture_coordinate = Some(uv);
+                vertex.texture_matrix = 3;
+            }
+            Self {
+                bp,
+                xf,
+                ram,
+                registers: GxTevRegisters::default(),
+                vertices,
+            }
+        }
+
+        fn render(
+            &self,
+            renderer: &mut GxSoftwareRenderer,
+            color: &mut [[u8; 4]],
+            depth24: &mut [u32],
+        ) {
+            renderer
+                .draw(GxDraw {
+                    topology: GxTopology::Triangles,
+                    vertices: &self.vertices,
+                    bp: &self.bp,
+                    tev_registers: &self.registers,
+                    xf: &self.xf,
+                    guest_ram: Some(&self.ram),
+                    tlut: None,
+                    target: GxRenderTarget {
+                        width: TEXTURED_WIDTH,
+                        height: TEXTURED_HEIGHT,
+                        color,
+                        depth24,
+                    },
+                })
+                .unwrap();
+        }
+    }
+
+    fn texture_only_signature(color: &[[u8; 4]], depth: &[u32]) -> u64 {
+        color.iter().zip(depth).fold(0u64, |hash, (&rgba, &z)| {
+            hash.wrapping_mul(0x100000001b3)
+                ^ (u64::from(u32::from_be_bytes(rgba)) << 32 | u64::from(z))
+        })
+    }
+
+    #[test]
+    fn renders_texture_only_tev_without_raster_color() {
+        let fixture = TexturedFixture::new();
+        let mut color = vec![[0; 4]; TEXTURED_WIDTH * TEXTURED_HEIGHT];
+        let mut depth = vec![MAX_DEPTH; color.len()];
+        fixture.render(&mut GxSoftwareRenderer::default(), &mut color, &mut depth);
+        assert_eq!(
+            texture_only_signature(&color, &depth),
+            0x46b0_8435_6298_6965
+        );
+    }
+
+    #[test]
+    #[ignore = "device-free benchmark; run with cargo test --release bench_texture_only_draw -- --ignored --nocapture"]
+    fn bench_texture_only_draw() {
+        use std::{hint::black_box, time::Instant};
+
+        let fixture = TexturedFixture::new();
+        let mut renderer = GxSoftwareRenderer::default();
+        let mut color = vec![[0; 4]; TEXTURED_WIDTH * TEXTURED_HEIGHT];
+        let mut depth = vec![MAX_DEPTH; color.len()];
+        fixture.render(&mut renderer, &mut color, &mut depth);
+        let mut samples = [0.0; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..24 {
+                fixture.render(&mut renderer, black_box(&mut color), black_box(&mut depth));
+            }
+            *sample = start.elapsed().as_secs_f64() * 1000.0 / 24.0;
+        }
+        samples.sort_by(f64::total_cmp);
+        assert_eq!(color[0], [17, 5, 37, 255]);
+        assert_eq!(depth[0], 4);
+        assert_eq!(
+            texture_only_signature(&color, &depth),
+            0x46b0_8435_6298_6965
+        );
+        println!("texture-only 320x264 draw: {:.3} ms median", samples[3]);
+    }
 
     fn state() -> ([u32; 256], Vec<u32>) {
         let mut bp = [0; 256];
