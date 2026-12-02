@@ -46,6 +46,11 @@ impl Default for WiiRam {
 }
 
 impl WiiRam {
+    pub(crate) fn read_bytes(&self, address: u32, bytes: usize) -> Option<&[u8]> {
+        let (bank, range) = locate(address, bytes)?;
+        Some(&self.banks[bank][range])
+    }
+
     pub(crate) fn dma_bytes(&mut self, address: u32, bytes: usize) -> Option<&mut [u8]> {
         let (bank, range) = locate(address, bytes)?;
         Some(&mut self.banks[bank][range])
@@ -89,9 +94,8 @@ impl WiiRam {
 
     pub fn read_wide(&self, address: u32, bytes: u8) -> Option<u64> {
         let width = width(bytes)?;
-        let (bank, range) = locate(address, width)?;
         let mut word = [0; 8];
-        word[8 - width..].copy_from_slice(&self.banks[bank][range]);
+        word[8 - width..].copy_from_slice(self.read_bytes(address, width)?);
         Some(u64::from_be_bytes(word))
     }
 

@@ -402,7 +402,7 @@ impl BootMachine {
             while commands.error.is_none()
                 && let Some(burst) = self.gx.take_burst(&mut self.ram)
             {
-                commands.push_burst(burst, &mut self.pixel);
+                commands.push_burst(burst, &mut self.pixel, &self.ram);
             }
         }
     }
