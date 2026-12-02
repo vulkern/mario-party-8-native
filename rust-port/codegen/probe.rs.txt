@@ -193,6 +193,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn report_devices(bus: &mut System) {
+    if let Some((width, height)) = bus.0.capture_vi_rgba(&mut Vec::new()) {
+        println!("VI selected an RGBA scanout of {width}x{height}");
+    }
     if let Some(buffer) = bus.0.latest_gx_display() {
         println!(
             "GX display buffer at {:#010x}, {}x{}, {} bytes per row",

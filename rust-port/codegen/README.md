@@ -96,8 +96,9 @@ guest RAM. In the boot probe a headless decoder applies CP, BP, direct XF and
 indexed XF loads from the FIFO and RAM-backed display lists, including Pixel
 Engine token and finish interrupts. It reports the first unsupported command.
 Progressive GX display copies write packed YUYV into guest RAM and can clear
-the embedded framebuffer. Primitive drawing, texture copies, scanout, and
-timed GPU execution are pending.
+the embedded framebuffer. The Video Interface can capture progressive and
+ordinary interlaced scanout as RGBA. Primitive drawing, texture copies, host
+presentation, and timed GPU execution are pending.
 The Hollywood IPC mailbox exposes requests and queues completed replies, with
 acknowledge and reply interrupts routed through both controllers. The probe
 models the PowerPC-visible Hollywood GPIO pins and disc presence, and
