@@ -18,6 +18,7 @@ enum TextureFormat {
     Rgb565,
     Rgb5A3,
     Rgba8,
+    Cmpr,
 }
 
 impl TextureFormat {
@@ -28,6 +29,7 @@ impl TextureFormat {
             4 => Ok(Self::Rgb565),
             5 => Ok(Self::Rgb5A3),
             6 => Ok(Self::Rgba8),
+            14 => Ok(Self::Cmpr),
             _ => Err(GxTextureError::Format(format)),
         }
     }
@@ -35,7 +37,7 @@ impl TextureFormat {
     // Log2 width, log2 height and byte length of a complete tile.
     fn tile_layout(self) -> (usize, usize, usize) {
         match self {
-            Self::I4 => (3, 3, 32),
+            Self::I4 | Self::Cmpr => (3, 3, 32),
             Self::I8 => (3, 2, 32),
             Self::Rgb565 | Self::Rgb5A3 => (2, 2, 32),
             Self::Rgba8 => (2, 2, 64),
@@ -43,7 +45,6 @@ impl TextureFormat {
     }
 
     fn decode(self, tile: &[u8], index: usize) -> [u8; 4] {
-        let expand_5 = |value: u16| ((value << 3) | (value >> 2)) as u8;
         match self {
             Self::I4 => {
                 let shift = 4 * (1 - index % 2);
@@ -54,13 +55,7 @@ impl TextureFormat {
             Self::Rgb565 | Self::Rgb5A3 => {
                 let word = u16::from_be_bytes([tile[2 * index], tile[2 * index + 1]]);
                 if matches!(self, Self::Rgb565) {
-                    let green = (word >> 5) & 63;
-                    [
-                        expand_5(word >> 11),
-                        ((green << 2) | (green >> 4)) as u8,
-                        expand_5(word & 31),
-                        255,
-                    ]
+                    rgb565(word)
                 } else if word & 0x8000 != 0 {
                     [
                         expand_5((word >> 10) & 31),
@@ -84,8 +79,59 @@ impl TextureFormat {
                 let gb = ar + PLANE_BYTES;
                 [tile[ar + 1], tile[gb], tile[gb + 1], tile[ar]]
             }
+            Self::Cmpr => decode_cmpr(tile, index),
         }
     }
+}
+
+fn expand_5(value: u16) -> u8 {
+    ((value << 3) | (value >> 2)) as u8
+}
+
+fn rgb565(word: u16) -> [u8; 4] {
+    let green = (word >> 5) & 63;
+    [
+        expand_5(word >> 11),
+        ((green << 2) | (green >> 4)) as u8,
+        expand_5(word & 31),
+        255,
+    ]
+}
+
+fn decode_cmpr(tile: &[u8], index: usize) -> [u8; 4] {
+    let x = index & 7;
+    let y = index >> 3;
+    // Each 8×8 tile contains four 4×4 blocks in row order.
+    let block = ((y >> 2) * 2 + (x >> 2)) * 8;
+    let first = u16::from_be_bytes([tile[block], tile[block + 1]]);
+    let second = u16::from_be_bytes([tile[block + 2], tile[block + 3]]);
+    let row = tile[block + 4 + (y & 3)];
+    let selector = (row >> (6 - 2 * (x & 3))) & 3;
+    if selector < 2 {
+        return rgb565(if selector == 0 { first } else { second });
+    }
+    let a = rgb565(first);
+    let b = rgb565(second);
+    if first > second {
+        let (heavy, light) = if selector == 2 { (a, b) } else { (b, a) };
+        return std::array::from_fn(|i| {
+            ((5 * u16::from(heavy[i]) + 3 * u16::from(light[i])) >> 3) as u8
+        });
+    }
+
+    // In three-color mode the transparent index retains the same RGB
+    // midpoint as index two. Signed division rounds an odd midpoint toward
+    // the first endpoint, matching Dolphin's software texel decoder.
+    let average = |i: usize| {
+        let start = i16::from(a[i]);
+        (start + (i16::from(b[i]) - start) / 2) as u8
+    };
+    [
+        average(0),
+        average(1),
+        average(2),
+        if selector == 2 { 255 } else { 0 },
+    ]
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -340,6 +386,46 @@ mod tests {
     }
 
     #[test]
+    fn decodes_cmpr_selectors_and_transparent_midpoint_across_padded_tiles() {
+        let mut ram = WiiRam::default();
+        let bytes = ram.dma_bytes(ADDRESS, 128).unwrap();
+        for (offset, first, second, selectors) in [
+            (0, 0xf800_u16, 0x001f_u16, [0x1b, 0xe4, 0, 0]),
+            (8, 0x001f, 0xf800, [0x1b, 0, 0, 0]),
+            (16, 0x07e0, 0, [0; 4]),
+            (24, 0xffff, 0, [0; 4]),
+            (32, 0x07ff, 0, [0; 4]),
+            (64, 0xffe0, 0, [0; 4]),
+            (96, 0xf81f, 0xf81f, [0xc0, 0, 0, 0]),
+        ] {
+            bytes[offset..offset + 2].copy_from_slice(&first.to_be_bytes());
+            bytes[offset + 2..offset + 4].copy_from_slice(&second.to_be_bytes());
+            bytes[offset + 4..offset + 8].copy_from_slice(&selectors);
+        }
+        let mut bp = [0; 256];
+        bp[0x88] = (14 << 20) | (8 << 10) | 8; // 9×9 image in four 8×8 tiles.
+        bp[0x94] = ADDRESS >> 5;
+        let texture = GxTexture::from_bp(&bp, 0, &ram).unwrap();
+        for (x, y, expected) in [
+            (0, 0, [255, 0, 0, 255]),
+            (1, 0, [0, 0, 255, 255]),
+            (2, 0, [159, 0, 95, 255]),
+            (3, 0, [95, 0, 159, 255]),
+            (0, 1, [95, 0, 159, 255]),
+            (4, 0, [0, 0, 255, 255]),
+            (6, 0, [127, 0, 128, 255]),
+            (7, 0, [127, 0, 128, 0]),
+            (0, 4, [0, 255, 0, 255]),
+            (4, 4, [255, 255, 255, 255]),
+            (8, 0, [0, 255, 255, 255]),
+            (0, 8, [255, 255, 0, 255]),
+            (8, 8, [255, 0, 255, 0]),
+        ] {
+            assert_eq!(texture.sample_nearest(x << 7, y << 7), expected, "{x}, {y}");
+        }
+    }
+
+    #[test]
     fn reads_both_rgba8_planes_across_padded_tiles_and_clamps_to_valid_texels() {
         let mut ram = WiiRam::default();
         let bytes = ram.dma_bytes(ADDRESS, 256).unwrap();
@@ -402,10 +488,10 @@ mod tests {
         bp[0x88] = 0; // A complete padded I4 tile is 32 bytes and fits here.
         assert!(GxTexture::from_bp(&bp, 0, &ram).is_ok());
         bp[0x94] = ADDRESS >> 5;
-        bp[0x88] = 14 << 20;
+        bp[0x88] = 8 << 20;
         assert!(matches!(
             GxTexture::from_bp(&bp, 0, &ram),
-            Err(GxTextureError::Format(14))
+            Err(GxTextureError::Format(8))
         ));
         bp[0x88] = 6 << 20;
         bp[0x80] = 1;
