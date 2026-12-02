@@ -101,9 +101,9 @@ enables the Rust IOS dispatcher for STM, title ID and save-directory queries,
 drive inquiry, status, partition metadata and game data reads, and read-only
 access to a generated SYSCONF system configuration. Other IOS devices and
 filesystem services are pending.
-The CPU handles system calls and external interrupt entry, reads the SDK's
-installed exception vectors from guest RAM and supports return through
-`rfi`. Other exception sources and device scheduling are pending.
+The CPU handles system calls, external interrupts, and PowerPC decrementer
+exceptions. It reads the SDK's installed exception vectors from guest RAM and
+supports return through `rfi`. Other exception sources are pending.
 The Memory Interface exposes its 16-bit registers and aligned word pairs.
 Protection enforcement and live memory counters are pending.
 The DSP control register provides initialization timing and interrupt flags.

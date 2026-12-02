@@ -12,12 +12,14 @@ impl State {
         self.enter_exception(0xc00, return_pc);
     }
 
-    fn poll_external_interrupt(&mut self, bus: &mut impl Bus, budget: usize) {
-        if budget != 0
-            && self.msr & EXTERNAL_INTERRUPT_ENABLE != 0
-            && bus.external_interrupt_pending()
-        {
+    fn poll_async_exceptions(&mut self, bus: &mut impl Bus, budget: usize) {
+        if budget == 0 || self.msr & EXTERNAL_INTERRUPT_ENABLE == 0 {
+            return;
+        }
+        if bus.external_interrupt_pending() {
             self.enter_exception(0x500, self.pc);
+        } else if bus.take_decrementer_interrupt() {
+            self.enter_exception(0x900, self.pc);
         }
     }
 

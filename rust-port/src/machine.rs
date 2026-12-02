@@ -26,6 +26,7 @@ use crate::processor_interface::ProcessorInterface;
 use crate::serial_interface::SerialInterface;
 use crate::video_interface::VideoInterface;
 
+const DEC: u16 = 22;
 const TBL_READ: u16 = 268;
 const TBU_READ: u16 = 269;
 const TBL_WRITE: u16 = 284;
@@ -68,6 +69,7 @@ pub struct BootMachine {
     // MMCR0, PMC1, PMC2, SIA, MMCR1, PMC3, PMC4.
     performance: [u32; 7],
     clock: TimeBase,
+    decrementer: Decrementer,
     interrupt_sources: u32,
     interrupt_mask: u32,
     processor: ProcessorInterface,
@@ -98,6 +100,55 @@ fn bat_slot(number: u16) -> Option<usize> {
 struct TimeBase {
     started: Instant,
     guest_offset: u64,
+}
+
+struct Decrementer {
+    value: u32,
+    written_at: u64,
+    next_underflow: u64,
+    pending: bool,
+}
+
+impl Default for Decrementer {
+    fn default() -> Self {
+        Self {
+            value: u32::MAX,
+            written_at: 0,
+            next_underflow: 1 << 32,
+            pending: false,
+        }
+    }
+}
+
+impl Decrementer {
+    fn read(&self, now: u64) -> u32 {
+        self.value
+            .wrapping_sub(now.wrapping_sub(self.written_at) as u32)
+    }
+
+    fn write(&mut self, now: u64, value: u32) {
+        self.update(now);
+        let old = self.read(now);
+        self.pending |= old & 0x8000_0000 == 0 && value & 0x8000_0000 != 0;
+        self.value = value;
+        self.written_at = now;
+        self.next_underflow = u64::from(value) + 1;
+    }
+
+    fn update(&mut self, now: u64) {
+        let elapsed = now.wrapping_sub(self.written_at);
+        if elapsed >= self.next_underflow {
+            self.pending = true;
+            self.value = self.read(now);
+            self.written_at = now;
+            self.next_underflow = u64::from(self.value) + 1;
+        }
+    }
+
+    fn take_interrupt(&mut self, now: u64) -> bool {
+        self.update(now);
+        std::mem::take(&mut self.pending)
+    }
 }
 
 impl Default for TimeBase {
@@ -327,6 +378,10 @@ impl BootMachine {
         self.active_interrupt_sources() & self.interrupt_mask != 0
     }
 
+    pub fn take_decrementer_interrupt(&mut self) -> bool {
+        self.decrementer.take_interrupt(self.host_time_base())
+    }
+
     fn advance_audio_dma(&mut self) {
         if (self.audio_dma.enabled() || self.audio_dma.has_start_interrupt())
             && self
@@ -480,6 +535,7 @@ impl BootMachine {
     /// Values without a model return None so the CPU can stop at that instruction.
     pub fn read_spr(&self, number: u16) -> Option<u32> {
         match number {
+            DEC => Some(self.decrementer.read(self.host_time_base())),
             TBL_READ => Some(self.clock.guest_ticks(self.host_time_base()) as u32),
             TBU_READ => Some((self.clock.guest_ticks(self.host_time_base()) >> 32) as u32),
             SPRG0..=SPRG3 => Some(self.scratch[usize::from(number - SPRG0)]),
@@ -498,6 +554,7 @@ impl BootMachine {
     /// Handle the time-base write aliases and boot-machine configuration registers.
     pub fn write_spr(&mut self, number: u16, value: u32) -> bool {
         match number {
+            DEC => self.decrementer.write(self.host_time_base(), value),
             TBL_WRITE | TBU_WRITE => {
                 self.clock
                     .write_half(self.host_time_base(), number == TBU_WRITE, value);
@@ -1188,6 +1245,24 @@ mod tests {
         receive(&mut machine, 0x1120, 6, 0);
         assert_eq!(machine.ram.read(0x1200, 4), Some(0));
         receive(&mut machine, 0x1140, 6, 0);
+    }
+
+    #[test]
+    fn decrementer_latches_one_exception_when_the_sign_bit_turns_on() {
+        let mut timer = Decrementer::default();
+        timer.write(10, 3);
+        assert_eq!(timer.read(13), 0);
+        assert!(!timer.take_interrupt(13));
+        assert_eq!(timer.read(14), u32::MAX);
+        assert!(timer.take_interrupt(14));
+        assert!(!timer.take_interrupt(15));
+        assert!(timer.take_interrupt(14 + (1 << 32)));
+
+        timer.write(20 + (1 << 32), 9);
+        timer.write(21 + (1 << 32), 0x8000_0000);
+        timer.write(22 + (1 << 32), 0x7fff_ffff);
+        assert!(timer.take_interrupt(22 + (1 << 32)));
+        assert!(!timer.take_interrupt(23 + (1 << 32)));
     }
 
     #[test]

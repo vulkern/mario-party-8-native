@@ -395,6 +395,7 @@ mod linked;
 #[derive(Default)]
 struct WiiCodeMap {
     interrupt: bool,
+    decrementer: bool,
     saved_pc: Option<u32>,
 }
 
@@ -404,6 +405,7 @@ impl linked::Bus for WiiCodeMap {
     }
 
     fn external_interrupt_pending(&mut self) -> bool { self.interrupt }
+    fn take_decrementer_interrupt(&mut self) -> bool { std::mem::take(&mut self.decrementer) }
 
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         match (address & 0x000fffff, bytes) {
@@ -415,6 +417,8 @@ impl linked::Bus for WiiCodeMap {
                 self.interrupt = false;
                 Some(0x4c000064) // rfi
             }
+            (0x900, 4) => Some(0x7ce002a6 | (26 << 16)), // mfsrr0 r7
+            (0x904, 4) => Some(0x4c000064), // rfi
             _ => None,
         }
     }
@@ -811,6 +815,18 @@ fn main() {
         assert_eq!(state.msr, 0x8030 | prefix_bit);
         assert!(!interrupt_bus.interrupt);
     }
+
+    state.pc = 0x80005008;
+    state.msr = 0x8030;
+    interrupt_bus.decrementer = true;
+    assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 1), linked::Exit::Budget);
+    assert_eq!(state.pc, 0x904);
+    assert_eq!(state.r[7], 0x80005008);
+    assert_eq!(state.srr1, 0x8030);
+    assert!(!interrupt_bus.decrementer);
+    assert_eq!(linked::run_with_bus(&mut state, &mut interrupt_bus, 1), linked::Exit::Budget);
+    assert_eq!(state.pc, 0x80005008);
+    assert_eq!(state.msr, 0x8030);
 
     let mut state = devices::State { pc: 0x80004000, msr: 0x20, ..Default::default() };
     state.r[5] = 0x12348000;

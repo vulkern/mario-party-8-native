@@ -21,6 +21,10 @@ impl Bus for System {
         self.0.external_interrupt_pending()
     }
 
+    fn take_decrementer_interrupt(&mut self) -> bool {
+        self.0.take_decrementer_interrupt()
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32> {
         self.0.read(address, bytes)
     }

@@ -119,6 +119,11 @@ pub trait Bus {
         false
     }
 
+    /// Take a latched decrementer exception when the CPU accepts interrupts.
+    fn take_decrementer_interrupt(&mut self) -> bool {
+        false
+    }
+
     fn read(&mut self, address: u32, bytes: u8) -> Option<u32>;
     fn write(&mut self, address: u32, bytes: u8, value: u32) -> bool;
 
