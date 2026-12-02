@@ -151,10 +151,51 @@ impl State {
         &mut self,
         destination: usize,
         sources: [usize; 3],
-        single: bool,
+        format: FloatFormat,
         operation: FusedFloatOperation,
     ) {
-        let [a, b, c] = sources.map(|register| self.fpr[register][0]);
+        let [a, b, c] = sources.map(|register| self.fpr[register]);
+        let single = !matches!(format, FloatFormat::Double);
+        let paired = matches!(format, FloatFormat::Paired | FloatFormat::PairedScalar(_));
+        let multiplier = if let FloatFormat::PairedScalar(lane) = format {
+            [c[lane]; 2]
+        } else {
+            c
+        };
+        let (first, mut flags, mut fraction) =
+            self.fused_value([a[0], b[0], multiplier[0]], single, operation);
+        let second = if paired {
+            let (result, other_flags, other_fraction) =
+                self.fused_value([a[1], b[1], multiplier[1]], true, operation);
+            flags |= other_flags;
+            fraction |= other_fraction;
+            result
+        } else {
+            first
+        };
+        if flags != 0 {
+            self.set_fpscr_flags(flags);
+        }
+        self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
+        if !paired && flags & Self::FP_INVALID_CAUSES != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0 {
+            return;
+        }
+        self.fpscr |= fraction;
+        if single {
+            self.fpr[destination] = [first, second];
+        } else {
+            self.fpr[destination][0] = first;
+        }
+        let class = arithmetic_class(first, single);
+        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+    }
+
+    fn fused_value(
+        &self,
+        [a, b, c]: [u64; 3],
+        single: bool,
+        operation: FusedFloatOperation,
+    ) -> (u64, u32, u32) {
         let subtract = matches!(
             operation,
             FusedFloatOperation::Subtract | FusedFloatOperation::NegatedSubtract
@@ -254,24 +295,10 @@ impl State {
             }
         };
 
-        if flags != 0 {
-            self.set_fpscr_flags(flags);
-        }
-        self.fpscr &= !(Self::FP_FRACTION_INEXACT | Self::FP_FRACTION_ROUNDED);
-        if flags & Self::FP_INVALID_CAUSES != 0 && self.fpscr & Self::FP_ENABLE_INVALID != 0 {
-            return;
-        }
-        self.fpscr |= fraction;
         if negate && result & !FP64_SIGN <= FP64_INFINITY {
             result ^= FP64_SIGN;
         }
-        if single {
-            self.fpr[destination] = [result; 2];
-        } else {
-            self.fpr[destination][0] = result;
-        }
-        let class = arithmetic_class(result, single);
-        self.fpscr = (self.fpscr & !0x0001_f000) | (class << Self::FP_CONDITION_SHIFT);
+        (result, flags, fraction)
     }
 
     fn take_fpscr_field(&mut self, cr_shift: u32, fpscr_shift: u32) {

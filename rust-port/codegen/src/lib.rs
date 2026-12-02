@@ -946,17 +946,26 @@ fn emit(source: &mut String, address: u32, word: u32) -> Result<bool, Error> {
                 line!("state.record_fpscr();");
             }
         }
-        59 | 63 if matches!(extended & 31, 28..=31) => {
+        4 | 59 | 63
+            if matches!(extended & 31, 28..=31)
+                || opcode == 4 && matches!(extended & 31, 14 | 15) =>
+        {
             let multiplier = (word >> 6) & 31;
+            let format = match (opcode, extended & 31) {
+                (4, 14) => "PairedScalar(0)",
+                (4, 15) => "PairedScalar(1)",
+                (4, _) => "Paired",
+                (59, _) => "Single",
+                _ => "Double",
+            };
             let operation = match extended & 31 {
                 28 => "Subtract",
-                29 => "Add",
                 30 => "NegatedSubtract",
-                _ => "NegatedAdd",
+                31 => "NegatedAdd",
+                _ => "Add",
             };
             line!(
-                "state.fused_floats({rs}, [{ra}, {rb}, {multiplier}], {}, FusedFloatOperation::{operation});",
-                opcode == 59
+                "state.fused_floats({rs}, [{ra}, {rb}, {multiplier}], FloatFormat::{format}, FusedFloatOperation::{operation});"
             );
             if word & 1 != 0 {
                 line!("state.record_fpscr();");

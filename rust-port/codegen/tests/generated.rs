@@ -451,6 +451,13 @@ fn generated_rust_executes_a_synthetic_region() {
                 fused(63, 30),
                 fused(59, 31),
                 fused(63, 31),
+                fused(4, 28),
+                fused(4, 29),
+                fused(4, 30),
+                fused(4, 31),
+                fused(4, 14),
+                fused(4, 15),
+                fused(4, 29) & !(31 << 21) | 2 << 21, // destination aliases multiplier
                 0x4e80_0020,
             ]),
             BASE,
@@ -1549,6 +1556,31 @@ fn fused_float_checks() {
     assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
     assert_eq!(state.fpr[1], [bits(2.0_f64.powi(-48)); 2]);
     assert_eq!(state.fpscr, 0x4000);
+
+    for (index, expected) in [[2.0, -23.0], [10.0, -7.0], [-2.0, 23.0], [-10.0, 7.0], [10.0, -1.0], [14.0, -7.0], [10.0, -7.0]].into_iter().enumerate() {
+        state.pc = START + 36 + index as u32 * 4;
+        state.fpscr = 0;
+        state.fpr[1] = [2.0, -3.0].map(bits);
+        state.fpr[2] = [3.0, 5.0].map(bits);
+        state.fpr[4] = [4.0, 8.0].map(bits);
+        let destination = if index == 6 { 2 } else { 3 };
+        assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+        assert_eq!(state.fpr[destination], expected.map(bits));
+        assert_eq!(state.fpscr & 0x0001_f000, if expected[0] < 0.0 { 0x8000 } else { 0x4000 });
+    }
+
+    // Both lanes write their result, while lane 0 classifies the pair and an
+    // invalid operation in lane 1 is reported in FPSCR and the record field.
+    state.pc = START + 40;
+    state.fpscr = 0x80;
+    state.fpr[1] = [2.0, f64::INFINITY].map(bits);
+    state.fpr[2] = [3.0, 0.0].map(bits);
+    state.fpr[4] = [4.0, 8.0].map(bits);
+    assert_eq!(fused::run(&mut state, &mut [], 0, 1), fused::Exit::Budget);
+    assert_eq!(state.fpr[3][0], bits(10.0));
+    assert!(f64::from_bits(state.fpr[3][1]).is_nan());
+    assert_eq!(state.fpscr, 0xe010_4080);
+    assert_eq!(state.cr >> 24 & 15, 14);
 
     for (index, expected) in [10.0, 10.0, 2.0, 2.0, -2.0, -2.0, -10.0, -10.0].into_iter().enumerate() {
         state.pc = START + (index as u32 + 1) * 4;
